@@ -97,6 +97,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     .await?;
     ob.sys("sudo", &["systemctl", "daemon-reload"], Duration::from_secs(30)).await?;
     ob.sys("sudo", &["systemctl", "enable", "karta"], Duration::from_secs(30)).await?;
+    crate::hand_back(&ob.paths);
     ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await?;
     tokio::time::sleep(Duration::from_secs(3)).await;
     if super::service_active(ob).await || ob.dry_run {

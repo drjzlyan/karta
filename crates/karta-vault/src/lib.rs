@@ -83,6 +83,14 @@ pub enum KeySource {
 /// Where `karta onboard` seals the vault key.
 pub const SEALED_KEY_PATH: &str = "/etc/karta/vault-key.cred";
 
+/// True if the key is sealed and only root (or the service) can open it.
+pub fn needs_sudo(home: &Path) -> bool {
+    std::env::var_os("CREDENTIALS_DIRECTORY").is_none()
+        && !home.join("vault.key").is_file()
+        && Path::new(SEALED_KEY_PATH).is_file()
+        && !running_as_root()
+}
+
 /// Find the vault key. Only `karta init` should pass `create = true`.
 pub fn load_key(home: &Path, create: bool) -> anyhow::Result<(Zeroizing<Vec<u8>>, KeySource)> {
     if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {

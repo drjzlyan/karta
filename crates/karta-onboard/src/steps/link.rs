@@ -23,14 +23,26 @@ async fn link(ob: &mut Onboard) -> anyhow::Result<()> {
             return Ok(());
         }
     }
+    super::firewall::run(ob).await?;
     println!("  On your phone (Tailscale app connected), open this and tap Allow:");
     ui::qr(&gw.open_link_token().await);
-    let deadline = Instant::now() + Duration::from_secs(10 * 60);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(10 * 60);
+    let mut hinted = false;
     loop {
         let now = gw.logins().await;
         if let Some(new) = now.iter().find(|l| !before.contains(l)) {
             ui::ok(&format!("linked {new}"));
             break;
+        }
+        if !hinted && start.elapsed() > Duration::from_secs(60) {
+            hinted = true;
+            ui::info("Still waiting. If the page doesn't open on your phone:");
+            ui::info("  - is the Tailscale app connected, with the same account as this machine?");
+            ui::info(&format!(
+                "  - does a firewall here, or an access rule at login.tailscale.com, block port {}?",
+                ob.cfg.gateway.public_port
+            ));
         }
         if Instant::now() > deadline {
             ui::warn("no device linked (link expired); run `karta onboard link` later");
