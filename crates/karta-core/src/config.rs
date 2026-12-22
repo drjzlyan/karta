@@ -180,11 +180,19 @@ pub struct TelegramConfig {
     /// A self-hosted Bot API server instead of api.telegram.org.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_url: Option<String>,
+    /// The team's group chat, so `karta onboard group` can add agents to it later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<i64>,
 }
 
 impl Default for TelegramConfig {
     fn default() -> Self {
-        Self { owners: Vec::new(), approval_timeout_secs: default_approval_timeout(), api_url: None }
+        Self {
+            owners: Vec::new(),
+            approval_timeout_secs: default_approval_timeout(),
+            api_url: None,
+            group: None,
+        }
     }
 }
 

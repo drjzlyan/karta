@@ -18,6 +18,10 @@ const KEY: &str = "sk-live-do-not-leak";
 #[derive(Default)]
 struct World {
     updates: VecDeque<Value>,
+    /// What each bot has confirmed, like the real server.
+    seen: std::collections::HashMap<String, i64>,
+    /// (group id, bot user ids in it)
+    group: Option<(i64, Vec<i64>)>,
     next: i64,
     /// (bot token, text, inline keyboard)
     sent: Vec<(String, String, Value)>,
@@ -34,7 +38,8 @@ async fn telegram(
     let token = bot.trim_start_matches("bot").to_string();
     let result = match method.to_lowercase().as_str() {
         "getme" => {
-            json!({"id": 1, "is_bot": true, "first_name": "K", "username": "k_bot", "can_join_groups": true,
+            let (id, name) = if token.starts_with("1:") { (1, "k_bot") } else { (2, "scout_bot") };
+            json!({"id": id, "is_bot": true, "first_name": "K", "username": name, "can_join_groups": true,
             "can_read_all_group_messages": false, "supports_inline_queries": false, "can_connect_to_business": false, "has_main_web_app": false})
         }
         "getupdates" => {
@@ -42,9 +47,15 @@ async fn telegram(
             for _ in 0..10 {
                 let batch: Vec<Value> = {
                     let mut w = w.lock().unwrap();
-                    w.updates.retain(|u| u["update_id"].as_i64().unwrap() >= offset);
-                    // Everything goes to the lead bot.
-                    if token.starts_with("1:") { w.updates.iter().cloned().collect() } else { vec![] }
+                    let seen = w.seen.entry(token.clone()).or_default();
+                    *seen = offset.max(*seen);
+                    let from = *seen;
+                    let new = w.updates.iter().filter(|u| u["update_id"].as_i64().unwrap() >= from);
+                    // Private messages go to the lead bot, group messages to all of them.
+                    let mine = |u: &&Value| {
+                        token.starts_with("1:") || u["message"]["chat"]["id"].as_i64().is_some_and(|c| c < 0)
+                    };
+                    new.filter(mine).cloned().collect()
                 };
                 if !batch.is_empty() {
                     return Json(json!({"ok": true, "result": batch}));
@@ -57,6 +68,20 @@ async fn telegram(
             let text = v["text"].as_str().unwrap_or_default().to_string();
             w.lock().unwrap().sent.push((token, text.clone(), v["reply_markup"]["inline_keyboard"].clone()));
             json!({"message_id": 7, "date": 0, "chat": {"id": OWNER, "type": "private", "first_name": "O"}, "text": text})
+        }
+        "getchatmember" => {
+            let user = v["user_id"].as_i64().unwrap();
+            let status = match &w.lock().unwrap().group {
+                // The group got a new id when the lead became an admin.
+                Some((id, _)) if v["chat_id"] != json!(id) => {
+                    return Json(json!({"ok": false, "error_code": 400,
+                        "description": "Bad Request: group chat was upgraded to a supergroup chat",
+                        "parameters": {"migrate_to_chat_id": id}}));
+                }
+                Some((_, m)) if m.contains(&user) => "member",
+                _ => "left",
+            };
+            json!({"status": status, "user": {"id": user, "is_bot": true, "first_name": "B"}})
         }
         _ => json!(true),
     };
@@ -204,6 +229,50 @@ impl Env {
     fn say(&self, from: i64, text: &str) {
         self.push(json!({"message": {"message_id": 1, "date": 0, "text": text,
             "chat": {"id": from, "type": "private", "first_name": "O"}, "from": {"id": from, "is_bot": false, "first_name": "O"}}}));
+    }
+
+    /// A message in the team's group, optionally a reply to the bot `reply_to`.
+    fn say_in_group(&self, from: i64, text: &str, reply_to: Option<&str>) {
+        let chat = json!({"id": -1005, "type": "supergroup", "title": "Team"});
+        let entities: Vec<Value> = text
+            .match_indices(['@', '/'])
+            .map(|(at, c)| {
+                let len = text[at..].find([' ', ',']).unwrap_or(text.len() - at);
+                json!({"type": if c == "@" { "mention" } else { "bot_command" }, "offset": at, "length": len})
+            })
+            .collect();
+        let mut m = json!({"message_id": 1, "date": 0, "text": text, "entities": entities, "chat": chat,
+            "from": {"id": from, "is_bot": false, "first_name": "O"}});
+        if let Some(bot) = reply_to {
+            m["reply_to_message"] = json!({"message_id": 9, "date": 1, "text": "earlier", "chat": chat,
+                "from": {"id": 5, "is_bot": true, "first_name": "B", "username": bot}});
+        }
+        self.push(json!({"message": m}));
+    }
+
+    fn lead_becomes_admin(&self, by: i64, group: i64) {
+        let user = json!({"id": 1, "is_bot": true, "first_name": "K", "username": "k_bot"});
+        let mut admin = json!({"status": "administrator", "user": user});
+        for right in [
+            "can_be_edited",
+            "is_anonymous",
+            "can_manage_chat",
+            "can_delete_messages",
+            "can_manage_video_chats",
+            "can_restrict_members",
+            "can_promote_members",
+            "can_change_info",
+            "can_invite_users",
+            "can_post_stories",
+            "can_edit_stories",
+            "can_delete_stories",
+        ] {
+            admin[right] = json!(right == "can_manage_chat");
+        }
+        self.push(json!({"my_chat_member": {"date": 0,
+            "chat": {"id": group, "type": "group", "title": format!("Team {group}"), "all_members_are_administrators": false},
+            "from": {"id": by, "is_bot": false, "first_name": "O"},
+            "old_chat_member": {"status": "left", "user": user}, "new_chat_member": admin}}));
     }
 
     fn press(&self, data: &str) {
@@ -444,6 +513,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
         ("port 8080 is already used", DOWN),
         ("Token for Vega", "1:lead"),
         ("Token for Scout", "2:scout"),
+        ("Set up a Telegram group", "y"),
         ("Seal the vault key", "n"),
         ("Install Google Chrome", "n"),
     ];
@@ -458,7 +528,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
         assert_eq!(r.send().await.unwrap().status(), 200, "{url}");
     };
     let (mut all, mut answered) = (String::new(), 0);
-    let (mut paired, mut linked) = (false, false);
+    let (mut paired, mut linked, mut grouped) = (false, false, 0);
     let start = Instant::now();
     while !plain(&all).contains("Done. Run `karta doctor`") {
         assert!(start.elapsed() < Duration::from_secs(90), "stuck. Screen:\n{}", plain(&all));
@@ -477,6 +547,16 @@ async fn onboarding_from_nothing_to_a_working_team() {
         if !paired && let Some(code) = after("t.me/k_bot?start=") {
             paired = true;
             e.say(OWNER, &format!("/start {code}"));
+        }
+        if grouped == 0 && screen.contains("t.me/k_bot?startgroup&admin=manage_chat") {
+            grouped = 1;
+            e.lead_becomes_admin(666, -9);
+            e.lead_becomes_admin(OWNER, -5);
+            e.w.lock().unwrap().group = Some((-1005, vec![1]));
+        }
+        if grouped == 1 && screen.contains("@scout_bot  (Scout)") {
+            grouped = 2;
+            e.w.lock().unwrap().group = Some((-1005, vec![1, 2]));
         }
         if !linked && let Some(rest) = after("https://box.tail1234.ts.net:8080/link/") {
             linked = true;
@@ -497,7 +577,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
             answered = all.len();
             press(keys);
             // A confirm question takes its answer from the single key.
-            if keys != "n" {
+            if keys != "n" && keys != "y" {
                 press("\r");
             }
         }
@@ -509,6 +589,9 @@ async fn onboarding_from_nothing_to_a_working_team() {
         "wrote 2 agent(s)",
         "port 8080 now points at Karta",
         "buttons work",
+        "Vega is in “Team -5”",
+        "scout joined",
+        "the group is ready",
         "linked me@example.com",
         "key page works end to end",
     ] {
@@ -523,6 +606,9 @@ async fn onboarding_from_nothing_to_a_working_team() {
             "{sudo}"
         );
     }
+
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    assert!(cfg.contains("group = -1005"), "{cfg}");
 
     // The result works.
     let karta = e.start();
@@ -682,5 +768,46 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     assert_eq!(me("GET", "/agents", NONE).await.0, 401);
     let state = std::fs::read_to_string(e.home().join("state/console.json")).unwrap();
     assert!(!state.contains(&session) && !e.log().contains(&session) && !e.log().contains(KEY));
+    stop(karta).await;
+}
+
+#[tokio::test]
+async fn in_a_group_the_lead_answers_unless_another_bot_is_meant() {
+    let e = Env::new().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    let karta = e.start();
+    // (who writes, text, replying to, which bots answer)
+    let cases: [(i64, &str, Option<&str>, &[&str]); 8] = [
+        (OWNER, "one plain", None, &["1"]),
+        (OWNER, "two @scout_bot", None, &["2"]),
+        (OWNER, "three @Scout_Bot and @k_bot", None, &["1", "2"]),
+        (OWNER, "four reply", Some("scout_bot"), &["2"]),
+        (OWNER, "five @kim_smith", None, &["1"]),
+        (666, "six stranger", None, &[]),
+        (666, "seven stranger @scout_bot", None, &[]),
+        (OWNER, "/task@scout_bot eight", None, &["2"]),
+    ];
+    for (from, text, reply_to, _) in cases {
+        e.say_in_group(from, text, reply_to);
+    }
+    // Long enough for a wrong bot to answer as well.
+    e.expect("eight").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let sent = std::mem::take(&mut e.w.lock().unwrap().sent);
+    for (_, text, _, want) in cases {
+        if text.ends_with("eight") {
+            continue; // taken above
+        }
+        let word = text.split(' ').next().unwrap();
+        let mut got: Vec<&str> = sent.iter().filter(|s| s.1.contains(word)).map(|s| &s.0[..1]).collect();
+        got.sort();
+        assert_eq!(got, want, "{text}: {sent:?}");
+    }
+    // The bot's own name is not part of the task.
+    e.say_in_group(OWNER, "@scout_bot, nine", None);
+    let (bot, text, _) = e.expect("nine").await;
+    assert_eq!((&bot[..1], text.as_str()), ("2", "echo: nine"));
     stop(karta).await;
 }

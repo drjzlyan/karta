@@ -3,6 +3,10 @@
 //! A bot can only message someone who has pressed Start on it. If a member's
 //! own bot can't reach the owner, approvals and notices go through the lead
 //! bot instead (the `fallback`), so nothing is lost.
+//!
+//! In a group, a message is for the bots it mentions, else for the bot it
+//! replies to, else for the lead. Every bot decides this for itself; Telegram
+//! only shows ordinary group messages to bots that are admins, so the lead is one.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -50,6 +54,8 @@ pub struct BotCtx {
     pub commands: Arc<dyn CommandHandler>,
     /// Where files sent to the bot are saved (inside the workspace).
     pub inbox: std::path::PathBuf,
+    /// The lead answers group messages that are for nobody in particular.
+    pub lead: bool,
     turns: Turns,
 }
 
@@ -63,8 +69,9 @@ impl BotCtx {
         broker: ApprovalBroker,
         commands: Arc<dyn CommandHandler>,
         inbox: std::path::PathBuf,
+        lead: bool,
     ) -> Self {
-        Self { agent, owners, broker, commands, inbox, turns: Turns::default() }
+        Self { agent, owners, broker, commands, inbox, lead, turns: Turns::default() }
     }
 
     fn stop_turns(&self, chat: ChatId) -> usize {
@@ -295,16 +302,64 @@ fn origin_for(ctx: &BotCtx, chat: ChatId) -> Origin {
     Origin::new("telegram", ctx.agent.spec.name.clone(), chat.0.to_string())
 }
 
-async fn on_message(bot: Bot, msg: Message, ctx: BotCtx) -> HandlerResult {
+/// Is a group message for the bot called `me`? `names` are the @names in it,
+/// `reply_to` is the bot whose message it answers.
+fn is_for_me(me: &str, lead: bool, names: &[String], reply_to: Option<&str>) -> bool {
+    // Every bot's username ends in "bot"; mentions of people don't count.
+    let is_bot = |n: &str| n.eq_ignore_ascii_case(me) || n.to_ascii_lowercase().ends_with("bot");
+    let bots: Vec<&String> = names.iter().filter(|n| is_bot(n)).collect();
+    if !bots.is_empty() {
+        return bots.iter().any(|n| n.eq_ignore_ascii_case(me));
+    }
+    reply_to.map_or(lead, |r| r.eq_ignore_ascii_case(me))
+}
+
+/// The `@names` in a message or caption, including those in `/command@name`.
+fn mentioned(msg: &Message) -> Vec<String> {
+    use teloxide::types::MessageEntityKind::{BotCommand, Mention};
+    let found = msg.parse_entities().or_else(|| msg.parse_caption_entities()).unwrap_or_default();
+    found
+        .iter()
+        .filter(|e| matches!(e.kind(), Mention | BotCommand))
+        .filter_map(|e| e.text().split_once('@').map(|(_, name)| name.to_string()))
+        .collect()
+}
+
+/// "@me, do this" → "do this"
+fn without_my_name(text: &str, me: &str) -> String {
+    let rest = text.strip_prefix('@').and_then(|t| {
+        let (name, rest) = t.split_at_checked(me.len())?;
+        let ends = !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        (name.eq_ignore_ascii_case(me) && ends).then_some(rest)
+    });
+    match rest.map(|r| r.trim_start_matches([',', ':', ' ', '\n'])) {
+        Some(r) if !r.is_empty() => r.to_string(),
+        _ => text.to_string(),
+    }
+}
+
+async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me) -> HandlerResult {
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
     let uid = user.id.0;
-    let text = msg.text().unwrap_or_default().trim().to_string();
+    let mut text = msg.text().unwrap_or_default().trim().to_string();
+    let in_group = msg.chat.is_group() || msg.chat.is_supergroup();
+    if in_group {
+        let reply_to = msg
+            .reply_to_message()
+            .and_then(|m| m.from.as_ref())
+            .filter(|u| u.is_bot)
+            .and_then(|u| u.username.as_deref());
+        if !is_for_me(me.username(), ctx.lead, &mentioned(&msg), reply_to) {
+            return Ok(());
+        }
+        text = without_my_name(&text, me.username());
+    }
 
     // `/start <code>` pairs; it also works for an owner pressing Start on
     // another member's bot through a deep link (`t.me/<bot>?start=<code>`).
-    if let Some(code) = text.strip_prefix("/start ") {
+    if !in_group && let Some(code) = text.strip_prefix("/start ") {
         if ctx.owners.is_owner(uid).await {
             bot.send_message(msg.chat.id, format!("Hi again, I'm {}. Send me a task.", ctx.agent.spec.name))
                 .await?;
@@ -321,7 +376,6 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx) -> HandlerResult {
         warn!(user = uid, "ignoring message from non-owner");
         return Ok(());
     }
-    let mut text = text;
     match save_attachment(&bot, &msg, &ctx.inbox).await {
         Ok(None) => {}
         Ok(Some(name)) => {
@@ -334,6 +388,10 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx) -> HandlerResult {
         }
     }
     if text.is_empty() {
+        // In a group this is mostly "X joined" and stickers.
+        if in_group {
+            return Ok(());
+        }
         bot.send_message(msg.chat.id, "I can read text, photos and documents.").await?;
         return Ok(());
     }
@@ -551,6 +609,30 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 12), "{parts:?}");
         assert_eq!(parts.concat(), s);
         assert_eq!(split_message("hi", 10), vec!["hi"]);
+    }
+
+    #[test]
+    fn group_messages_reach_the_right_bot() {
+        let names = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        // (mentions, replying to, who answers)
+        for (mentions, reply_to, lead, scout) in [
+            ("", None, true, false),
+            ("kim", None, true, false),
+            ("Scout_Bot", None, false, true),
+            ("scout_bot vega_bot", None, true, true),
+            ("other_bot", None, false, false),
+            ("", Some("scout_bot"), false, true),
+            ("", Some("vega_bot"), true, false),
+            ("vega_bot", Some("scout_bot"), true, false),
+        ] {
+            let m = names(mentions);
+            assert_eq!(is_for_me("vega_bot", true, &m, reply_to), lead, "{mentions} {reply_to:?}");
+            assert_eq!(is_for_me("scout_bot", false, &m, reply_to), scout, "{mentions} {reply_to:?}");
+        }
+        assert_eq!(without_my_name("@Scout_bot, look around", "scout_bot"), "look around");
+        assert_eq!(without_my_name("@scout_bot", "scout_bot"), "@scout_bot");
+        assert_eq!(without_my_name("@scout_bot2 hi", "scout_bot"), "@scout_bot2 hi");
+        assert_eq!(without_my_name("@é", "scout_bot"), "@é");
     }
 
     #[test]

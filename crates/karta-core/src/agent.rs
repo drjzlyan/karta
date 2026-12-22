@@ -122,6 +122,8 @@ impl Agent {
             name = self.spec.name,
             role = if self.spec.role.is_empty() { String::new() } else { format!(" ({})", self.spec.role) },
             channel = match origin.channel.as_str() {
+                // Group ids are negative.
+                "telegram" if origin.chat.starts_with('-') => "a Telegram group shared with your teammates",
                 "telegram" => "Telegram",
                 "delegate" => "a teammate",
                 _ => "a terminal",

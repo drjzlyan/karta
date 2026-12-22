@@ -31,13 +31,14 @@ pub enum Step {
     Team,
     Tailscale,
     Telegram,
+    Group,
     Link,
     Verify,
     Service,
 }
 
 impl Step {
-    pub const ALL: [Step; 10] = [
+    pub const ALL: [Step; 11] = [
         Step::System,
         Step::Workspace,
         Step::Synthetic,
@@ -45,6 +46,7 @@ impl Step {
         Step::Team,
         Step::Tailscale,
         Step::Telegram,
+        Step::Group,
         Step::Link,
         Step::Verify,
         Step::Service,
@@ -59,6 +61,7 @@ impl Step {
             Step::Team => "team",
             Step::Tailscale => "tailscale",
             Step::Telegram => "telegram",
+            Step::Group => "group",
             Step::Link => "link",
             Step::Verify => "verify",
             Step::Service => "service",
@@ -74,6 +77,7 @@ impl Step {
             Step::Team => "Your agent or team",
             Step::Tailscale => "Tailscale",
             Step::Telegram => "Telegram bots",
+            Step::Group => "Telegram group for the team (optional)",
             Step::Link => "Link your phone",
             Step::Verify => "End-to-end test",
             Step::Service => "Always-on service",
@@ -262,6 +266,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             Step::Team => steps::team::run(&mut ob).await,
             Step::Tailscale => steps::tailscale::run(&mut ob).await,
             Step::Telegram => steps::telegram::run(&mut ob).await,
+            Step::Group => steps::group::run(&mut ob).await,
             Step::Link => steps::link::run(&mut ob).await,
             Step::Verify => steps::verify::run(&mut ob).await,
             Step::Service => steps::service::run(&mut ob).await,

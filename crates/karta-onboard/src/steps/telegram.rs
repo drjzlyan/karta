@@ -12,7 +12,9 @@ use karta_core::SecretStore;
 use karta_core::config::{AgentDef, load_agents};
 use secrecy::{ExposeSecret, SecretString};
 use teloxide::prelude::*;
-use teloxide::types::{BotCommand, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, UpdateKind};
+use teloxide::types::{
+    AllowedUpdate, BotCommand, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, UpdateKind,
+};
 
 use super::with_service_paused;
 use crate::team::suggest_username;
@@ -120,14 +122,16 @@ async fn configure(bot: &Bot, a: &AgentDef) {
     let _ = bot.set_my_commands(commands(a.file.lead)).await;
 }
 
-fn capitalize(s: &str) -> String {
+pub(super) fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
 /// Read updates from one bot, starting after `offset`.
-async fn poll(bot: &Bot, offset: &mut i32) -> Vec<teloxide::types::Update> {
-    match bot.get_updates().offset(*offset).timeout(20).await {
+pub(super) async fn poll(bot: &Bot, offset: &mut i32) -> Vec<teloxide::types::Update> {
+    // Always all three: Telegram remembers this list for the next caller.
+    let kinds = [AllowedUpdate::Message, AllowedUpdate::CallbackQuery, AllowedUpdate::MyChatMember];
+    match bot.get_updates().offset(*offset).timeout(20).allowed_updates(kinds).await {
         Ok(updates) => {
             if let Some(last) = updates.last() {
                 *offset = last.id.0 as i32 + 1;

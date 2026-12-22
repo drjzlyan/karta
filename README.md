@@ -31,15 +31,17 @@ karta onboard
 
 To upgrade, install again and run `karta onboard service`.
 
-`onboard` asks for everything: Synthetic key, models, one agent or a team made from your description, Tailscale, a Telegram bot per agent, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
+`onboard` asks for everything: Synthetic key, models, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
 
-`system` `workspace` `synthetic` `models` `team` `tailscale` `telegram` `link` `verify` `service`
+`system` `workspace` `synthetic` `models` `team` `tailscale` `telegram` `group` `link` `verify` `service`
 
 `--dry-run` prints system commands instead of running them. Your answers are still saved.
 
 ## Everyday use
 
 Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /console /setup`. Photos and documents you send land in `projects/inbox/`.
+
+With more than one agent, `karta onboard group` helps you put them all in one Telegram group. The lead answers there, unless you mention another bot (`@scout_bot look this up`) or reply to one. Only you can give orders, but everyone in the group can read the answers, and approvals still come to your private chat.
 
 On the machine:
 
