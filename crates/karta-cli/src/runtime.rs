@@ -23,7 +23,7 @@ use karta_tools::web::Vision;
 use karta_vault::FileVault;
 
 /// Every agent has these, whatever its allowlist says: they are how it
-/// remembers, learns, asks and keeps in touch.
+/// remembers, learns, asks, shows its work and keeps in touch.
 const BASE_TOOLS: &[&str] = &[
     "remember",
     "recall",
@@ -32,6 +32,8 @@ const BASE_TOOLS: &[&str] = &[
     "use_skill",
     "save_skill",
     "request_secret",
+    "show_preview",
+    "stop_preview",
     "send_message",
     "schedule_task",
     "list_scheduled",
@@ -44,6 +46,7 @@ pub struct Runtime {
     pub vault: Arc<FileVault>,
     pub provider: Arc<OpenAiCompat>,
     pub tools: ToolRegistry,
+    sandbox: Arc<dyn karta_tools::Sandbox>,
     pub agents: Vec<AgentDef>,
     pub gateway: Arc<Gateway>,
     pub directory: Arc<AgentDirectory>,
@@ -126,7 +129,7 @@ impl Runtime {
 
         let mut tools = ToolRegistry::new();
         karta_tools::register_builtin(&mut tools, sandbox.clone(), provider.clone(), vision.clone());
-        karta_gateway::tools::register(&mut tools, gateway.clone(), sandbox);
+        karta_gateway::tools::register(&mut tools, gateway.clone(), sandbox.clone());
         karta_skills::register(&mut tools, skills.clone());
         karta_mcp::register(&mut tools, mcp.clone());
         karta_memory::register(&mut tools, memory.clone());
@@ -142,6 +145,7 @@ impl Runtime {
             vault,
             provider,
             tools,
+            sandbox,
             agents,
             gateway,
             directory,
@@ -186,6 +190,14 @@ impl Runtime {
         let mut tools = self.tools.filtered(&allow);
         if def.file.delegates_to.is_empty() {
             tools.remove("delegate");
+        }
+        // Everyone can show their work, but starting a server runs a command.
+        let given = |t: &str| def.file.tools.iter().any(|a| a == t);
+        if !["*", "shell", "show_preview"].into_iter().any(given) {
+            tools.register(karta_gateway::tools::show_preview_without_servers(
+                self.gateway.clone(),
+                self.sandbox.clone(),
+            ));
         }
         let team = TeamSection {
             me: def.file.name.clone(),
@@ -268,6 +280,7 @@ mod tests {
         let agent = rt.build_agent(&rt.agents[0], Arc::new(AllowAll), Arc::new(StderrNotifier)).unwrap();
         let names = agent.tool_names();
         assert!(names.contains(&"read_file".into()) && names.contains(&"remember".into()));
+        assert!(names.contains(&"show_preview".into()));
         assert!(!names.contains(&"shell".into()) && !names.contains(&"delegate".into()));
     }
 }
