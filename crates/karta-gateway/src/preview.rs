@@ -441,6 +441,13 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         // Find a free local port for the "dev server".
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A program another test is just starting can hold on to it for a moment.
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let serve = Arc::new(FakeServe(Mutex::new(vec![])));
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
         let pm = PreviewManager::new(cfg, dir.path().join("state"), ws.clone(), Some(serve.clone()));
