@@ -48,7 +48,7 @@ With Homebrew, the first line is `sudo install -m 755 "$(brew --prefix)/bin/kart
 
 Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /console /setup`. Photos and documents you send land in `projects/inbox/`.
 
-With more than one agent, `karta onboard group` helps you put them all in one Telegram group. The lead answers there, unless you mention another bot (`@scout_bot look this up`) or reply to one. Only you can give orders, but everyone in the group can read the answers, and approvals still come to your private chat.
+With more than one agent, `karta onboard group` helps you put them all in one Telegram group. The lead answers there, unless you mention another bot (`@scout_bot look this up`) or reply to one. Only you can give orders, but everyone in the group can read the answers, and approvals still come to your private chat. When the lead hands work to a teammate, you see the task and the answer in the group. Handoffs from your private chats stay out of it; `show_private_handoffs = true` under `[telegram]` in `~/.karta/config.toml` shows them too.
 
 On the machine:
 

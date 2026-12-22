@@ -14,6 +14,7 @@ use karta_core::config::KartaPaths;
 use karta_core::guard::{ApprovalBroker, ApprovalGuard};
 use karta_core::notify::{Button, Notice};
 use karta_core::secret::parse_handle;
+use karta_core::team::HandoffWatcher;
 use karta_core::{Agent, Origin, SecretStore};
 use karta_onboard::doctor::{self, Level};
 use karta_scheduler::{Fire, Task};
@@ -196,6 +197,31 @@ impl Fire for Daemon {
         };
         let prompt = format!("[Scheduled task {}, which you set up earlier] {}", t.id, t.prompt);
         self.own_turn(Origin::new("telegram", &t.agent, chat), &prompt, None).await;
+    }
+}
+
+/// Long handoffs are cut in the group; the agents still see all of it.
+const HANDOFF_CHARS: usize = 1500;
+
+#[async_trait]
+impl HandoffWatcher for Daemon {
+    async fn said(&self, origin: &Origin, by: &str, text: &str) {
+        let tg = &self.rt.config.telegram;
+        // Group ids are negative. Work from a private chat stays private.
+        let chat = match tg.group {
+            _ if origin.channel == "telegram" && origin.chat.starts_with('-') => origin.chat.clone(),
+            Some(group) if tg.show_private_handoffs => group.to_string(),
+            _ => return,
+        };
+        let Some(m) = self.members.get(by).or(self.members.get(&self.lead)) else { return };
+        let mut text = text.to_string();
+        if let Some((cut, _)) = text.char_indices().nth(HANDOFF_CHARS) {
+            text.truncate(cut);
+            text.push('…');
+        }
+        if let Err(e) = m.notifier.deliver(&Origin::new("telegram", by, chat), &text).await {
+            warn!("could not show a handoff in the group: {e:#}");
+        }
     }
 }
 
@@ -397,6 +423,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     }
     let d = Arc::new(Daemon { rt, owners, members, lead });
     let _ = commands.0.set(d.clone());
+    d.rt.directory.watch(d.clone());
 
     let mut tasks = tokio::task::JoinSet::new();
     for (name, bot, ctx) in starts {
