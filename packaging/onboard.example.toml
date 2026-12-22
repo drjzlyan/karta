@@ -17,6 +17,8 @@ system_changes = true
 seal_vault_key = false
 
 # Karta designs a team for this. Or name the agents yourself, further down.
+# Its names aren't known before, so leave out [telegram.bots] and run this again
+# with them, or add the bots with `karta onboard telegram`.
 # team = "Runs my online shop: orders, customer mail, a newsletter"
 
 [provider]

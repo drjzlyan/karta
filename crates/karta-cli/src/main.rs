@@ -252,7 +252,7 @@ fn describe_key(src: &KeySource) -> String {
 }
 
 fn default_scopes(name: &str) -> Vec<String> {
-    if karta_providers::CHOICES.iter().any(|c| c.key == name) {
+    if name == "openai-compatible" || karta_providers::CHOICES.iter().any(|c| c.key == name) {
         vec!["provider".into()]
     } else if name.starts_with("telegram/") {
         vec!["telegram".into()]

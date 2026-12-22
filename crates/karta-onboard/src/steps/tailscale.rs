@@ -89,11 +89,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     // 4. Operator, so the service user can manage its own serve routes.
     let user = ob.whoami();
     let can_serve = ts.serve_status().await.is_ok();
-    if !can_serve
-        || ui::allow(&format!(
-            "Make `{user}` a Tailscale operator (needed to add preview routes without root)?"
-        ))?
-    {
+    let ask = format!("Make `{user}` a Tailscale operator (needed to add preview routes without root)?");
+    if (!can_serve && !ui::unattended()) || ui::allow(&ask)? {
         ob.ts_write(true).set_operator(&user).await?;
         ui::ok(&format!("{user} is a Tailscale operator"));
     }

@@ -953,6 +953,22 @@ async fn onboarding_without_questions() {
     }
     assert!(!e.home().join("state/tailscale-auth-key").exists());
 
+    // Another server never gets a key that was saved for this one.
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    assert!(cfg.contains("secret://openai-compatible"), "{cfg}");
+    let elsewhere = "[provider]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
+    let (ok, out) = run(elsewhere, true).await;
+    assert!(!ok && out.contains("nothing was changed") && out.contains("provider.key"), "{out}");
+    assert_eq!(std::fs::read_to_string(e.home().join("config.toml")).unwrap(), cfg);
+
+    // No means no.
+    let before = std::fs::read_to_string(bin.join("sudo.log")).unwrap();
+    std::fs::remove_file(bin.join("target")).unwrap();
+    let (_, out) = run(&answers.replace("system_changes = true", "system_changes = false"), true).await;
+    assert!(out.contains("No (system_changes is off)"), "{out}");
+    assert_eq!(std::fs::read_to_string(bin.join("sudo.log")).unwrap(), before);
+    std::fs::write(bin.join("target"), format!("http://127.0.0.1:{}", e.gateway)).unwrap();
+
     // Again, with one more agent: the rest stays.
     let soul = e.dir.path().join("ws/agents/vega/SOUL.md");
     std::fs::write(&soul, "mine").unwrap();

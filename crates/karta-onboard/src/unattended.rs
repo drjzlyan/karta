@@ -203,6 +203,15 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path)
     Ok(())
 }
 
+/// The key of a server of the owner's own. Never another provider's name, or
+/// that provider's key would go to this server.
+const OWN_KEY: &str = "openai-compatible";
+
+/// Does this change which server gets the key?
+fn moves(ob: &Onboard, kind: &str, base_url: Option<&String>) -> bool {
+    kind != ob.cfg.provider.kind || base_url.is_some_and(|u| *u != ob.cfg.provider.base_url)
+}
+
 /// Everything wrong or missing, without changing anything.
 async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec<String>> {
     let doing = |s: Step| steps.contains(&s);
@@ -237,11 +246,13 @@ async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec
             }
         }
         provider_key = read("provider.key", &a.provider.key, &mut bad);
-        let handle = match choice(&kind) {
-            Some(c) if kind != now => c.key,
-            _ => parse_handle(&ob.cfg.provider.api_key).unwrap_or("synthetic"),
+        let moving = moves(ob, &kind, a.provider.base_url.as_ref());
+        let saved = match choice(&kind) {
+            Some(c) if moving => vault.iter().any(|v| v == c.key),
+            None if moving => false, // a saved key was for another server
+            _ => vault.iter().any(|v| v == parse_handle(&ob.cfg.provider.api_key).unwrap_or("synthetic")),
         };
-        if a.provider.key.is_none() && !vault.iter().any(|v| v == handle) {
+        if a.provider.key.is_none() && !saved {
             bad.push("provider.key: where the provider's API key is".into());
         }
     }
@@ -297,6 +308,9 @@ async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec
                 bad.push(format!("telegram.bots.{name}: there is no agent with this name"));
             } else {
                 match s.read() {
+                    Ok(t) if bots.values().any(|b: &SecretString| b.expose_secret() == t.expose_secret()) => {
+                        bad.push(format!("telegram.bots.{name}: another agent already has this bot"))
+                    }
                     Ok(t) => drop(bots.insert(name.clone(), t)),
                     Err(e) => bad.push(format!("telegram.bots.{name}: {e:#}")),
                 }
@@ -357,6 +371,7 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
     let kind = a.kind.clone().unwrap_or(ob.cfg.provider.kind.clone());
     let mut next = ob.cfg.clone();
     let switching = kind != next.provider.kind;
+    let moving = moves(ob, &kind, a.base_url.as_ref());
     next.provider.kind = kind.clone();
     match choice(&kind) {
         Some(c) if switching => {
@@ -367,6 +382,9 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
         None => {
             if let Some(url) = &a.base_url {
                 next.provider.base_url = url.clone();
+            }
+            if moving {
+                next.provider.api_key = karta_core::secret::handle(OWN_KEY);
             }
             if switching && let Some(main) = p.answers.models.get("main") {
                 for r in ROLES {
