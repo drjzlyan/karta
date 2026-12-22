@@ -94,6 +94,7 @@ impl Step {
     }
 }
 
+#[derive(Clone)]
 pub struct Onboard {
     pub paths: KartaPaths,
     pub cfg: KartaConfig,

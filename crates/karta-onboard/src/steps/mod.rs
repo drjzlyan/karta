@@ -13,7 +13,8 @@ pub mod telegram;
 pub mod verify;
 pub mod workspace;
 
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::Onboard;
@@ -62,6 +63,47 @@ pub async fn service_active(ob: &Onboard) -> bool {
     ob.probe("systemctl", &["is-active", "--quiet", "karta"]).await.is_some_and(|o| o.success)
 }
 
+/// Set while a step has the service stopped.
+static PAUSED: Mutex<Option<Onboard>> = Mutex::new(None);
+
+/// From now on, Ctrl+C or closing the window starts a paused service again
+/// before leaving. Without this the bots would stay silent until a reboot.
+fn resume_when_interrupted() -> anyhow::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut term = signal(SignalKind::terminate())?;
+    // A task of its own: the wizard's thread may be waiting for a key.
+    ONCE.call_once(|| {
+        tokio::spawn(async move {
+            tokio::select! { _ = int.recv() => {}, _ = hup.recv() => {}, _ = term.recv() => {} }
+            let paused = PAUSED.lock().expect("lock").take();
+            let mut note = String::new();
+            if let Some(ob) = paused {
+                note = match start_service(&ob).await {
+                    Ok(()) => "Stopped. The karta service is running again.".into(),
+                    Err(e) => {
+                        format!("Could not start the service again ({e:#}): sudo systemctl start karta")
+                    }
+                };
+            }
+            // Not println, which panics when the window is gone. The code shows
+            // the cursor, which a question may have hidden.
+            let _ = writeln!(std::io::stdout(), "\x1b[?25h\n{note}");
+            std::process::exit(130);
+        });
+    });
+    Ok(())
+}
+
+async fn start_service(ob: &Onboard) -> anyhow::Result<()> {
+    // First, or the service can't read what this step just saved as root.
+    crate::hand_back(&ob.paths);
+    ob.sys("sudo", &["systemctl", "start", "karta"], Duration::from_secs(30)).await?;
+    Ok(())
+}
+
 /// Telegram allows one poller per bot and the gateway port can only be bound
 /// once, so steps that listen themselves stop the service first.
 pub async fn pause_service(ob: &Onboard) -> anyhow::Result<bool> {
@@ -72,15 +114,16 @@ pub async fn pause_service(ob: &Onboard) -> anyhow::Result<bool> {
     if !ui::confirm("Stop it now (sudo systemctl stop karta)?", true)? {
         anyhow::bail!("can't continue while the service is running");
     }
+    resume_when_interrupted()?;
+    *PAUSED.lock().expect("lock") = Some(ob.clone());
     ob.sys("sudo", &["systemctl", "stop", "karta"], Duration::from_secs(30)).await?;
     Ok(true)
 }
 
 pub async fn resume_service(ob: &Onboard, was_running: bool) -> anyhow::Result<()> {
     if was_running {
-        // First, or the service can't read what this step just saved as root.
-        crate::hand_back(&ob.paths);
-        ob.sys("sudo", &["systemctl", "start", "karta"], Duration::from_secs(30)).await?;
+        start_service(ob).await?;
+        PAUSED.lock().expect("lock").take();
         ui::ok("service started again");
     }
     Ok(())
