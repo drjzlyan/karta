@@ -143,6 +143,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     ob.cfg.gateway.public_host = Some(st.dns_name.clone());
     ob.save()?;
     ui::ok(&format!("Karta's private URL: {}", ob.cfg.gateway.public_base()));
+    super::firewall::run(ob).await?;
     if which("tailscale").is_none() {
         ui::warn("tailscale binary not on PATH for this user; previews need it at runtime");
     }

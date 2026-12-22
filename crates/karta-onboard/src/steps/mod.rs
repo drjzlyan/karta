@@ -1,5 +1,6 @@
 //! One module per wizard step.
 
+pub mod firewall;
 pub mod link;
 pub mod models;
 pub mod service;
@@ -76,6 +77,8 @@ pub async fn pause_service(ob: &Onboard) -> anyhow::Result<bool> {
 
 pub async fn resume_service(ob: &Onboard, was_running: bool) -> anyhow::Result<()> {
     if was_running {
+        // First, or the service can't read what this step just saved as root.
+        crate::hand_back(&ob.paths);
         ob.sys("sudo", &["systemctl", "start", "karta"], Duration::from_secs(30)).await?;
         ui::ok("service started again");
     }

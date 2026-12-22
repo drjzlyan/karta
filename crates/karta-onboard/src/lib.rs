@@ -80,6 +80,11 @@ impl Step {
         }
     }
 
+    /// Steps that read or save keys.
+    fn needs_vault(self) -> bool {
+        !matches!(self, Step::System | Step::Tailscale | Step::Service)
+    }
+
     pub fn parse(s: &str) -> Option<Step> {
         Step::ALL.into_iter().find(|st| st.name() == s)
     }
@@ -208,8 +213,34 @@ fn give(p: &std::path::Path, uid: u32, gid: u32) {
     }
 }
 
+/// Start over with sudo: once the vault key is sealed, only root can open it.
+/// Returns only if that is declined or fails.
+fn rerun_with_sudo(steps: &[Step], dry_run: bool) -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut args: Vec<String> = vec!["onboard".into()];
+    args.extend(steps.iter().map(|s| s.name().to_string()));
+    if dry_run {
+        args.push("--dry-run".into());
+    }
+    ui::info("Your keys are sealed, so this needs sudo.");
+    if !ui::confirm(&format!("Run `sudo karta {}` now?", args.join(" ")), true)? {
+        anyhow::bail!("nothing was changed");
+    }
+    let mut cmd = std::process::Command::new("sudo");
+    // sudo drops the environment, and may not have this program on its PATH.
+    if let Some(home) = std::env::var_os("KARTA_HOME") {
+        let mut v = std::ffi::OsString::from("KARTA_HOME=");
+        v.push(home);
+        cmd.arg("env").arg(v);
+    }
+    Err(cmd.arg(std::env::current_exe()?).args(args).exec()).context("starting sudo")
+}
+
 /// Run the wizard: every step, or just the named ones.
 pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::Result<()> {
+    if karta_vault::needs_sudo(&paths.home) && (only.is_empty() || only.iter().any(|s| s.needs_vault())) {
+        return rerun_with_sudo(&only, dry_run);
+    }
     let mut ob = Onboard::new(paths, dry_run)?;
     let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
     println!(
@@ -238,7 +269,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         hand_back(&ob.paths);
         if let Err(e) = r {
             ui::warn(&format!("{} step failed: {e:#}", step.name()));
-            if !ui::confirm("Continue with the next step?", true)? {
+            if i + 1 == total || !ui::confirm("Continue with the next step?", true)? {
                 anyhow::bail!(
                     "stopped at step `{}`; re-run with `karta onboard {}`",
                     step.name(),

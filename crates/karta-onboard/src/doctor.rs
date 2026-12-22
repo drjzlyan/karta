@@ -107,6 +107,14 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
     };
 
     match ob.vault() {
+        Err(_) if karta_vault::needs_sudo(&paths.home) => {
+            r.add(
+                true,
+                Level::Fail,
+                "vault is sealed (`sudo karta doctor` also checks the keys and bots)",
+                "",
+            );
+        }
         Err(e) => {
             r.add(false, Level::Fail, format!("vault: {e:#}"), "`karta onboard workspace`");
         }
