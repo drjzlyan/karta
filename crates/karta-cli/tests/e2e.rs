@@ -811,3 +811,70 @@ async fn in_a_group_the_lead_answers_unless_another_bot_is_meant() {
     assert_eq!((&bot[..1], text.as_str()), ("2", "echo: nine"));
     stop(karta).await;
 }
+
+/// Setup stops the service while it uses the bots itself. Leaving it half-way
+/// must not leave the bots silent.
+#[tokio::test]
+async fn interrupted_onboarding_starts_the_service_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new().await;
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL)] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let active = bin.join("active");
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    // Ctrl+C while waiting for the phone, Ctrl+C at a question, window closed.
+    for (when, how) in
+        [("t.me/k_bot?start=", "ctrl-c"), ("already has a bot", "ctrl-c"), ("t.me/k_bot?start=", "close")]
+    {
+        std::fs::write(&active, "").unwrap();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+        cmd.args(["onboard", "telegram"]).env("KARTA_HOME", e.home()).env("PATH", &path);
+        cmd.env("STUBS", &bin).env("TERM", "xterm");
+        let term = rexpect::process::PtyProcess::new(cmd).unwrap();
+        let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = output.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 4096];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
+                sink.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+        let mut press = |keys: &str| std::io::Write::write_all(&mut keyboard, keys.as_bytes()).unwrap();
+        let (mut all, mut answered) = (String::new(), 0);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(30), "stuck. Screen:\n{}", plain(&all));
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+            if now != all {
+                all = now;
+                continue;
+            }
+            if plain(&all).contains(when) {
+                break;
+            }
+            if open_question(&plain(&all[answered..])).is_some() {
+                answered = all.len();
+                press("\r");
+            }
+        }
+        assert!(!active.exists(), "paused while setup runs");
+        if how == "ctrl-c" {
+            press("\x03");
+        } else {
+            // What a terminal sends when its window is closed.
+            let pid = term.child_pid.to_string();
+            assert!(Command::new("kill").args(["-HUP", &pid]).status().await.unwrap().success());
+        }
+        let start = Instant::now();
+        while !active.exists() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{how} at {when:?} left the service stopped");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
