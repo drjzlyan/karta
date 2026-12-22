@@ -179,7 +179,8 @@ async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<()> 
 /// Posts tool notices into the origin chat via the member's bot, falling back
 /// to the lead bot if the member's bot can't reach that chat.
 pub struct TelegramNotifier {
-    pub bot: Bot,
+    /// The agent's own bot. An agent without one speaks through `fallback`.
+    pub bot: Option<Bot>,
     pub fallback: Option<Bot>,
 }
 
@@ -197,18 +198,20 @@ impl TelegramNotifier {
 impl Notifier for TelegramNotifier {
     async fn notify(&self, origin: &Origin, n: Notice) -> anyhow::Result<()> {
         let chat = ChatId(origin.chat.parse::<i64>()?);
-        match send_notice(&self.bot, chat, &n).await {
-            Ok(()) => Ok(()),
-            Err(e) => match &self.fallback {
-                Some(lead) => {
-                    warn!("member bot couldn't reach chat ({e}); using lead bot");
-                    let mut n = n;
-                    n.text = format!("[{}] {}", origin.agent, n.text);
-                    send_notice(lead, chat, &n).await
-                }
-                None => Err(e),
+        let e = match &self.bot {
+            Some(bot) => match send_notice(bot, chat, &n).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
             },
+            None => anyhow::anyhow!("{} has no bot", origin.agent),
+        };
+        let Some(lead) = &self.fallback else { return Err(e) };
+        if self.bot.is_some() {
+            warn!("member bot couldn't reach chat ({e}); using lead bot");
         }
+        let mut n = n;
+        n.text = format!("[{}] {}", origin.agent, n.text);
+        send_notice(lead, chat, &n).await
     }
 }
 

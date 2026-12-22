@@ -114,7 +114,7 @@ const pages = {
       h('h1', null, 'Overview'),
       h('h2', null, 'Agents'),
       list(o.agents.map((a) => h('a', { href: `#/agents/${seg(a.name)}` }, h('strong', null, a.name), a.role,
-        h('small', null, a.lead ? 'Lead, ' : '', a.running ? h('span', { class: 'good' }, 'running') : h('span', { class: 'warn' }, 'no working bot'))))),
+        h('small', null, a.lead ? 'Lead, ' : '', a.running ? h('span', { class: 'good' }, 'running') : h('span', { class: 'warn' }, 'no bot, works through the lead'))))),
       h('h2', null, 'Model plan'), h('p', null, o.quota || 'Usage is not available right now.'),
       h('h2', null, 'Next scheduled task'),
       h('p', null, o.next_task ? `${o.next_task.next}, ${o.next_task.agent}: ${o.next_task.prompt}` : 'Nothing is scheduled.'),
@@ -176,7 +176,7 @@ const pages = {
         h('div', { class: 'row' }, !f.lead && action('Remove agent', async () => { await api('DELETE', `/agents/${seg(name)}`); go('#/agents'); },
           { kind: 'risky', ok: 'Agent removed', sure: `Remove ${name}? Its scheduled tasks are cancelled. Its files are kept in retired-agents.` })),
       h('h2', null, 'Telegram bot'),
-      h('p', null, a.has_bot ? 'A bot token is saved.' : 'No bot yet. Create one with @BotFather on Telegram and paste its token here.'),
+      h('p', null, a.has_bot ? 'A bot token is saved.' : 'No bot yet, so it works through the lead. Create one with @BotFather on Telegram and paste its token here. If BotFather asks you to wait, try again tomorrow.'),
       field(a.has_bot ? 'Replace the token' : 'Token', token),
       action('Save token', async () => {
         if (!token.value.trim()) throw new Error('Paste the token first.');

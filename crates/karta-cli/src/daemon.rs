@@ -26,6 +26,9 @@ use crate::runtime::Runtime;
 struct Member {
     agent: Arc<Agent>,
     notifier: Arc<TelegramNotifier>,
+    /// Without one, the agent works through the lead: it takes handed-over and
+    /// scheduled work, and its messages come from the lead's bot.
+    has_bot: bool,
 }
 
 struct Daemon {
@@ -258,7 +261,8 @@ impl CommandHandler for Commands {
             }
             "team" => {
                 let line = |a: &karta_core::config::AgentDef| {
-                    let off = if d.members.contains_key(&a.file.name) { "" } else { " (no bot yet)" };
+                    let on = d.members.get(&a.file.name).is_some_and(|m| m.has_bot);
+                    let off = if on { "" } else { " (no bot yet, ask me instead)" };
                     format!("{} {} — {}{off}", if a.file.lead { "★" } else { "•" }, a.file.name, a.file.role)
                 };
                 let list: Vec<String> = d.rt.agents.iter().map(line).collect();
@@ -379,7 +383,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     let mut bots = Vec::new();
     for def in &rt.agents {
         let Some(handle) = def.file.telegram_bot.as_deref() else {
-            warn!(agent = %def.file.name, "no telegram_bot configured; skipping");
+            info!(agent = %def.file.name, "no telegram_bot configured; works through the lead");
             continue;
         };
         let name = parse_handle(handle).context("telegram_bot must be a secret:// handle")?;
@@ -407,7 +411,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
             fallback: fallback.clone(),
             owners: owners.clone(),
         });
-        let notifier = Arc::new(TelegramNotifier { bot: bot.clone(), fallback });
+        let notifier = Arc::new(TelegramNotifier { bot: Some(bot.clone()), fallback });
         let guard = Arc::new(ApprovalGuard::new(broker.clone(), approver, timeout));
         let agent = rt.build_agent(&def, guard, notifier.clone())?;
         let ctx = BotCtx::new(
@@ -418,8 +422,16 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
             inbox.clone(),
             name == lead,
         );
-        members.insert(name.clone(), Member { agent, notifier });
+        members.insert(name.clone(), Member { agent, notifier, has_bot: true });
         starts.push((name, bot, ctx));
+    }
+    for def in rt.agents.iter().filter(|d| !starts.iter().any(|(n, _, _)| *n == d.file.name)) {
+        let approver =
+            Arc::new(TelegramApprover { bot: lead_bot.clone(), fallback: None, owners: owners.clone() });
+        let notifier = Arc::new(TelegramNotifier { bot: None, fallback: Some(lead_bot.clone()) });
+        let guard = Arc::new(ApprovalGuard::new(broker.clone(), approver, timeout));
+        let agent = rt.build_agent(def, guard, notifier.clone())?;
+        members.insert(def.file.name.clone(), Member { agent, notifier, has_bot: false });
     }
     let d = Arc::new(Daemon { rt, owners, members, lead });
     let _ = commands.0.set(d.clone());
@@ -445,7 +457,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
         skills: d.rt.skills.clone(),
         mcp: d.rt.mcp.clone(),
         scheduler: d.rt.scheduler.clone(),
-        running: d.members.keys().cloned().collect(),
+        running: d.members.iter().filter(|(_, m)| m.has_bot).map(|(n, _)| n.clone()).collect(),
         restart: restart.clone(),
         tell,
     });

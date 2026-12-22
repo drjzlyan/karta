@@ -128,7 +128,12 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
                     None => None,
                 };
                 let Some(token) = token else {
-                    r.add(false, Level::Fail, format!("{name}: no Telegram bot"), "`karta onboard telegram`");
+                    let (level, what) = if a.file.lead {
+                        (Level::Fail, format!("{name}: no Telegram bot"))
+                    } else {
+                        (Level::Warn, format!("{name}: no Telegram bot yet, works through the lead's"))
+                    };
+                    r.add(false, level, what, "`karta onboard telegram`");
                     continue;
                 };
                 let me = tokio::time::timeout(

@@ -44,7 +44,9 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
 }
 
 async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
-    let agents = load_agents(&ob.cfg.agents_dir())?;
+    let mut agents = load_agents(&ob.cfg.agents_dir())?;
+    // The others can work through the lead's bot, so that one comes first.
+    agents.sort_by_key(|a| !a.file.lead);
     if agents.is_empty() {
         anyhow::bail!("no agents yet; run `karta onboard team` first");
     }
@@ -59,7 +61,16 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
         {
             vault.resolve(&secret, "telegram").await?
         } else {
-            create_bot(&ob.cfg.telegram, a, &vault, &secret).await?
+            match create_bot(ob, a, &vault, &secret, bots.is_empty()).await? {
+                Some(token) => token,
+                None => {
+                    ui::info(&format!(
+                        "{} works through {} for now. `karta onboard telegram` adds its bot later.",
+                        a.file.name, bots[0].0.file.name
+                    ));
+                    continue;
+                }
+            }
         };
         let bot = make_bot(token.expose_secret(), &ob.cfg.telegram);
         let me = bot.get_me().await?;
@@ -72,12 +83,24 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
     pair(ob, &bots).await
 }
 
+/// `None` if the owner skips it, which only the first bot doesn't allow.
 async fn create_bot(
-    cfg: &karta_core::config::TelegramConfig,
+    ob: &Onboard,
     a: &AgentDef,
     vault: &karta_vault::FileVault,
     secret: &str,
-) -> anyhow::Result<SecretString> {
+    first: bool,
+) -> anyhow::Result<Option<SecretString>> {
+    let state = ob.paths.state_dir();
+    if !first && crate::bots::left(&state) == 0 {
+        let n = crate::bots::PER_DAY;
+        ui::warn(&format!(
+            "You created {n} bots in the last day. Telegram often asks for a day's wait after that."
+        ));
+        if !ui::confirm(&format!("Try to create the one for {} anyway?", a.file.name), false)? {
+            return Ok(None);
+        }
+    }
     let username = suggest_username(&a.file.name);
     let display = capitalize(&a.file.name);
     println!("\n  Create a bot for {} ({}):", display, a.file.role);
@@ -87,19 +110,31 @@ async fn create_bot(
     println!("   3. Name:     {display}");
     println!("   4. Username: {username}   (any free name ending in 'bot' works)");
     println!("   5. Copy the token BotFather sends back.");
+    if !first {
+        println!("  If BotFather asks you to wait, press Enter to skip this one for now.");
+    }
     loop {
-        let token = ui::secret(&format!("Token for {display} (hidden)"))?;
+        let token = if first {
+            ui::secret(&format!("Token for {display} (hidden)"))?
+        } else {
+            match ui::secret_or_skip(&format!("Token for {display} (hidden, Enter to skip)"))? {
+                Some(t) => t,
+                None => return Ok(None),
+            }
+        };
         let token = token.trim().to_string();
-        match make_bot(&token, cfg).get_me().await {
+        match make_bot(&token, &ob.cfg.telegram).get_me().await {
             Ok(me) => {
                 vault.put(secret, SecretString::from(token.clone()), vec!["telegram".into()]).await?;
                 ui::ok(&format!("token works (@{}) and is saved as secret://{secret}", me.username()));
-                return Ok(SecretString::from(token));
+                crate::bots::record(&state)?;
+                return Ok(Some(SecretString::from(token)));
             }
             Err(e) => {
                 ui::warn(&format!("Telegram rejected that token: {e}"));
                 if !ui::confirm("Try again?", true)? {
-                    anyhow::bail!("no token for {}", a.file.name);
+                    anyhow::ensure!(!first, "no token for {}", a.file.name);
+                    return Ok(None);
                 }
             }
         }
