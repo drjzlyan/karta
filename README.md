@@ -29,7 +29,14 @@ Then:
 karta onboard
 ```
 
-To upgrade, install again and run `karta onboard service`.
+To upgrade a machine where Karta runs as a service, install again as above, then replace the program the service uses:
+
+```sh
+sudo install -m 755 ~/.local/bin/karta /usr/local/bin/karta
+sudo systemctl restart karta
+```
+
+With Homebrew, the first line is `sudo install -m 755 "$(brew --prefix)/bin/karta" /usr/local/bin/karta`. Your agents, keys and memory stay as they are.
 
 `onboard` asks for everything: Synthetic key, models, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
 
