@@ -20,7 +20,7 @@ cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 The first two install the newest full release. To try a test release, name it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.1 sh
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.2 sh
 ```
 
 Then:
