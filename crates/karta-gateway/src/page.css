@@ -1,0 +1,29 @@
+/* Pages opened from Telegram, so phones first. Same look as the console. */
+@font-face { font-family: Oxanium; src: url(/oxanium.woff2) format("woff2"); font-weight: 200 800; font-display: swap; }
+:root {
+  color-scheme: dark;
+  --page: #10122b; --sheet: #1a1d42; --field: #161937; --ink: #eef0ff; --faint: #abb0da; --rule: #343a72; --edge: #7077b5;
+  --brand: #4fd8ff; --add: #17422f; --del: #54223a; --hunk: #b9a0ff;
+}
+* { box-sizing: border-box; }
+html { background: #10122b; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { font: 1rem/1.5 system-ui, sans-serif; color: var(--ink); background: var(--page) radial-gradient(130% 15rem at 50% -7rem, color-mix(in srgb, var(--brand) 60%, transparent), transparent) no-repeat; min-height: 100dvh; max-width: 46rem; margin: 0 auto; overflow-wrap: anywhere;
+  padding: 1.25rem max(1rem, env(safe-area-inset-right)) calc(2rem + env(safe-area-inset-bottom)) max(1rem, env(safe-area-inset-left)); }
+h1, h2, h3 { font-family: Oxanium, system-ui, sans-serif; line-height: 1.25; margin: 0 0 .75rem; }
+h1, h2 { color: var(--brand); } h1 { font-size: 2rem; } h2 { font-size: 1.6rem; }
+h3 { margin-top: 2rem; }
+a { color: inherit; }
+label { display: block; margin: 0 0 1.1rem; font-weight: 600; }
+input, button { font: inherit; width: 100%; min-height: 3rem; padding: .6rem .8rem; border-radius: 4px; }
+input { margin-top: .25rem; border: 1px solid var(--edge); background: var(--field); color: inherit; }
+button { background: var(--brand); color: var(--page); border: 0; font-weight: 600; cursor: pointer; touch-action: manipulation; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+ul { list-style: none; padding: 0; margin: 0 0 1.5rem; border-top: 1px solid var(--rule); }
+li { padding: .7rem 0; border-bottom: 1px solid var(--rule); }
+li > a:first-child { display: inline-block; min-height: 1.5rem; }
+li > a:only-child { display: block; margin: -.7rem 0; padding: .7rem 0; }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: .9em; }
+.muted { color: var(--faint); font-size: .9rem; }
+pre { overflow: auto; background: var(--sheet); padding: .8rem; font: .8125rem/1.5 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: normal; }
+.add { background: var(--add); } .del { background: var(--del); } .hunk { color: var(--hunk); }
+@media (min-width: 40rem) { body { padding-top: 2.5rem; } form button { width: auto; min-width: 12rem; } }

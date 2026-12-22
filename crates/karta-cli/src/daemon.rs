@@ -207,7 +207,7 @@ struct Commands(std::sync::OnceLock<Arc<Daemon>>);
 const HELP: &str = "/status – what I'm using\n/stop – stop the current task\n/reset – start a new conversation\n\
     /model – show or change my model\n/previews – running previews\n/secrets – saved keys (names only)\n\
     /skills – what I know how to do\n/schedule – my scheduled tasks\n/team – who is on the team\n\
-    /setup – link a device, check the setup";
+    /console – change agents, skills, memory and settings\n/setup – link a device, check the setup";
 
 #[async_trait]
 impl CommandHandler for Commands {
@@ -301,6 +301,19 @@ impl CommandHandler for Commands {
                     "Nothing scheduled.",
                 )
             }
+            "console" => {
+                if origin.chat.starts_with('-') {
+                    "Send me /console in our private chat.".to_string()
+                } else {
+                    match karta_console::sign_in_link(&d.rt.paths, &d.rt.config) {
+                        Ok(url) => {
+                            buttons.push(vec![Button::Url { label: "Open the console".into(), url }]);
+                            "Your console link. It works once, on a linked device, for 10 minutes.".into()
+                        }
+                        Err(e) => format!("I couldn't make a link: {e:#}"),
+                    }
+                }
+            }
             "setup" => {
                 // Group chats have negative ids; a link must only reach the owner.
                 if origin.chat.starts_with('-') {
@@ -325,7 +338,8 @@ impl CommandHandler for Commands {
     }
 }
 
-pub async fn run(paths: KartaPaths) -> anyhow::Result<()> {
+/// Returns true if the owner asked for a restart.
+pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     let rt = Runtime::load(paths).await?;
     let owners = Arc::new(Owners::load(rt.paths.state_dir(), &rt.config.telegram.owners));
     if owners.all().await.is_empty() {
@@ -386,7 +400,29 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<()> {
     // Gateway: previews, generated files, key-entry page.
     let gw = d.rt.gateway.clone();
     gw.previews.cleanup_stale().await;
-    let mut gateway_task = tokio::spawn(karta_gateway::serve(gw.clone()));
+    let restart = Arc::new(tokio::sync::Notify::new());
+    let (tell, mut told) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let console = karta_console::Console::new(karta_console::Parts {
+        paths: d.rt.paths.clone(),
+        gateway: gw.clone(),
+        vault: d.rt.vault.clone(),
+        provider: d.rt.provider.clone(),
+        memory: d.rt.memory.clone(),
+        skills: d.rt.skills.clone(),
+        mcp: d.rt.mcp.clone(),
+        scheduler: d.rt.scheduler.clone(),
+        running: d.members.keys().cloned().collect(),
+        restart: restart.clone(),
+        tell,
+    });
+    let d2 = d.clone();
+    tokio::spawn(async move {
+        while let Some(text) = told.recv().await {
+            d2.tell_owners(&text).await;
+        }
+    });
+    let mut gateway_task =
+        tokio::spawn(karta_gateway::serve_with(gw.clone(), karta_console::router(console)));
     let reaper = gw.clone();
     tokio::spawn(async move {
         loop {
@@ -419,8 +455,12 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<()> {
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let result = loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => break Ok(()),
-            _ = sigterm.recv() => break Ok(()),
+            _ = tokio::signal::ctrl_c() => break Ok(false),
+            _ = sigterm.recv() => break Ok(false),
+            _ = restart.notified() => {
+                info!("restarting on request");
+                break Ok(true);
+            }
             g = &mut gateway_task => break Err(anyhow::anyhow!("gateway stopped: {:?}", g.map(|r| r.map_err(|e| e.to_string())))),
             joined = tasks.join_next() => match joined {
                 None => break Err(anyhow::anyhow!("all Telegram bots stopped")),

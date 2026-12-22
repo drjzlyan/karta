@@ -530,3 +530,157 @@ async fn onboarding_from_nothing_to_a_working_team() {
     e.expect("scout replied").await;
     stop(karta).await;
 }
+
+#[tokio::test]
+async fn the_console_edits_everything_and_only_for_the_owner() {
+    let e = Env::new().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    let cfg = cfg.replace("allowed_logins = [\"me@", "allowed_logins = [\"other@example.com\", \"me@");
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    let karta = e.start();
+    let ws = e.dir.path().join("ws");
+    let base = format!("http://127.0.0.1:{}/console", e.gateway);
+    let http = reqwest::Client::new();
+
+    // The link comes on Telegram; the token is after the `#`.
+    e.say(OWNER, "/console");
+    let (_, text, _) = e.expect("console link").await;
+    let link = text.split_once("/console#").unwrap().1.split_whitespace().next().unwrap().to_string();
+    let sign_in = async |login: Option<&str>, link: &str| {
+        let mut r = http.post(format!("{base}/sign-in")).json(&json!({"link": link}));
+        if let Some(l) = login {
+            r = r.header("Tailscale-User-Login", l);
+        }
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or_default())
+    };
+    assert_eq!(sign_in(None, &link).await.0, 403, "not through the tailnet");
+    assert_eq!(sign_in(Some("evil@example.com"), &link).await.0, 403, "not linked");
+    assert_eq!(sign_in(Some("me@example.com"), &"0".repeat(64)).await.0, 401, "guessed");
+    let (status, v) = sign_in(Some("me@example.com"), &link).await;
+    assert_eq!(status, 200);
+    let session = v["session"].as_str().unwrap().to_string();
+    assert_eq!(sign_in(Some("me@example.com"), &link).await.0, 401, "works once");
+    e.expect("signed in to the console").await;
+
+    let call = async |who: &str, key: &str, method: &str, path: &str, body: Value| {
+        let mut r = http.request(method.parse().unwrap(), format!("{base}/api{path}"));
+        r = r.header("Tailscale-User-Login", who).header("x-karta-session", key);
+        if !body.is_null() {
+            r = r.json(&body);
+        }
+        let r = r.send().await.unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap_or_default())
+    };
+    // A forged login header is not enough, and a session is tied to its login.
+    for (who, key) in
+        [("me@example.com", ""), ("me@example.com", link.as_str()), ("other@example.com", session.as_str())]
+    {
+        for (method, path) in [("GET", "/agents"), ("GET", "/keys"), ("POST", "/restart"), ("PUT", "/config")]
+        {
+            assert_eq!(call(who, key, method, path, Value::Null).await.0, 401, "{who} {method} {path}");
+        }
+    }
+    let me = async |method: &str, path: &str, body: Value| {
+        call("me@example.com", &session, method, path, body).await
+    };
+    let ok = async |method: &str, path: &str, body: Value| {
+        let (status, v) = me(method, path, body).await;
+        assert_eq!(status, 200, "{method} {path}: {v}");
+        v
+    };
+    const NONE: Value = Value::Null;
+
+    // Agents.
+    let v = ok("GET", "/agents", NONE).await;
+    let scout =
+        v["agents"].as_array().unwrap().iter().find(|a| a["file"]["name"] == "scout").unwrap().clone();
+    let put = |role: &str, soul: &str, was: &str| {
+        let mut file = scout["file"].clone();
+        file["role"] = json!(role);
+        json!({"file": file, "soul": soul, "heartbeat": "", "was_soul": was, "was_heartbeat": ""})
+    };
+    ok("PUT", "/agents/scout", put("finds things", "You are Scout.", "")).await;
+    assert_eq!(std::fs::read_to_string(ws.join("agents/scout/SOUL.md")).unwrap(), "You are Scout.");
+    assert_eq!(me("PUT", "/agents/scout", put("x", "lost update", "")).await.0, 409, "changed meanwhile");
+    let mut bad = put("x", "s", "You are Scout.");
+    bad["file"]["tools"] = json!(["no_such_tool"]);
+    assert_eq!(me("PUT", "/agents/scout", bad).await.0, 400);
+    assert_eq!(me("DELETE", "/agents/main", NONE).await.0, 400, "the lead stays");
+    ok("POST", "/agents", json!({"name": "vega", "role": "writer"})).await;
+    assert_eq!(me("POST", "/agents", json!({"name": "../x", "role": "r"})).await.0, 400);
+    ok("DELETE", "/agents/vega", NONE).await;
+    assert!(!ws.join("agents/vega").exists() && ws.join("retired-agents").exists());
+
+    // Skills, with files that stay inside.
+    let skill = json!({"description": "How to brew", "body": "Boil water."});
+    ok("PUT", "/skills/tea", skill.clone()).await;
+    assert_eq!(me("PUT", "/skills/tea", skill).await.0, 409, "already there");
+    ok("PUT", "/skills/tea/file", json!({"path": "scripts/a.sh", "text": "echo hi"})).await;
+    assert_eq!(ok("GET", "/skills/tea/file?path=scripts/a.sh", NONE).await["text"], "echo hi");
+    for path in ["../../agents/main/agent.toml", "/etc/passwd", "SKILL.md"] {
+        assert_eq!(me("PUT", "/skills/tea/file", json!({"path": path, "text": "x"})).await.0, 400, "{path}");
+    }
+    e.say(OWNER, "/skills");
+    e.expect("tea — How to brew").await;
+    ok("DELETE", "/skills/tea", NONE).await;
+
+    // MCP servers, memory, schedule, keys.
+    ok("PUT", "/mcp/docs", json!({"url": "http://127.0.0.1:1/mcp"})).await;
+    assert_eq!(me("PUT", "/mcp/docs", json!({"url": "http://a", "command": "b"})).await.0, 400);
+    assert_eq!(me("GET", "/mcp/docs/tools", NONE).await.0, 400, "nothing listens there");
+    ok("DELETE", "/mcp/docs", NONE).await;
+    ok("POST", "/memory", json!({"text": "Likes green tea", "importance": 3})).await;
+    let id = ok("GET", "/memory?q=GREEN", NONE).await["facts"][0]["id"].as_i64().unwrap();
+    ok("PUT", &format!("/memory/{id}"), json!({"text": "Likes black tea", "importance": 5})).await;
+    let f = ok("GET", "/memory?q=tea", NONE).await["facts"].clone();
+    assert!(f.as_array().unwrap().len() == 1 && f[0]["text"] == "Likes black tea", "{f}");
+    ok("DELETE", &format!("/memory/{id}"), NONE).await;
+    assert_eq!(ok("GET", "/memory?q=tea", NONE).await["facts"], json!([]));
+    let t = ok("POST", "/schedule", json!({"agent": "scout", "prompt": "look", "cron": "0 9 * * *"})).await;
+    assert_eq!(
+        me("POST", "/schedule", json!({"agent": "scout", "prompt": "p", "at": "2001-01-01T00:00"})).await.0,
+        400
+    );
+    ok("DELETE", &format!("/schedule/scout/{}", t["id"].as_str().unwrap()), NONE).await;
+    ok("PUT", "/keys", json!({"name": "github", "value": KEY, "scopes": ["shell"]})).await;
+    ok("PUT", "/keys", json!({"name": "github", "scopes": ["browser"]})).await;
+    let keys = ok("GET", "/keys", NONE).await.to_string();
+    assert!(keys.contains("browser") && !keys.contains(KEY), "values are never shown");
+
+    // Settings: checked, then applied by a restart in place.
+    let text = ok("GET", "/config", NONE).await["text"].as_str().unwrap().to_string();
+    for broken in ["nonsense [".to_string(), text.replace("127.0.0.1", "0.0.0.0")] {
+        assert_eq!(me("PUT", "/config", json!({"text": broken, "was": text})).await.0, 400);
+    }
+    let new = format!(
+        "{text}\n[models]\nmain = \"syn:changed\"\nsmall = \"s\"\nvision = \"v\"\nbackground = \"b\"\nembedding = \"e\"\n"
+    );
+    ok("PUT", "/config", json!({"text": new, "was": text})).await;
+    assert_eq!(ok("GET", "/overview", NONE).await["restart_needed"], true);
+    let pid = karta.id();
+    ok("POST", "/restart", NONE).await;
+    let start = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let r = http.get(format!("{base}/api/overview")).header("Tailscale-User-Login", "me@example.com");
+        // Still signed in after the restart.
+        if let Ok(r) = r.header("x-karta-session", &session).send().await
+            && r.json::<Value>().await.is_ok_and(|v| v["restart_needed"] == false)
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "did not come back:\n{}", e.log());
+    }
+    assert_eq!(karta.id(), pid);
+    e.say(OWNER, "/status");
+    e.expect("model: syn:changed").await;
+
+    // Signing out ends the session; nothing secret was written in the clear.
+    e.cli(&["console", "--sign-out"], "").await;
+    assert_eq!(me("GET", "/agents", NONE).await.0, 401);
+    let state = std::fs::read_to_string(e.home().join("state/console.json")).unwrap();
+    assert!(!state.contains(&session) && !e.log().contains(&session) && !e.log().contains(KEY));
+    stop(karta).await;
+}

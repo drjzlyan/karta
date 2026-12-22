@@ -96,14 +96,17 @@ impl SkillStore {
             .collect()
     }
 
-    fn save(
+    pub fn save(
         &self,
         name: &str,
         description: &str,
         body: &str,
         files: &[(PathBuf, String)],
     ) -> anyhow::Result<PathBuf> {
-        let dir = self.dir.join(name);
+        if !valid_name(name) {
+            bail!("`{name}`: use lowercase letters, digits and dashes");
+        }
+        let dir = self.folder(name).unwrap_or_else(|| self.dir.join(name));
         std::fs::create_dir_all(&dir)?;
         let front = serde_yaml_ng::to_string(&json!({"name": name, "description": description}))?;
         for (rel, text) in files {
@@ -114,6 +117,28 @@ impl SkillStore {
         // SKILL.md last: the skill only becomes visible once it is complete.
         std::fs::write(dir.join("SKILL.md"), format!("---\n{front}---\n{}\n", body.trim()))?;
         Ok(dir)
+    }
+}
+
+impl SkillStore {
+    /// The folder of an installed (not built-in) skill.
+    pub fn folder(&self, name: &str) -> Option<PathBuf> {
+        self.all().into_iter().find(|s| s.name == name)?.dir
+    }
+
+    /// Extra files of an installed skill, relative to its folder.
+    pub fn files(&self, name: &str) -> Vec<String> {
+        self.folder(name).map(|d| list_files(&d)).unwrap_or_default()
+    }
+
+    /// Take a skill out of use. Its folder is kept in `.removed/`.
+    pub fn remove(&self, name: &str) -> anyhow::Result<()> {
+        let dir = self.folder(name).with_context(|| format!("`{name}` is not an installed skill"))?;
+        let bin = self.dir.join(".removed");
+        std::fs::create_dir_all(&bin)?;
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis();
+        std::fs::rename(dir, bin.join(format!("{name}-{stamp}")))?;
+        Ok(())
     }
 }
 

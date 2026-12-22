@@ -283,6 +283,20 @@ impl FileVault {
     }
 }
 
+impl FileVault {
+    /// Change who may use a secret, without touching its value.
+    pub async fn set_scopes(&self, name: &str, scopes: Vec<String>) -> anyhow::Result<()> {
+        if scopes.is_empty() {
+            bail!("name at least one tool or server, or * for all");
+        }
+        let mut st = self.state.lock().await;
+        self.mutate(&mut st, |data| {
+            data.entries.get_mut(name).with_context(|| format!("no secret `{name}`"))?.scopes = scopes;
+            Ok(())
+        })
+    }
+}
+
 fn read_file(path: &Path, cipher: &XChaCha20Poly1305) -> anyhow::Result<(Data, Stamp)> {
     if !path.is_file() {
         return Ok((Data::default(), None));

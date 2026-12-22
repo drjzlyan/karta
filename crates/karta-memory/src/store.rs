@@ -350,6 +350,34 @@ impl Store {
         Ok(())
     }
 
+    /// Facts for the console, newest first: any agent, faded ones included.
+    pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<(Fact, bool)>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {FACT_COLS}, f.status FROM facts f WHERE f.status IN ('active', 'faded')
+             AND instr(lower(f.text), lower(?1)) > 0 ORDER BY f.id DESC LIMIT ?2"
+        ))?;
+        let rows = st.query_map(params![query, limit as i64], |r| {
+            Ok((row_to_fact(r)?, r.get::<_, String>(8)? == "active"))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Correct a fact by hand. A faded one comes back.
+    pub fn edit(&mut self, id: i64, text: &str, importance: f64) -> anyhow::Result<bool> {
+        let tx = self.db.transaction()?;
+        let n = tx.execute(
+            "UPDATE facts SET embedding = CASE WHEN text = ?2 THEN embedding END, text = ?2, importance = ?3,
+             strength = max(strength, 1), last_used = ?4, status = 'active' WHERE id = ?1",
+            params![id, text, importance.clamp(1.0, 5.0), now()],
+        )?;
+        if n > 0 {
+            tx.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
+            tx.execute("INSERT INTO facts_fts(rowid, text) VALUES(?, ?)", params![id, text])?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
     /// Forget on request: the text is really deleted.
     pub fn delete(&mut self, agent: &str, id: i64) -> anyhow::Result<bool> {
         let tx = self.db.transaction()?;

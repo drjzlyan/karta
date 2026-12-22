@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0-rc.1"
+version = "0.1.0-rc.2"
 edition = "2024"
 license = "MIT"
 rust-version = "1.89"
@@ -21,9 +21,11 @@ karta-skills = { path = "crates/karta-skills" }
 karta-mcp = { path = "crates/karta-mcp" }
 karta-memory = { path = "crates/karta-memory" }
 karta-browser = { path = "crates/karta-browser" }
+karta-console = { path = "crates/karta-console" }
 karta-scheduler = { path = "crates/karta-scheduler" }
 
 anyhow = "1"
+sha2 = "0.10"
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

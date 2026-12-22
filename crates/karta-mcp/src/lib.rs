@@ -255,6 +255,50 @@ impl McpHub {
         simplify(serde_json::to_value(r)?)
     }
 
+    /// Add or change a server. The next use connects again.
+    pub async fn put_server(&self, name: &str, cfg: ServerConfig) -> anyhow::Result<()> {
+        if ident(name) != name {
+            bail!("`{name}`: use letters, digits and _ only");
+        }
+        if cfg.url.is_some() == cfg.command.is_some() {
+            bail!("give either a URL or a command");
+        }
+        if cfg.auth.as_deref().is_some_and(|a| parse_handle(a).is_none()) {
+            bail!("the key must be a handle like secret://name");
+        }
+        let mut servers = self.servers()?;
+        servers.insert(name.into(), cfg);
+        self.write(servers)?;
+        self.disconnect(name).await;
+        Ok(())
+    }
+
+    pub async fn remove_server(&self, name: &str) -> anyhow::Result<()> {
+        let mut servers = self.servers()?;
+        servers.remove(name).with_context(|| format!("no MCP server `{name}`"))?;
+        self.write(servers)?;
+        self.disconnect(name).await;
+        Ok(())
+    }
+
+    /// Connect now and list the tools: name, description, read-only.
+    pub async fn tools(&self, name: &str) -> anyhow::Result<Vec<(String, String, bool)>> {
+        let c = self.conn(name).await?;
+        Ok(c.tools.iter().map(|t| (t.name.clone(), t.description.clone(), t.read_only)).collect())
+    }
+
+    fn write(&self, servers: BTreeMap<String, ServerConfig>) -> anyhow::Result<()> {
+        let tmp = self.config.with_extension("tmp");
+        std::fs::write(&tmp, toml::to_string_pretty(&McpFile { servers })?)?;
+        std::fs::rename(tmp, &self.config)?;
+        Ok(())
+    }
+
+    async fn disconnect(&self, name: &str) {
+        self.conns.lock().await.remove(name);
+        self.known.write().expect("lock").remove(name);
+    }
+
     /// Add a server to `mcp.toml` and connect to it; undone if it can't connect.
     pub async fn add_server(&self, name: &str, cfg: ServerConfig) -> anyhow::Result<String> {
         if ident(name) != name {
@@ -265,7 +309,7 @@ impl McpHub {
         if servers.insert(name.into(), cfg).is_some() {
             bail!("there is already a server called `{name}`");
         }
-        std::fs::write(&self.config, toml::to_string_pretty(&McpFile { servers })?)?;
+        self.write(servers)?;
         match self.api(name).await {
             Ok(api) => Ok(api),
             Err(e) => {

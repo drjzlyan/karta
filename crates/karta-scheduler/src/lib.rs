@@ -103,6 +103,13 @@ impl Scheduler {
         Ok(v)
     }
 
+    /// Every agent's tasks, next first.
+    pub fn all(&self) -> anyhow::Result<Vec<Task>> {
+        let mut v = self.read()?;
+        v.sort_by_key(|t| t.next);
+        Ok(v)
+    }
+
     pub fn cancel(&self, agent: &str, id: &str) -> anyhow::Result<bool> {
         self.update(|tasks| {
             let before = tasks.len();
@@ -152,7 +159,7 @@ impl Scheduler {
     }
 }
 
-fn parse_at(s: &str) -> anyhow::Result<DateTime<Local>> {
+pub fn parse_at(s: &str) -> anyhow::Result<DateTime<Local>> {
     if let Ok(t) = DateTime::parse_from_rfc3339(s) {
         return Ok(t.with_timezone(&Local));
     }

@@ -206,12 +206,17 @@ impl Gateway {
 
 /// Bind the local listener and serve until the process stops.
 pub async fn serve(gw: Arc<Gateway>) -> anyhow::Result<()> {
+    serve_with(gw, axum::Router::new()).await
+}
+
+/// Like [`serve`], with more pages next to the gateway's own.
+pub async fn serve_with(gw: Arc<Gateway>, more: axum::Router) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&gw.cfg.listen).await?;
     let addr = listener.local_addr()?;
     if !addr.ip().is_loopback() {
         anyhow::bail!("gateway.listen must be a loopback address, got {addr}");
     }
     tracing::info!(%addr, public = %gw.base_url(), "gateway listening");
-    axum::serve(listener, web::router(gw)).await?;
+    axum::serve(listener, web::router(gw).merge(more)).await?;
     Ok(())
 }

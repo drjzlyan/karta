@@ -1,0 +1,102 @@
+/* Night sky with a lit horizon, and one brand colour on every screen.
+   Written for phones first; the one width query at the end adds the desktop layout. */
+@font-face { font-family: Oxanium; src: url(/oxanium.woff2) format("woff2"); font-weight: 200 800; font-display: swap; }
+:root {
+  color-scheme: dark;
+  --page: #10122b; --sheet: #1a1d42; --field: #161937; --ink: #eef0ff; --faint: #abb0da; --rule: #343a72; --edge: #7077b5;
+  --brand: #4fd8ff;
+  --good: #5fe39a; --warn: #ffc766; --bad: #ff8792;
+  --bar: calc(4rem + env(safe-area-inset-bottom));
+  --display: Oxanium, system-ui, sans-serif; --ui: system-ui, sans-serif; --code: ui-monospace, Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body { margin: 0; min-height: 100dvh; background: var(--page) radial-gradient(130% 15rem at 50% -7rem, color-mix(in srgb, var(--brand) 60%, transparent), transparent) no-repeat; color: var(--ink); font: 1rem/1.5 var(--ui); -webkit-tap-highlight-color: transparent; }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+/* Tabs within reach of the thumb. */
+#spine { position: fixed; inset: auto 0 0; z-index: 2; height: var(--bar); padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); display: flex; background: var(--sheet); border-top: 1px solid var(--rule); }
+#spine b, #spine .far { display: none; }
+#spine a { flex: 1; display: grid; place-items: center; align-content: center; gap: .15rem; color: var(--faint); text-decoration: none; font: 500 .8125rem/1.2 var(--ui); border-top: 3px solid transparent; }
+svg { width: 1.5rem; height: 1.5rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+#spine a[aria-current] { color: var(--brand); border-color: var(--brand); background: linear-gradient(color-mix(in srgb, var(--brand) 22%, transparent), transparent); }
+
+#page { padding: 1.25rem max(1rem, env(safe-area-inset-right)) calc(var(--bar) + 2rem) max(1rem, env(safe-area-inset-left)); min-width: 0; outline: 0; }
+h1 { color: var(--brand); font: 700 2rem/1.15 var(--display); margin: 0 0 1rem; overflow-wrap: anywhere; }
+h2 { font: 700 1.25rem/1.25 var(--display); margin: 2rem 0 .6rem; }
+p { margin: 0 0 1rem; max-width: 42rem; overflow-wrap: anywhere; }
+a { color: inherit; }
+a.back { display: inline-flex; align-items: center; min-height: 2.75rem; margin-top: -.75rem; }
+.faint { color: var(--faint); }
+.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+
+/* 1rem text in fields: iOS zooms the page in for anything smaller. */
+label { display: block; margin: 0 0 1.1rem; }
+label > span, legend { display: block; font-weight: 600; margin-bottom: .25rem; padding: 0; }
+small { display: block; color: var(--faint); font-size: .875rem; margin-top: .25rem; max-width: 42rem; overflow-wrap: anywhere; }
+input, select, textarea { font: inherit; color: inherit; background: var(--field); border: 1px solid var(--edge); border-radius: 4px; padding: .6rem .7rem; width: 100%; min-height: 2.75rem; }
+textarea { font: 1rem/1.5 var(--code); min-height: 11rem; max-height: 65dvh; resize: vertical; field-sizing: content; }
+::placeholder { color: var(--faint); opacity: .75; }
+textarea.short { min-height: 6.5rem; }
+input[type=checkbox] { flex: none; width: 1.35rem; min-height: 0; height: 1.35rem; margin: 0 .6rem 0 0; accent-color: var(--brand); }
+fieldset { border: 0; padding: 0; margin: 0 0 1.25rem; min-width: 0; }
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.5rem, 1fr)); gap: 0 .75rem; }
+.checks label, label.check { display: flex; align-items: center; min-height: 2.75rem; margin: 0; line-height: 1.25; overflow-wrap: anywhere; }
+
+button, .button { font: 600 1.0625rem/1.2 var(--display); display: inline-flex; align-items: center; justify-content: center; min-height: 2.75rem; text-decoration: none; cursor: pointer; padding: .5rem 1rem; border-radius: 4px; border: 1px solid var(--edge); background: var(--sheet); color: var(--ink); touch-action: manipulation; }
+button.main { background: var(--brand); border-color: var(--brand); color: var(--page); }
+button.risky { border-color: var(--bad); color: var(--bad); }
+button.plain { border: 0; background: none; padding: .5rem; text-decoration: underline; text-underline-offset: 3px; font-weight: 400; }
+button:disabled { opacity: .55; cursor: default; }
+.row { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin: 1.25rem 0; }
+.row:empty { display: none; }
+.save > * { flex: 1 1 auto; } .row > input { flex: 1 1 14rem; }
+.top { display: flex; justify-content: space-between; align-items: start; gap: 1rem; }
+.top h1 { min-width: 0; } .top .button { flex: none; }
+/* Long forms: saving never needs a scroll to the end. */
+.save { position: sticky; bottom: var(--bar); z-index: 1; margin: 1.25rem -1rem; padding: .6rem 1rem; background: var(--page); border-top: 1px solid var(--rule); }
+
+ul.list { list-style: none; margin: 0 0 1.5rem; padding: 0; border-top: 1px solid var(--rule); }
+ul.list > li { border-bottom: 1px solid var(--rule); padding: .8rem 0; overflow-wrap: anywhere; }
+ul.list > li > a { display: block; text-decoration: none; margin: -.8rem 0; padding: .8rem 0; }
+ul.list > li > a:active { background: var(--sheet); }
+ul.list strong { font-weight: 600; margin-right: .6rem; }
+ul.list > li > a.tile { display: flex; align-items: center; gap: 1rem; min-height: 3.75rem; }
+.tile svg { color: var(--brand); }
+.split { display: flex; justify-content: space-between; gap: .5rem; align-items: start; }
+.split > :first-child { min-width: 0; flex: 1; }
+.split > button { flex: none; margin: -.4rem -.5rem 0 0; }
+.notice { background: var(--sheet); border-left: 4px solid var(--brand); padding: .9rem 1rem; margin: 0 0 1.25rem; display: grid; gap: .75rem; }
+.notice p { margin: 0; }
+summary { cursor: pointer; font-weight: 600; min-height: 1.75rem; }
+details pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--sheet); padding: .8rem 1rem; font: .875rem/1.5 var(--code); max-height: 24rem; overflow: auto; }
+.gate { max-width: 34rem; margin: 14dvh auto; padding: 0 1.25rem; border-left: 3px solid var(--brand); }
+
+#toast { position: fixed; inset: auto 1rem calc(var(--bar) + .75rem); z-index: 3; margin: 0 auto; width: fit-content; background: var(--brand); color: var(--page); padding: .7rem 1.1rem; border-radius: 4px; visibility: hidden; }
+#toast.show { visibility: visible; }
+#toast.bad { background: var(--bad); }
+@media (prefers-reduced-motion: no-preference) { #toast { transition: opacity .15s; opacity: 0; } #toast.show { opacity: 1; } }
+
+@media (min-width: 52rem) {
+  :root { --bar: 0px; }
+  body:not(.out) { display: grid; grid-template-columns: 12.5rem 1fr; }
+  #spine { position: sticky; inset: 0 auto auto; height: 100dvh; padding: 1.75rem 0 1.5rem; flex-direction: column; overflow-y: auto; border-top: 0; border-right: 1px solid var(--rule); }
+  #spine b { display: block; font: 700 1.6rem/1 var(--display); color: var(--ink); padding: 0 1.25rem 1.5rem; }
+  #spine a, #spine .far { flex: none; display: flex; gap: .75rem; align-items: center; min-height: 2.75rem; padding: .4rem 1.25rem; font-size: 1rem; border-top: 0; border-left: 3px solid transparent; }
+  #spine a svg { color: var(--brand); }
+  #spine a[aria-current] { background: linear-gradient(90deg, color-mix(in srgb, var(--brand) 22%, transparent), transparent); }
+  #spine a.near { display: none; }
+  #spine a:hover { color: var(--ink); }
+  #page { padding: 2.25rem clamp(2rem, 4vw, 3.5rem) 4rem; max-width: 72rem; width: 100%; }
+  h1 { font-size: 2.5rem; }
+  input, select { max-width: 34rem; } input[type=number] { max-width: 9rem; }
+  textarea { font-size: .9rem; min-height: 16rem; }
+  .checks { grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr)); }
+  .checks label { min-height: 2.1rem; }
+  .save > * { flex: 0 1 auto; }
+  .save { margin-inline: 0; padding-inline: 0; }
+  .notice { display: flex; align-items: center; justify-content: space-between; }
+  button.main:hover { filter: brightness(1.1); }
+  ul.list > li > a:hover strong { text-decoration: underline; text-underline-offset: 3px; }
+}

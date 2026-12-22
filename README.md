@@ -17,10 +17,10 @@ brew install drjzlyan/tap/karta
 cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 ```
 
-While the repository is private, the first two don't work yet. Use the GitHub CLI instead:
+The first two install the newest full release. To try a test release, name it:
 
 ```sh
-gh release download --repo drjzlyan/karta --pattern '*linux*'"$(uname -m)"'*.tar.gz' --output - | tar xz
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.2 sh
 ```
 
 Then:
@@ -39,12 +39,13 @@ To upgrade, install again and run `karta onboard service`.
 
 ## Everyday use
 
-Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /setup`. Photos and documents you send land in `projects/inbox/`.
+Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /console /setup`. Photos and documents you send land in `projects/inbox/`.
 
 On the machine:
 
 | Command | What it does |
 |---|---|
+| `karta console` | Prints a one-time link to the web console (`--sign-out` ends all sessions) |
 | `karta doctor` | Checks the setup, changes nothing |
 | `karta chat` | Talk to an agent in the terminal (only while the vault key is not sealed) |
 | `karta secret add/list/rm` | Manage keys (use `sudo` once the vault key is sealed) |
@@ -53,6 +54,16 @@ On the machine:
 | `karta mcp` | Test the servers in `mcp.toml` |
 | `karta eval [model]` | Test how well a model drives an agent |
 | `karta sleep` | Run the nightly memory work now |
+
+## The console
+
+Send `/console` to a bot and open the link it answers with. It works once, for ten minutes, on a device whose Tailscale login you linked; after that the browser stays signed in for a week. It is made for phones and works on a computer too.
+
+There you can see and change agents (character, model, tools, skills, checklist, bot token), skills and their files, MCP servers, what the team remembers, the schedule, keys, models and other settings, or `config.toml` itself. You can also read the log of approvals and messages, and run the health checks.
+
+- It edits the same files listed below, so your editor works just as well. If an agent changed a text while you had it open, saving is refused instead of overwriting it.
+- Changes to `config.toml` and `agent.toml` need a restart; the console offers one. Everything else applies from the next message.
+- Keys can be replaced but never shown. You get a Telegram message about every sign-in.
 
 ## What it can do
 
