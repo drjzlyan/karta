@@ -1,6 +1,6 @@
 # Karta
 
-An always-on personal agent, or a team of them, that you talk to on Telegram. It runs on your own Ubuntu machine, uses models from [Synthetic](https://synthetic.new), shows you its work over your tailnet, and gets better over time by remembering and writing its own skills.
+An always-on personal agent, or a team of them, that you talk to on Telegram. It runs on your own Ubuntu machine, uses models from [Synthetic](https://synthetic.new), OpenAI or Claude, shows you its work over your tailnet, and gets better over time by remembering and writing its own skills.
 
 ## Install
 
@@ -38,7 +38,7 @@ sudo systemctl restart karta
 
 With Homebrew, the first line is `sudo install -m 755 "$(brew --prefix)/bin/karta" /usr/local/bin/karta`. Your agents, keys and memory stay as they are.
 
-`onboard` asks for everything: Synthetic key, models, a few words about you, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
+`onboard` asks for everything: AI provider and its key, models, a few words about you, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
 
 `system` `workspace` `synthetic` `models` `profile` `team` `tailscale` `telegram` `group` `link` `verify` `service`
 
@@ -85,6 +85,7 @@ There you can see and change agents (character, model, tools, skills, checklist,
 - **Keys**: it asks with a one-time page on your tailnet. Keys are never typed into Telegram and the model only sees `secret://name`.
 - **Web**: search, fetch, and a real browser that stays logged in.
 - **Skills**: standard `SKILL.md` folders in `skills/`. Agents write new ones when they work something out, and can find ones other people published (skills.sh); you approve each.
+- **AI providers**: Synthetic, OpenAI, Claude, or any server that speaks OpenAI's chat completions (`kind = "openai-compatible"` and `base_url` in `config.toml`). Change it with `karta onboard provider models` or in the console. Agents then use that provider's usual models. OpenAI and Claude bill by use, and their web searches cost extra. Claude has no embeddings, so memory then finds things by words and connections. Claude Opus 5.6 needs 30-day data retention at Anthropic.
 - **MCP**: servers in `mcp.toml`. The model reads a TypeScript API and writes one script that chains the calls, run in a sandboxed JS engine. Ask an agent to connect an app and it searches the public MCP registry for you; the console can search too.
 - **Basic tools**: every agent can search the web, read and write files in the workspace and run commands in the sandbox. Turn this off per agent in the console, or with `basic_tools = false` in its `agent.toml`.
 - **Memory**: conversations and facts in SQLite, found by words, meaning and connections. Every night it learns from the day, merges duplicates, and tells you when something it knew has changed.

@@ -18,7 +18,7 @@ use anyhow::Context;
 use karta_core::SecretStore;
 use karta_core::config::{KartaConfig, KartaPaths};
 use karta_core::secret::parse_handle;
-use karta_providers::OpenAiCompat;
+use karta_providers::Backend;
 use karta_tailscale::{DryRunner, Output, Runner, SystemRunner, Tailscale};
 use karta_vault::FileVault;
 
@@ -27,7 +27,7 @@ use karta_vault::FileVault;
 pub enum Step {
     System,
     Workspace,
-    Synthetic,
+    Provider,
     Models,
     Profile,
     Team,
@@ -43,7 +43,7 @@ impl Step {
     pub const ALL: [Step; 12] = [
         Step::System,
         Step::Workspace,
-        Step::Synthetic,
+        Step::Provider,
         Step::Models,
         Step::Profile,
         Step::Team,
@@ -59,7 +59,7 @@ impl Step {
         match self {
             Step::System => "system",
             Step::Workspace => "workspace",
-            Step::Synthetic => "synthetic",
+            Step::Provider => "provider",
             Step::Models => "models",
             Step::Profile => "profile",
             Step::Team => "team",
@@ -76,7 +76,7 @@ impl Step {
         match self {
             Step::System => "System checks",
             Step::Workspace => "Home, vault and workspace",
-            Step::Synthetic => "Synthetic API key",
+            Step::Provider => "AI provider",
             Step::Models => "Choose models",
             Step::Profile => "About you",
             Step::Team => "Your agent or team",
@@ -95,6 +95,8 @@ impl Step {
     }
 
     pub fn parse(s: &str) -> Option<Step> {
+        // Its name while Synthetic was the only one.
+        let s = if s == "synthetic" { "provider" } else { s };
         Step::ALL.into_iter().find(|st| st.name() == s)
     }
 }
@@ -159,20 +161,15 @@ impl Onboard {
         Ok(FileVault::open_in(&self.paths.home, false)?.0)
     }
 
-    /// A provider using the stored Synthetic key.
-    pub async fn provider(&self) -> anyhow::Result<OpenAiCompat> {
+    /// The chosen provider, with its stored key.
+    pub async fn provider(&self) -> anyhow::Result<Backend> {
         let vault = self.vault()?;
         let name = parse_handle(&self.cfg.provider.api_key).unwrap_or("synthetic");
         let key = vault
             .resolve(name, "provider")
             .await
-            .context("no Synthetic key yet (run `karta onboard synthetic`)")?;
-        Ok(OpenAiCompat::new(
-            self.cfg.provider.kind.clone(),
-            self.cfg.provider.base_url.clone(),
-            key,
-            self.cfg.provider.requests_per_minute,
-        ))
+            .context("no provider key yet (run `karta onboard provider`)")?;
+        Backend::from_config(&self.cfg, key)
     }
 
     pub fn whoami(&self) -> String {
@@ -267,7 +264,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         let r = match step {
             Step::System => steps::system::run(&mut ob).await,
             Step::Workspace => steps::workspace::run(&mut ob).await,
-            Step::Synthetic => steps::synthetic::run(&mut ob).await,
+            Step::Provider => steps::provider::run(&mut ob).await,
             Step::Models => steps::models::run(&mut ob).await,
             Step::Profile => steps::profile::run(&mut ob).await,
             Step::Team => steps::team::run(&mut ob).await,

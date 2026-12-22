@@ -1,14 +1,18 @@
 //! Model providers.
 //!
-//! [`OpenAiCompat`] speaks the OpenAI chat-completions wire format, which is
-//! what Synthetic (`https://api.synthetic.new/openai/v1`) exposes, plus
-//! Synthetic's own `/v2/quotas` and `/v2/search`. It adds a token-bucket
-//! limiter that favors interactive turns, and retries on 429/5xx.
+//! [`Backend`] talks to one of them: Synthetic or anything else that speaks
+//! OpenAI's chat completions (here, plus Synthetic's own `/v2/quotas` and
+//! `/v2/search`), OpenAI itself (`responses.rs`) or Claude (`claude.rs`). They
+//! share a token-bucket limiter that favors interactive turns, and retries on
+//! 429/5xx.
 //!
 //! `infinite:` models must be streamed (long pauses would time out a plain
 //! request), so those go through the SSE path automatically.
 
+mod claude;
+mod kind;
 mod limiter;
+mod responses;
 mod stream;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
+use karta_core::config::KartaConfig;
 use karta_core::llm::{
     ChatRequest, ChatResponse, Embedder, Message, Provider, Role, SearchHit, ToolCall, Usage, WebSearch,
 };
@@ -24,12 +29,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
+pub use kind::{CHOICES, Choice, Kind, NO_EMBEDDING, choice, switch_to};
 pub use limiter::RateLimiter;
+use stream::STREAM_IDLE;
 
-/// Longest silence tolerated on a stream before giving up.
-const STREAM_IDLE: Duration = Duration::from_secs(600);
-
-pub struct OpenAiCompat {
+pub struct Backend {
+    kind: Kind,
     name: String,
     base_url: String,
     api_key: SecretString,
@@ -37,6 +42,8 @@ pub struct OpenAiCompat {
     limiter: RateLimiter,
     max_retries: u32,
     embedding_model: String,
+    /// Searches the web for providers whose models do that themselves.
+    search_model: String,
     saving: AtomicBool,
 }
 
@@ -48,15 +55,17 @@ enum Cost {
     Free,
 }
 
-impl OpenAiCompat {
+impl Backend {
     pub fn new(
         name: impl Into<String>,
         base_url: impl Into<String>,
         api_key: SecretString,
         requests_per_minute: u32,
     ) -> Self {
+        let name = name.into();
         Self {
-            name: name.into(),
+            kind: Kind::parse(&name).unwrap_or(Kind::Compatible),
+            name,
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             http: reqwest::Client::builder()
@@ -67,6 +76,7 @@ impl OpenAiCompat {
             limiter: RateLimiter::per_minute(requests_per_minute),
             max_retries: 3,
             embedding_model: "hf:nomic-ai/nomic-embed-text-v1.5".into(),
+            search_model: String::new(),
             saving: AtomicBool::new(false),
         }
     }
@@ -74,6 +84,36 @@ impl OpenAiCompat {
     pub fn with_embedding_model(mut self, model: impl Into<String>) -> Self {
         self.embedding_model = model.into();
         self
+    }
+
+    /// The provider and models from the owner's settings.
+    pub fn from_config(cfg: &KartaConfig, api_key: SecretString) -> anyhow::Result<Self> {
+        let p = &cfg.provider;
+        if Kind::parse(&p.kind).is_none() {
+            bail!(
+                "unknown provider kind `{}`; use synthetic, openai, anthropic or openai-compatible",
+                p.kind
+            );
+        }
+        // Someone who edits only `kind` means that provider's own address.
+        let synthetic = CHOICES[0].base_url;
+        let base_url = match choice(&p.kind) {
+            Some(c) if p.base_url == synthetic => c.base_url,
+            _ => &p.base_url,
+        };
+        Ok(Self::new(p.kind.clone(), base_url, api_key, p.requests_per_minute)
+            .with_embedding_model(cfg.models.resolve("embedding"))
+            .with_search_model(cfg.models.resolve("small")))
+    }
+
+    pub fn with_search_model(mut self, model: impl Into<String>) -> Self {
+        self.search_model = model.into();
+        self
+    }
+
+    /// Whether it can turn text into vectors for memory search.
+    pub fn embeds(&self) -> bool {
+        self.kind != Kind::Claude && self.embedding_model != NO_EMBEDDING
     }
 
     /// While on, background requests that count against the plan are refused,
@@ -100,10 +140,12 @@ impl OpenAiCompat {
                 Cost::Background => self.limiter.acquire_background().await,
                 Cost::Free => {}
             }
-            let mut r = req
-                .try_clone()
-                .context("request can't be retried")?
-                .bearer_auth(self.api_key.expose_secret());
+            let r = req.try_clone().context("request can't be retried")?;
+            let key = self.api_key.expose_secret();
+            let mut r = match self.kind {
+                Kind::Claude => r.header("x-api-key", key).header("anthropic-version", claude::VERSION),
+                _ => r.bearer_auth(key),
+            };
             if let Some(t) = timeout {
                 r = r.timeout(t);
             }
@@ -151,9 +193,14 @@ impl OpenAiCompat {
         self.base_url.trim_end_matches("/v1").trim_end_matches("/openai")
     }
 
+    fn models_url(&self) -> String {
+        let all = if self.kind == Kind::Claude { "?limit=1000" } else { "" };
+        format!("{}/models{all}", self.base_url)
+    }
+
     /// `GET /models`: model ids available to this key.
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        let v = self.send_json(self.http.get(format!("{}/models", self.base_url)), Cost::Free).await?;
+        let v = self.send_json(self.http.get(self.models_url()), Cost::Free).await?;
         Ok(v["data"]
             .as_array()
             .into_iter()
@@ -165,6 +212,9 @@ impl OpenAiCompat {
     /// Fails if the key is wrong. Synthetic lists its models to anyone, so only
     /// the quota call proves the key; other providers have no such endpoint.
     pub async fn check_key(&self) -> anyhow::Result<()> {
+        if self.kind != Kind::Compatible {
+            return self.list_models().await.map(drop);
+        }
         match self.quotas().await {
             Err(e) if format!("{e:#}").contains("returned 404") => self.list_models().await.map(drop),
             r => r.map(drop),
@@ -173,8 +223,23 @@ impl OpenAiCompat {
 
     /// `GET /v2/quotas`, e.g. `{"subscription": {"limit": 135, "requests": 0, "renewsAt": "..."}}`.
     pub async fn quotas(&self) -> anyhow::Result<Value> {
+        if self.kind != Kind::Compatible {
+            bail!("{} bills by use and has no plan to use up", self.name);
+        }
         self.send_json(self.http.get(format!("{}/v2/quotas", self.root())), Cost::Free).await
     }
+}
+
+/// Search results of a model that searched by itself: what it found out first,
+/// then its sources.
+fn with_answer(answer: String, mut sources: Vec<SearchHit>) -> Vec<SearchHit> {
+    if !answer.trim().is_empty() {
+        sources.insert(
+            0,
+            SearchHit { title: "What the search found".into(), text: answer, ..Default::default() },
+        );
+    }
+    sources
 }
 
 /// One line for `/status` and onboarding.
@@ -298,13 +363,26 @@ fn to_wire(m: &Message) -> Value {
 }
 
 #[async_trait]
-impl Provider for OpenAiCompat {
+impl Provider for Backend {
     fn name(&self) -> &str {
         &self.name
     }
 
     async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
-        let infinite = req.model.starts_with("infinite:");
+        let infinite = self.kind == Kind::Compatible && req.model.starts_with("infinite:");
+        let cost = match (infinite, req.background) {
+            (true, _) => Cost::Free,
+            (_, true) => Cost::Background,
+            _ => Cost::Interactive,
+        };
+        if cost == Cost::Background && self.saving() {
+            bail!("few requests are left on your plan, so background work waits until it renews");
+        }
+        match self.kind {
+            Kind::Compatible => {}
+            Kind::OpenAi => return self.openai_chat(req, cost).await,
+            Kind::Claude => return self.claude_chat(req, cost).await,
+        }
         let body = WireRequest {
             model: &req.model,
             messages: req.messages.iter().map(to_wire).collect(),
@@ -317,14 +395,6 @@ impl Provider for OpenAiCompat {
             tool_choice: req.tool_choice.as_ref().map(|n| json!({"type": "function", "function": {"name": n}})),
             stream: infinite,
         };
-        let cost = match (infinite, req.background) {
-            (true, _) => Cost::Free,
-            (_, true) => Cost::Background,
-            _ => Cost::Interactive,
-        };
-        if cost == Cost::Background && self.saving() {
-            bail!("few requests are left on your plan, so background work waits until it renews");
-        }
         let http = self.http.post(format!("{}/chat/completions", self.base_url)).json(&body);
         if infinite {
             return stream::collect(self.send(http, cost, None).await?, STREAM_IDLE).await;
@@ -357,7 +427,7 @@ impl Provider for OpenAiCompat {
 }
 
 #[async_trait]
-impl Embedder for OpenAiCompat {
+impl Embedder for Backend {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         #[derive(Deserialize)]
         struct Resp {
@@ -367,6 +437,9 @@ impl Embedder for OpenAiCompat {
         struct Item {
             index: usize,
             embedding: Vec<f32>,
+        }
+        if !self.embeds() {
+            bail!("{} has no embeddings", self.name);
         }
         let body = json!({"model": self.embedding_model, "input": texts});
         let raw = self
@@ -382,8 +455,13 @@ impl Embedder for OpenAiCompat {
 }
 
 #[async_trait]
-impl WebSearch for OpenAiCompat {
+impl WebSearch for Backend {
     async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+        match self.kind {
+            Kind::Compatible => {}
+            Kind::OpenAi => return self.openai_search(query).await,
+            Kind::Claude => return self.claude_search(query).await,
+        }
         let req = self.http.post(format!("{}/v2/search", self.root())).json(&json!({"query": query}));
         let v = self.send_json(req, Cost::Interactive).await?;
         serde_json::from_value(v["results"].clone()).context("unexpected search response")
@@ -397,8 +475,8 @@ mod tests {
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    fn provider(server: &MockServer) -> OpenAiCompat {
-        OpenAiCompat::new(
+    fn provider(server: &MockServer) -> Backend {
+        Backend::new(
             "test",
             format!("{}/openai/v1", server.uri()),
             SecretString::from("sk-test".to_string()),

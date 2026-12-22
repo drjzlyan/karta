@@ -303,7 +303,7 @@ impl CommandHandler for Commands {
                         agent.model(),
                         roles.join("\n")
                     )
-                } else if !models.roles.contains_key(args) && !args.contains(':') {
+                } else if !models.roles.contains_key(args) && !args.contains([':', '-']) {
                     format!("`{args}` is neither a role nor a model id.")
                 } else {
                     let model = models.resolve(args);

@@ -60,8 +60,7 @@ struct Acc {
 }
 
 impl Acc {
-    fn line(&mut self, line: &str) -> anyhow::Result<()> {
-        let Some(data) = line.strip_prefix("data:").map(str::trim) else { return Ok(()) };
+    fn data(&mut self, data: &str) -> anyhow::Result<()> {
         if data == "[DONE]" {
             self.done = true;
             return Ok(());
@@ -92,19 +91,40 @@ impl Acc {
     }
 }
 
-pub async fn collect(mut resp: reqwest::Response, idle: Duration) -> anyhow::Result<ChatResponse> {
-    let mut acc = Acc::default();
+/// Longest silence tolerated on a stream before giving up.
+pub const STREAM_IDLE: Duration = Duration::from_secs(600);
+
+/// Hand each `data:` line to `on_data` until it returns true or the stream ends.
+pub async fn read(
+    mut resp: reqwest::Response,
+    idle: Duration,
+    mut on_data: impl FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
     // Split on bytes, not text: a chunk can end in the middle of a character.
     let mut buf: Vec<u8> = Vec::new();
-    while !acc.done {
+    loop {
         let chunk = tokio::time::timeout(idle, resp.chunk()).await.context("stream went silent")??;
-        let Some(chunk) = chunk else { break };
+        let Some(chunk) = chunk else { return Ok(()) };
         buf.extend_from_slice(&chunk);
         while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=nl).collect();
-            acc.line(String::from_utf8_lossy(&line).trim())?;
+            let line = String::from_utf8_lossy(&line);
+            if let Some(data) = line.trim().strip_prefix("data:")
+                && on_data(data.trim())?
+            {
+                return Ok(());
+            }
         }
     }
+}
+
+pub async fn collect(resp: reqwest::Response, idle: Duration) -> anyhow::Result<ChatResponse> {
+    let mut acc = Acc::default();
+    read(resp, idle, |data| {
+        acc.data(data)?;
+        Ok(acc.done)
+    })
+    .await?;
     if !acc.done && acc.content.is_empty() && acc.calls.is_empty() {
         bail!("the stream ended without an answer");
     }

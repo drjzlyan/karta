@@ -55,7 +55,7 @@ impl Report {
     }
 }
 
-/// Run every check. Makes network calls to Synthetic, Telegram and the local
+/// Run every check. Makes network calls to the provider, Telegram and the local
 /// tailscaled, but changes nothing.
 pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
     let mut r = Report::default();
@@ -182,7 +182,7 @@ async fn provider(r: &mut Report, ob: &Onboard) {
     let p = match ob.provider().await {
         Ok(p) => p,
         Err(e) => {
-            r.add(false, Level::Fail, format!("provider key: {e:#}"), "`karta onboard synthetic`");
+            r.add(false, Level::Fail, format!("provider key: {e:#}"), "`karta onboard provider`");
             return;
         }
     };
@@ -207,13 +207,15 @@ async fn provider(r: &mut Report, ob: &Onboard) {
                 false,
                 Level::Fail,
                 format!("provider: {e:#}"),
-                "check the network, or `karta onboard synthetic`",
+                "check the network, or `karta onboard provider`",
             );
         }
     }
     let quota = p.quotas().await.ok().as_ref().and_then(karta_providers::describe_quota);
     let embedding = ob.cfg.models.resolve("embedding");
-    if let Err(e) = p.with_embedding_model(embedding).embed(&["test".into()]).await {
+    if p.embeds()
+        && let Err(e) = p.with_embedding_model(embedding).embed(&["test".into()]).await
+    {
         r.add(
             false,
             Level::Warn,
