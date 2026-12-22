@@ -36,7 +36,11 @@ Never commit keys or tokens. Tests use made-up ones.
 
 ## Releases (owner only)
 
-1. Merge a `chore: release v0.2.0` pull request that sets `version` in `Cargo.toml` (and updates `Cargo.lock`).
-2. Tag that commit on `main`: `git tag -a v0.2.0 -m "Karta v0.2.0" && git push origin v0.2.0`.
+```sh
+packaging/release.sh          # the next test release
+packaging/release.sh 0.2.0    # a full release; asks first
+```
+
+It opens the `chore: release v0.2.0` pull request, waits for the checks, merges it, tags it, waits for the build and checks the published files. If it stops half-way, run it again with the same version.
 
 The tag starts the release build. A version with a dash, like `v0.2.0-rc.1`, becomes a test release and doesn't update Homebrew. Published tags are never moved.
