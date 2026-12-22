@@ -18,35 +18,43 @@ jobs:
       matrix:
         include:
           # The oldest Ubuntu here decides which systems the binary runs on.
-          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
-          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-15 }
-          - { target: x86_64-apple-darwin, os: macos-15 }
+          - { name: linux-x86_64, os: ubuntu-22.04, targets: x86_64-unknown-linux-gnu }
+          - { name: linux-aarch64, os: ubuntu-22.04-arm, targets: aarch64-unknown-linux-gnu }
+          # Both in one job: GitHub has few Macs, and waiting for two takes longer.
+          - { name: macos, os: macos-15, targets: aarch64-apple-darwin x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      TARGETS: ${{ matrix.targets }}
     steps:
       - uses: actions/checkout@v7
       - name: The tag must match the version in Cargo.toml
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "Cargo.toml says $version"; exit 1; }
-      - run: rustup target add ${{ matrix.target }}
+      - run: rustup target add $TARGETS
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
-      - run: cargo build --locked --release -p karta-cli --target ${{ matrix.target }}
+          key: release-${{ matrix.name }}
+      - name: Build
+        run: for t in $TARGETS; do cargo build --locked --release -p karta-cli --target "$t"; done
       - name: Package
         run: |
-          cp target/${{ matrix.target }}/release/karta README.md LICENSE packaging/
-          name=karta-${{ matrix.target }}.tar.gz
-          tar -C packaging -czf "$name" karta README.md LICENSE
-          shasum -a 256 "$name" > "$name.sha256"
+          for t in $TARGETS; do
+            mkdir "pack-$t"
+            cp "target/$t/release/karta" README.md LICENSE "pack-$t/"
+            tar -C "pack-$t" -czf "karta-$t.tar.gz" karta README.md LICENSE
+            shasum -a 256 "karta-$t.tar.gz" > "karta-$t.tar.gz.sha256"
+          done
       - name: The packaged program starts
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: ./packaging/karta --version
+        run: |
+          for t in $TARGETS; do
+            # An Intel program doesn't run on every Mac here.
+            [ "$t" = x86_64-apple-darwin ] || "./pack-$t/karta" --version
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: karta-*.tar.gz*
           if-no-files-found: error
 
