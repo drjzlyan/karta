@@ -28,6 +28,7 @@ pub enum Step {
     Workspace,
     Synthetic,
     Models,
+    Profile,
     Team,
     Tailscale,
     Telegram,
@@ -38,11 +39,12 @@ pub enum Step {
 }
 
 impl Step {
-    pub const ALL: [Step; 11] = [
+    pub const ALL: [Step; 12] = [
         Step::System,
         Step::Workspace,
         Step::Synthetic,
         Step::Models,
+        Step::Profile,
         Step::Team,
         Step::Tailscale,
         Step::Telegram,
@@ -58,6 +60,7 @@ impl Step {
             Step::Workspace => "workspace",
             Step::Synthetic => "synthetic",
             Step::Models => "models",
+            Step::Profile => "profile",
             Step::Team => "team",
             Step::Tailscale => "tailscale",
             Step::Telegram => "telegram",
@@ -74,6 +77,7 @@ impl Step {
             Step::Workspace => "Home, vault and workspace",
             Step::Synthetic => "Synthetic API key",
             Step::Models => "Choose models",
+            Step::Profile => "About you",
             Step::Team => "Your agent or team",
             Step::Tailscale => "Tailscale",
             Step::Telegram => "Telegram bots",
@@ -86,7 +90,7 @@ impl Step {
 
     /// Steps that read or save keys.
     fn needs_vault(self) -> bool {
-        !matches!(self, Step::System | Step::Tailscale | Step::Service)
+        !matches!(self, Step::System | Step::Profile | Step::Tailscale | Step::Service)
     }
 
     pub fn parse(s: &str) -> Option<Step> {
@@ -264,6 +268,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             Step::Workspace => steps::workspace::run(&mut ob).await,
             Step::Synthetic => steps::synthetic::run(&mut ob).await,
             Step::Models => steps::models::run(&mut ob).await,
+            Step::Profile => steps::profile::run(&mut ob).await,
             Step::Team => steps::team::run(&mut ob).await,
             Step::Tailscale => steps::tailscale::run(&mut ob).await,
             Step::Telegram => steps::telegram::run(&mut ob).await,

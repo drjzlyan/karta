@@ -115,6 +115,14 @@ struct RawStatus {
     cert_domains: Option<Vec<String>>,
     #[serde(default)]
     current_tailnet: Option<RawTailnet>,
+    #[serde(default)]
+    peer: Option<BTreeMap<String, RawPeer>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct RawPeer {
+    #[serde(default, rename = "OS")]
+    os: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -145,6 +153,8 @@ pub struct Status {
     pub magic_dns: Option<bool>,
     /// Login URL when `backend_state == "NeedsLogin"`.
     pub auth_url: Option<String>,
+    /// Another device on the tailnet is a phone or tablet.
+    pub has_phone: bool,
 }
 
 impl Status {
@@ -158,6 +168,11 @@ impl Status {
             cert_domains: raw.cert_domains.unwrap_or_default(),
             magic_dns: raw.current_tailnet.and_then(|t| t.magic_dns_enabled),
             auth_url: Some(raw.auth_url).filter(|u| !u.is_empty()),
+            has_phone: raw
+                .peer
+                .unwrap_or_default()
+                .values()
+                .any(|p| p.os.eq_ignore_ascii_case("ios") || p.os.eq_ignore_ascii_case("android")),
         })
     }
 

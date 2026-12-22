@@ -38,9 +38,9 @@ sudo systemctl restart karta
 
 With Homebrew, the first line is `sudo install -m 755 "$(brew --prefix)/bin/karta" /usr/local/bin/karta`. Your agents, keys and memory stay as they are.
 
-`onboard` asks for everything: Synthetic key, models, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
+`onboard` asks for everything: Synthetic key, models, a few words about you, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
 
-`system` `workspace` `synthetic` `models` `team` `tailscale` `telegram` `group` `link` `verify` `service`
+`system` `workspace` `synthetic` `models` `profile` `team` `tailscale` `telegram` `group` `link` `verify` `service`
 
 `--dry-run` prints system commands instead of running them. Your answers are still saved.
 
