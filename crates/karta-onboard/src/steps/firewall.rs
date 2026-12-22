@@ -1,4 +1,4 @@
-//! Ubuntu's firewall (ufw) can drop connections to Karta's ports even from the
+//! Ubuntu's firewall (ufw) can drop connections to Karta's port even from the
 //! tailnet. The phone then just sees "server not reachable", and nothing on this
 //! machine notices, because connections from itself are always let through.
 
@@ -7,26 +7,25 @@ use std::time::Duration;
 use super::which;
 use crate::{Onboard, ui};
 
-/// Offer to let tailnet devices through to Karta and its previews.
+/// Offer to let tailnet devices through to Karta. Previews use the same port.
 pub async fn run(ob: &Onboard) -> anyhow::Result<()> {
     let on = std::fs::read_to_string("/etc/ufw/ufw.conf").is_ok_and(|c| enabled(&c));
     if !on || which("ufw").is_none() {
         return Ok(());
     }
-    let (lo, hi) = ob.cfg.gateway.preview_ports;
     let port = ob.cfg.gateway.public_port;
     if !ob.dry_run {
         let t = Duration::from_secs(15);
         let status = ob.sys("sudo", &["ufw", "status"], t).await?.stdout;
-        if [port, lo, hi].iter().all(|p| allows(&status, *p)) {
+        if allows(&status, port) {
             ui::ok("the firewall (ufw) lets your tailnet reach Karta");
             return Ok(());
         }
     }
     ui::warn("The firewall (ufw) is on and may keep your phone from reaching Karta.");
-    let ports = format!("{port},{lo}:{hi}");
-    if ui::confirm(&format!("Allow ports {ports} for tailnet devices only (sudo ufw)?"), true)? {
-        let rule = ["ufw", "allow", "in", "on", "tailscale0", "to", "any", "port", &ports, "proto", "tcp"];
+    let port = port.to_string();
+    if ui::confirm(&format!("Allow port {port} for tailnet devices only (sudo ufw)?"), true)? {
+        let rule = ["ufw", "allow", "in", "on", "tailscale0", "to", "any", "port", &port, "proto", "tcp"];
         ob.sys("sudo", &rule, Duration::from_secs(30)).await?;
         ui::ok("firewall rule added");
     }

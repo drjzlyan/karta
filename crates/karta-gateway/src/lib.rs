@@ -15,6 +15,7 @@
 //!   to the model, tool output, the workspace or the logs, and are used up on POST.
 
 pub mod preview;
+mod proxy;
 pub mod tools;
 pub mod web;
 
@@ -66,6 +67,8 @@ pub struct Gateway {
     secret_requests: Mutex<HashMap<String, SecretRequest>>,
     link_tokens: Mutex<HashMap<String, Instant>>,
     artifacts: Mutex<HashMap<String, Artifact>>,
+    /// Tailscale login → the preview it sees at `/`.
+    open_previews: Mutex<HashMap<String, String>>,
 }
 
 pub fn new_token() -> String {
@@ -100,6 +103,7 @@ impl Gateway {
             secret_requests: Mutex::new(HashMap::new()),
             link_tokens: Mutex::new(HashMap::new()),
             artifacts: Mutex::new(HashMap::new()),
+            open_previews: Mutex::new(HashMap::new()),
         })
     }
 

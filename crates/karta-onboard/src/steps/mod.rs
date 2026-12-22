@@ -147,7 +147,7 @@ pub async fn local_gateway(ob: &Onboard) -> anyhow::Result<LocalGateway> {
     let vault: Arc<dyn karta_core::SecretStore> = Arc::new(ob.vault()?);
     let ws = ob.cfg.workspace_dir().join("projects");
     std::fs::create_dir_all(&ws)?;
-    let previews = karta_gateway::PreviewManager::new(ob.cfg.gateway.clone(), ob.paths.state_dir(), ws, None);
+    let previews = karta_gateway::PreviewManager::new(ob.cfg.gateway.clone(), ws);
     let gw = karta_gateway::Gateway::new(ob.cfg.gateway.clone(), vault, previews, ob.paths.state_dir());
     let listener = tokio::net::TcpListener::bind(&ob.cfg.gateway.listen)
         .await

@@ -1,10 +1,8 @@
 //! Dev-server previews, diffs and screenshots.
 //!
 //! A server preview runs the agent's dev command inside the sandbox, on a
-//! port bound to localhost. It then gets its own tailnet HTTPS port
-//! (`tailscale serve --https=<8081..8099> http://127.0.0.1:<dev port>`).
-//! Tailscale proxies everything, WebSockets and hot reload included, and the
-//! app runs at `/`, so Vite or Next don't break under a path prefix.
+//! port bound to localhost. The gateway passes it on (see `proxy`), so no other
+//! port has to be reachable.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -12,40 +10,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use async_trait::async_trait;
 use karta_core::config::GatewayConfig;
-use karta_tailscale::{Runner, Tailscale};
 use karta_tools::Sandbox;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Child;
 use tokio::sync::Mutex;
 
+use crate::proxy::Cookies;
 use crate::web::esc;
 
 const LOG_LINES: usize = 500;
-
-/// Adds and removes tailnet routes (Tailscale in production, a fake in tests).
-#[async_trait]
-pub trait ServeControl: Send + Sync {
-    async fn add(&self, port: u16, target: &str) -> anyhow::Result<()>;
-    async fn remove(&self, port: u16) -> anyhow::Result<()>;
-    /// Ports already served on the tailnet (by anyone).
-    async fn used_ports(&self) -> anyhow::Result<Vec<u16>>;
-}
-
-#[async_trait]
-impl<R: Runner> ServeControl for Tailscale<R> {
-    async fn add(&self, port: u16, target: &str) -> anyhow::Result<()> {
-        self.serve_add(port, target).await
-    }
-    async fn remove(&self, port: u16) -> anyhow::Result<()> {
-        self.serve_remove(port).await
-    }
-    async fn used_ports(&self) -> anyhow::Result<Vec<u16>> {
-        Ok(self.serve_status().await?.routes().into_iter().map(|r| r.port).collect())
-    }
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewInfo {
@@ -53,7 +28,6 @@ pub struct PreviewInfo {
     pub title: String,
     pub command: String,
     pub dev_port: u16,
-    pub public_port: Option<u16>,
     /// What the owner opens.
     pub url: String,
     /// What the machine itself can reach (used for screenshots).
@@ -65,58 +39,60 @@ struct Running {
     child: Child,
     logs: Arc<Mutex<VecDeque<String>>>,
     started: Instant,
+    cookies: Cookies,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct Owned {
-    /// Tailnet ports Karta added routes for, so stale ones can be removed after a crash.
-    ports: Vec<u16>,
+/// Older versions gave every preview a tailnet port of its own. Close those a
+/// crash left behind.
+pub async fn remove_old_routes(state_dir: &Path) {
+    let file = state_dir.join("previews.json");
+    let Ok(text) = std::fs::read_to_string(&file) else { return };
+    let old: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    for port in old["ports"].as_array().into_iter().flatten().filter_map(|p| u16::try_from(p.as_u64()?).ok())
+    {
+        if let Err(e) = karta_tailscale::Tailscale::system().serve_remove(port).await {
+            tracing::warn!(port, "could not remove an old preview route: {e}");
+        }
+    }
+    let _ = std::fs::remove_file(file);
 }
 
 pub struct PreviewManager {
     cfg: GatewayConfig,
-    state_dir: PathBuf,
     workspace: PathBuf,
-    serve: Option<Arc<dyn ServeControl>>,
     running: Mutex<HashMap<String, Running>>,
 }
 
 impl PreviewManager {
-    pub fn new(
-        cfg: GatewayConfig,
-        state_dir: PathBuf,
-        workspace: PathBuf,
-        serve: Option<Arc<dyn ServeControl>>,
-    ) -> Self {
-        Self { cfg, state_dir, workspace, serve, running: Mutex::new(HashMap::new()) }
+    pub fn new(cfg: GatewayConfig, workspace: PathBuf) -> Self {
+        Self { cfg, workspace, running: Mutex::new(HashMap::new()) }
     }
 
-    fn owned_path(&self) -> PathBuf {
-        self.state_dir.join("previews.json")
+    /// Pretend something already listening is a preview.
+    #[cfg(test)]
+    pub(crate) async fn adopt(&self, id: &str, dev_port: u16) {
+        let child = tokio::process::Command::new("sleep").arg("60").kill_on_drop(true).spawn().unwrap();
+        let info = PreviewInfo {
+            id: id.into(),
+            title: id.into(),
+            command: String::new(),
+            dev_port,
+            url: String::new(),
+            local_url: String::new(),
+        };
+        let r = Running {
+            info,
+            child,
+            logs: Default::default(),
+            started: Instant::now(),
+            cookies: Cookies::default(),
+        };
+        self.running.lock().await.insert(id.into(), r);
     }
 
-    fn load_owned(&self) -> Owned {
-        std::fs::read_to_string(self.owned_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
-    }
-
-    fn save_owned(&self, o: &Owned) {
-        let _ = std::fs::create_dir_all(&self.state_dir);
-        let _ = std::fs::write(self.owned_path(), serde_json::to_string(o).unwrap_or_default());
-    }
-
-    /// Remove tailnet routes left behind by a previous run.
-    pub async fn cleanup_stale(&self) {
-        let Some(serve) = &self.serve else { return };
-        let owned = self.load_owned();
-        for port in &owned.ports {
-            if let Err(e) = serve.remove(*port).await {
-                tracing::warn!(port, "could not remove stale preview route: {e}");
-            }
-        }
-        self.save_owned(&Owned::default());
+    /// Where a running preview listens on this machine, and its cookies.
+    pub(crate) async fn address(&self, id: &str) -> Option<(u16, Cookies)> {
+        self.running.lock().await.get(id).map(|r| (r.info.dev_port, r.cookies.clone()))
     }
 
     pub async fn list(&self) -> Vec<PreviewInfo> {
@@ -127,15 +103,6 @@ impl PreviewManager {
         let running = self.running.lock().await;
         let r = running.get(id)?;
         Some(r.logs.lock().await.iter().cloned().collect())
-    }
-
-    async fn pick_public_port(&self) -> anyhow::Result<u16> {
-        let serve = self.serve.as_ref().context("no tailscale")?;
-        let used = serve.used_ports().await.unwrap_or_default();
-        let mine: Vec<u16> = self.running.lock().await.values().filter_map(|r| r.info.public_port).collect();
-        (self.cfg.preview_ports.0..=self.cfg.preview_ports.1)
-            .find(|p| !used.contains(p) && !mine.contains(p) && *p != self.cfg.public_port)
-            .context("all preview ports are in use; stop a preview first")
     }
 
     /// Start (or restart, if `id` exists) a dev server and publish it.
@@ -206,42 +173,29 @@ impl PreviewManager {
         }
 
         let local_url = format!("http://127.0.0.1:{dev_port}/");
-        let (public_port, url) = match (&self.serve, &self.cfg.public_host) {
-            (Some(serve), Some(host)) if !host.is_empty() => {
-                let port = self.pick_public_port().await?;
-                serve.add(port, &format!("http://127.0.0.1:{dev_port}")).await?;
-                let mut owned = self.load_owned();
-                owned.ports.push(port);
-                self.save_owned(&owned);
-                (Some(port), format!("https://{host}:{port}/"))
-            }
-            _ => (None, local_url.clone()),
+        // Without Tailscale, only this machine can open it anyway.
+        let url = match &self.cfg.public_host {
+            Some(h) if !h.is_empty() => format!("{}/p/{id}/", self.cfg.public_base()),
+            _ => local_url.clone(),
         };
         let info = PreviewInfo {
             id: id.into(),
             title: title.into(),
             command: command.into(),
             dev_port,
-            public_port,
             url,
             local_url,
         };
-        self.running
-            .lock()
-            .await
-            .insert(id.into(), Running { info: info.clone(), child, logs, started: Instant::now() });
+        self.running.lock().await.insert(
+            id.into(),
+            Running { info: info.clone(), child, logs, started: Instant::now(), cookies: Cookies::default() },
+        );
         Ok(info)
     }
 
     pub async fn stop(&self, id: &str) -> anyhow::Result<()> {
         let Some(mut r) = self.running.lock().await.remove(id) else { bail!("no preview `{id}`") };
         let _ = r.child.kill().await;
-        if let (Some(serve), Some(port)) = (&self.serve, r.info.public_port) {
-            serve.remove(port).await?;
-            let mut owned = self.load_owned();
-            owned.ports.retain(|p| *p != port);
-            self.save_owned(&owned);
-        }
         Ok(())
     }
 
@@ -418,27 +372,10 @@ mod tests {
         );
     }
 
-    struct FakeServe(Mutex<Vec<String>>);
-    #[async_trait]
-    impl ServeControl for FakeServe {
-        async fn add(&self, port: u16, target: &str) -> anyhow::Result<()> {
-            self.0.lock().await.push(format!("add {port} {target}"));
-            Ok(())
-        }
-        async fn remove(&self, port: u16) -> anyhow::Result<()> {
-            self.0.lock().await.push(format!("rm {port}"));
-            Ok(())
-        }
-        async fn used_ports(&self) -> anyhow::Result<Vec<u16>> {
-            Ok(vec![8080, 8081])
-        }
-    }
-
     #[tokio::test]
-    async fn server_preview_gets_own_tailnet_port_and_is_cleaned_up() {
+    async fn one_port_for_everything() {
         let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("ws");
-        std::fs::create_dir_all(&ws).unwrap();
+        let ws = dir.path().canonicalize().unwrap();
         // Find a free local port for the "dev server".
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         // A program another test is just starting can hold on to it for a moment.
@@ -448,28 +385,17 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let serve = Arc::new(FakeServe(Mutex::new(vec![])));
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
-        let pm = PreviewManager::new(cfg, dir.path().join("state"), ws.clone(), Some(serve.clone()));
+        let pm = PreviewManager::new(cfg, ws.clone());
         let cmd = format!("python3 -m http.server {port} --bind 127.0.0.1");
-        let info = pm
-            .start("app", "App", &cmd, &ws.canonicalize().unwrap(), port, &karta_tools::sandbox::Unconfined)
-            .await
-            .unwrap();
-        assert_eq!(info.public_port, Some(8082)); // 8080/8081 taken
-        assert_eq!(info.url, "https://box.tail1.ts.net:8082/");
-        assert_eq!(pm.list().await.len(), 1);
+        let sandbox = karta_tools::sandbox::Unconfined;
+        let info = pm.start("app", "App", &cmd, &ws, port, &sandbox).await.unwrap();
+        assert_eq!(info.url, "https://box.tail1.ts.net:8080/p/app/");
+        assert_eq!(pm.address("app").await.unwrap().0, port);
         // A second preview must not adopt a port something else is using.
-        let e = pm
-            .start("b", "B", "true", &ws.canonicalize().unwrap(), port, &karta_tools::sandbox::Unconfined)
-            .await
-            .unwrap_err();
+        let e = pm.start("b", "B", "true", &ws, port, &sandbox).await.unwrap_err();
         assert!(e.to_string().contains("already in use"));
         pm.stop("app").await.unwrap();
-        assert_eq!(
-            *serve.0.lock().await,
-            vec![format!("add 8082 http://127.0.0.1:{port}"), "rm 8082".to_string()]
-        );
-        assert!(pm.list().await.is_empty());
+        assert!(pm.list().await.is_empty() && pm.address("app").await.is_none());
     }
 }

@@ -19,6 +19,7 @@ pub const LOGIN_HEADER: &str = "tailscale-user-login";
 pub fn router(gw: Arc<Gateway>) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/home", get(dashboard))
         .route("/oxanium.woff2", get(font))
         .route("/vault/new/{token}", get(secret_form).post(secret_submit))
         .route("/link/{token}", get(link_form).post(link_submit))
@@ -26,7 +27,11 @@ pub fn router(gw: Arc<Gateway>) -> Router {
         .route("/a/{id}/", get(artifact_root))
         .route("/a/{id}/{*rest}", get(artifact_path))
         .route("/d/{id}", get(artifact_root))
+        .route("/p/{id}", get(open_preview))
+        .route("/p/{id}/", get(open_preview))
         .route("/p/{id}/logs", get(preview_logs))
+        .fallback(async || err(StatusCode::NOT_FOUND, "Nothing here. If this was a preview, it has stopped."))
+        .layer(axum::middleware::from_fn_with_state(gw.clone(), crate::proxy::choose))
         .with_state(gw)
 }
 
@@ -54,7 +59,7 @@ pub fn page(title: &str, body: &str) -> Html<String> {
     ))
 }
 
-fn err(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn err(status: StatusCode, msg: &str) -> Response {
     (status, page("Karta", &format!("<h2>{}</h2><p>{}</p>", status.as_u16(), esc(msg)))).into_response()
 }
 
@@ -250,6 +255,9 @@ async fn artifact_path(
     serve_artifact(&gw, &headers, &id, &rest).await
 }
 
+/// For everything agents write: scripts run, but as a stranger to Karta's pages.
+pub(crate) const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
+
 /// Agents write these pages. They get an origin of their own (the CSP sandbox),
 /// so their scripts can't read the console's session or act as its user.
 /// Module scripts and fetches of sibling files then need CORS; the random id in
@@ -257,12 +265,7 @@ async fn artifact_path(
 async fn serve_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) -> Response {
     let mut r = find_artifact(gw, headers, id, rest).await;
     let h = r.headers_mut();
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads",
-        ),
-    );
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r
@@ -343,6 +346,23 @@ async fn listing(title: &str, id: &str, rest: &str, dir: &FsPath) -> Response {
     page(title, &format!("<h2>{}</h2><ul>{items}</ul>", esc(title))).into_response()
 }
 
+/// Make this preview the one its visitor sees at `/` (see `proxy`).
+async fn open_preview(
+    State(gw): State<Arc<Gateway>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let who = match require_identity(&gw, &headers).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    if gw.previews.address(&id).await.is_none() {
+        return err(StatusCode::NOT_FOUND, "This preview has stopped. Ask your agent to start it again.");
+    }
+    gw.open_previews.lock().await.insert(who, id);
+    no_store(axum::response::Redirect::to("/").into_response())
+}
+
 async fn preview_logs(
     State(gw): State<Arc<Gateway>>,
     headers: HeaderMap,
@@ -361,7 +381,7 @@ async fn preview_logs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Gateway, PreviewManager};
     use axum::body::Body;
@@ -373,7 +393,7 @@ mod tests {
     use tower::ServiceExt;
 
     #[derive(Default)]
-    struct MemVault(tokio::sync::Mutex<Vec<(String, String, Vec<String>)>>);
+    pub(crate) struct MemVault(tokio::sync::Mutex<Vec<(String, String, Vec<String>)>>);
 
     #[async_trait::async_trait]
     impl SecretStore for MemVault {
@@ -401,6 +421,10 @@ mod tests {
         }
     }
 
+    pub(crate) fn gateway(dir: &std::path::Path) -> (Arc<Gateway>, Arc<MemVault>) {
+        gw(dir)
+    }
+
     fn gw(dir: &std::path::Path) -> (Arc<Gateway>, Arc<MemVault>) {
         let vault = Arc::new(MemVault::default());
         let cfg = GatewayConfig {
@@ -408,7 +432,7 @@ mod tests {
             public_host: Some("box.tail1.ts.net".into()),
             ..Default::default()
         };
-        let previews = PreviewManager::new(cfg.clone(), dir.join("state"), dir.to_path_buf(), None);
+        let previews = PreviewManager::new(cfg.clone(), dir.to_path_buf());
         (Gateway::new(cfg, vault.clone(), previews, dir.join("state")), vault)
     }
 

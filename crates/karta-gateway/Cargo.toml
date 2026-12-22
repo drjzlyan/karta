@@ -19,6 +19,8 @@ secrecy.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 mime_guess.workspace = true
 
 [dev-dependencies]

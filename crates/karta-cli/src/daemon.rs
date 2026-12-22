@@ -406,7 +406,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
 
     // Gateway: previews, generated files, key-entry page.
     let gw = d.rt.gateway.clone();
-    gw.previews.cleanup_stale().await;
+    karta_gateway::preview::remove_old_routes(&d.rt.paths.state_dir()).await;
     let restart = Arc::new(tokio::sync::Notify::new());
     let (tell, mut told) = tokio::sync::mpsc::unbounded_channel::<String>();
     let console = karta_console::Console::new(karta_console::Parts {

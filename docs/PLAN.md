@@ -60,8 +60,7 @@
 ## Previews and outputs over Tailscale
 - One gateway (`karta-gateway`, built on `axum`) listens on `127.0.0.1:8080`, and `tailscale serve` publishes it to the tailnet with HTTPS. Nothing else on the machine is reachable from outside.
 - At start-up the agent finds its own address with `tailscale status --json` (`Self.DNSName`, e.g. `ubuntu-box.tail1234.ts.net`) and saves it in config. That is how it builds links to send you.
-- A `preview` tool: the agent starts a dev server inside the sandbox on a free local port (bound to localhost only) and registers it. The gateway proxies it at `/p/<name>/`, WebSockets included, so hot reload works.
-- For apps that break under a path prefix, a preview can get its own port (8081–8099) through `tailscale serve --https=<port>`.
+- A `preview` tool: the agent starts a dev server inside the sandbox on a free local port (bound to localhost only) and registers it. Opening `/p/<name>/` shows it at `/`, through the same port as everything else, WebSockets included, so hot reload works.
 - Generated files (HTML reports, images, PDFs, build output) are served read-only at `/a/<id>/`.
 - When something is ready, the agent sends a Telegram message with: a headless-Chromium screenshot, the tailnet link, and buttons for Looks good / Request changes / Stop server. Replying "change X" goes back into the same task.
 - A small dashboard at `/` shows running previews, logs (`/p/<name>/_logs`), pending approvals and recent tasks.
@@ -136,7 +135,7 @@ Phases 1 to 6 are built. Where the code differs from the plan above:
 - No local `fastembed`: when embeddings are down, recall uses words and entities, and missing vectors are filled in at night.
 - The scheduler is a small file-backed loop with `croner` instead of `tokio-cron-scheduler`, so tasks survive restarts.
 - The vault uses XChaCha20-Poly1305 directly instead of `age`.
-- Server previews always get their own tailnet port; there is no `/p/<name>/` proxy.
+- Only one port has to be reachable. A server preview is shown at `/` to whoever opened its link, one at a time, because many apps break under a path prefix. It shares an origin with the console, so it is served with a CSP sandbox like the files agents make.
 - `show_preview` returns at once, and your feedback arrives as the next message.
 - The sandbox is bubblewrap plus seccomp, without Landlock. Files are covered by bubblewrap; localhost is not restricted, so Chrome is controlled over a private pipe instead of its open debugging port.
 - Not built: `update_preview`, `--non-interactive` onboarding, handoffs posted in the Telegram group (the group itself is `karta onboard group`), inviting extra users, `/team redesign` in Telegram (use `karta onboard team`), more channels and providers (any OpenAI-compatible URL works).
