@@ -95,13 +95,12 @@ impl Backend {
                 p.kind
             );
         }
-        // Someone who edits only `kind` means that provider's own address.
-        let synthetic = CHOICES[0].base_url;
-        let base_url = match choice(&p.kind) {
-            Some(c) if p.base_url == synthetic => c.base_url,
-            _ => &p.base_url,
-        };
-        Ok(Self::new(p.kind.clone(), base_url, api_key, p.requests_per_minute)
+        // Someone edited only `kind`. Going on would send one provider's key to
+        // another.
+        if p.kind != "synthetic" && choice(&p.kind).is_some() && p.base_url == CHOICES[0].base_url {
+            bail!("`kind` is {} but the address is Synthetic's; run `karta onboard provider`", p.kind);
+        }
+        Ok(Self::new(p.kind.clone(), p.base_url.clone(), api_key, p.requests_per_minute)
             .with_embedding_model(cfg.models.resolve("embedding"))
             .with_search_model(cfg.models.resolve("small")))
     }
@@ -669,5 +668,16 @@ mod tests {
         assert!(describe_quota(&p.quotas().await.unwrap()).unwrap().starts_with("7 of 135"));
         assert_eq!(p.search("x").await.unwrap()[0].title, "A");
         assert_eq!(p.embed(&["a".into(), "b".into()]).await.unwrap(), vec![vec![1.0], vec![2.0]]);
+    }
+
+    #[test]
+    fn only_a_new_kind_is_not_enough() {
+        let mut cfg = KartaConfig::default();
+        let key = || SecretString::from("k".to_string());
+        assert!(Backend::from_config(&cfg, key()).is_ok());
+        cfg.provider.kind = "openai".into();
+        assert!(Backend::from_config(&cfg, key()).is_err());
+        cfg.provider.base_url = choice("openai").unwrap().base_url.into();
+        assert!(Backend::from_config(&cfg, key()).is_ok());
     }
 }

@@ -384,7 +384,7 @@ const pages = {
     const rpm = h('input', { type: 'number', inputmode: 'numeric', min: 1, value: s.requests_per_minute }), wait = h('input', { type: 'number', inputmode: 'numeric', min: 30, value: s.approval_timeout_secs });
     // A server of the owner's own is only in config.toml.
     const kinds = s.providers.some((p) => p.kind === s.provider) ? s.providers : [...s.providers, { kind: s.provider, title: 'Your own server' }];
-    const provider = h('select', null, kinds.map((p) => h('option', { value: p.kind, selected: p.kind === s.provider }, p.title))), hint = h('p', { class: 'faint' });
+    const provider = h('select', null, kinds.map((p) => option(p.kind, p.title, s.provider))), hint = h('p', { class: 'faint' });
     provider.addEventListener('change', () => {
       const p = kinds.find((k) => k.kind === provider.value), other = p.kind !== s.provider;
       hint.textContent = other ? `Needs a key from ${p.page}, saved under Keys as “${p.key}” and allowed for “provider”. Your agents switch to ${p.title}’s usual models; you can change them after saving.` : '';
