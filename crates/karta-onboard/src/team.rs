@@ -255,6 +255,24 @@ pub fn write_member(m: &MemberSpec, workspace: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub fn plain_soul(name: &str, role: &str) -> String {
+    format!("You are {name}, {role}. You prefer doing over describing, verify your work, and report briefly.")
+}
+
+/// A member nobody designed: a name and what it does.
+pub fn plain_member(name: &str, role: &str, lead: bool) -> MemberSpec {
+    MemberSpec {
+        name: name.into(),
+        role: role.into(),
+        lead,
+        model_role: "main".into(),
+        tools: vec!["*".into()],
+        skills: vec![],
+        soul: plain_soul(name, role),
+        delegates_to: vec![],
+    }
+}
+
 /// Suggest a free-looking Telegram username: `karta_<name>_<4 chars>_bot`
 /// (usernames are global, 5-32 chars, must end in `bot`).
 pub fn suggest_username(member: &str) -> String {

@@ -449,23 +449,34 @@ async fn add_agent(State(c): Shared, Json(b): Json<NewAgent>) -> Reply {
     done()
 }
 
+/// Take an agent off the team. Its folder is kept in `retired-agents/`.
+pub fn retire_agent(
+    workspace: &std::path::Path,
+    scheduler: &karta_scheduler::Scheduler,
+    name: &str,
+) -> anyhow::Result<()> {
+    let agents = workspace.join("agents");
+    let retired = workspace.join("retired-agents");
+    std::fs::create_dir_all(&retired)?;
+    std::fs::rename(agents.join(name), retired.join(format!("{name}-{}", chrono::Utc::now().timestamp())))?;
+    for mut other in karta_core::config::load_agents(&agents)? {
+        if other.file.delegates_to.iter().any(|d| d == name) {
+            other.file.delegates_to.retain(|d| d != name);
+            other.save()?;
+        }
+    }
+    for t in scheduler.list(name)? {
+        scheduler.cancel(name, &t.id)?;
+    }
+    Ok(())
+}
+
 async fn remove_agent(State(c): Shared, Path(name): Path<String>) -> Reply {
     let a = c.agent(&name)?;
     if a.file.lead {
         bail_with("this is the lead; make another agent the lead first")?;
     }
-    let retired = c.config()?.workspace_dir().join("retired-agents");
-    std::fs::create_dir_all(&retired)?;
-    std::fs::rename(&a.dir, retired.join(format!("{name}-{}", chrono::Utc::now().timestamp())))?;
-    for mut other in c.agents()? {
-        if other.file.delegates_to.contains(&name) {
-            other.file.delegates_to.retain(|d| *d != name);
-            other.save()?;
-        }
-    }
-    for t in c.scheduler.list(&name)? {
-        c.scheduler.cancel(&name, &t.id)?;
-    }
+    retire_agent(&c.config()?.workspace_dir(), &c.scheduler, &name)?;
     done()
 }
 

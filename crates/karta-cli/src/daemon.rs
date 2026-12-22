@@ -23,19 +23,23 @@ use tracing::{error, info, warn};
 
 use crate::runtime::Runtime;
 
-struct Member {
+pub struct Member {
     agent: Arc<Agent>,
-    notifier: Arc<TelegramNotifier>,
+    pub notifier: Arc<TelegramNotifier>,
     /// Without one, the agent works through the lead: it takes handed-over and
     /// scheduled work, and its messages come from the lead's bot.
-    has_bot: bool,
+    pub has_bot: bool,
 }
 
-struct Daemon {
-    rt: Runtime,
+pub struct Daemon {
+    pub rt: Runtime,
     owners: Arc<Owners>,
-    members: BTreeMap<String, Member>,
-    lead: String,
+    pub members: BTreeMap<String, Member>,
+    pub lead: String,
+    pub broker: ApprovalBroker,
+    pub restart: Arc<tokio::sync::Notify>,
+    /// Held while the team is being changed from Telegram.
+    pub redesigning: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Daemon {
@@ -235,7 +239,7 @@ struct Commands(std::sync::OnceLock<Arc<Daemon>>);
 
 const HELP: &str = "/status – what I'm using\n/stop – stop the current task\n/reset – start a new conversation\n\
     /model – show or change my model\n/previews – running previews\n/secrets – saved keys (names only)\n\
-    /skills – what I know how to do\n/schedule – my scheduled tasks\n/team – who is on the team\n\
+    /skills – what I know how to do\n/schedule – my scheduled tasks\n/team – who is on the team\n/team redesign … – change the team\n/agent new … – add an agent\n\
     /console – change agents, skills, memory and settings\n/setup – link a device, check the setup";
 
 #[async_trait]
@@ -259,6 +263,15 @@ impl CommandHandler for Commands {
                     quota.unwrap_or_else(|| "unknown".into())
                 )
             }
+            "agent" => match args.strip_prefix("new").map(str::trim) {
+                Some(rest) => d.new_agent(origin, rest).unwrap_or_else(|e| format!("I can't add it: {e:#}")),
+                None => {
+                    "To add an agent, send a name and what it does: /agent new scout looks things up".into()
+                }
+            },
+            "team" if args.starts_with("redesign") => {
+                d.redesign(origin, args.trim_start_matches("redesign").trim())
+            }
             "team" => {
                 let line = |a: &karta_core::config::AgentDef| {
                     let on = d.members.get(&a.file.name).is_some_and(|m| m.has_bot);
@@ -266,7 +279,19 @@ impl CommandHandler for Commands {
                     format!("{} {} — {}{off}", if a.file.lead { "★" } else { "•" }, a.file.name, a.file.role)
                 };
                 let list: Vec<String> = d.rt.agents.iter().map(line).collect();
-                format!("{}\n\nTo change the team, run `karta onboard team` on the machine.", list.join("\n"))
+                let mut text = format!(
+                    "{}\n\nTo change it: /team redesign and what you want, or /agent new with a name and what it does.",
+                    list.join("\n")
+                );
+                let wanted = args.strip_prefix("bot").unwrap_or_default().trim();
+                // The link to add a token must only reach the owner.
+                if !origin.chat.starts_with('-')
+                    && let Some(offer) = d.offer_bot(origin, wanted).await
+                {
+                    text.push_str(&format!("\n\n{}", offer.text));
+                    buttons = offer.buttons;
+                }
+                text
             }
             "model" => {
                 let models = &d.rt.config.models;
@@ -433,7 +458,15 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
         let agent = rt.build_agent(def, guard, notifier.clone())?;
         members.insert(def.file.name.clone(), Member { agent, notifier, has_bot: false });
     }
-    let d = Arc::new(Daemon { rt, owners, members, lead });
+    let d = Arc::new(Daemon {
+        rt,
+        owners,
+        members,
+        lead,
+        broker,
+        restart: Arc::default(),
+        redesigning: Arc::default(),
+    });
     let _ = commands.0.set(d.clone());
     d.rt.directory.watch(d.clone());
 
@@ -446,7 +479,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     // Gateway: previews, generated files, key-entry page.
     let gw = d.rt.gateway.clone();
     karta_gateway::preview::remove_old_routes(&d.rt.paths.state_dir()).await;
-    let restart = Arc::new(tokio::sync::Notify::new());
+    let restart = d.restart.clone();
     let (tell, mut told) = tokio::sync::mpsc::unbounded_channel::<String>();
     let console = karta_console::Console::new(karta_console::Parts {
         paths: d.rt.paths.clone(),

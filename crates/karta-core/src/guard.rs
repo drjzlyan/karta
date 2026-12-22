@@ -100,7 +100,7 @@ impl ApprovalBroker {
         Self::default()
     }
 
-    async fn register(&self) -> (String, oneshot::Receiver<bool>) {
+    pub async fn register(&self) -> (String, oneshot::Receiver<bool>) {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
@@ -115,7 +115,7 @@ impl ApprovalBroker {
         }
     }
 
-    async fn forget(&self, id: &str) {
+    pub async fn forget(&self, id: &str) {
         self.pending.lock().await.remove(id);
     }
 }

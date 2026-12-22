@@ -61,19 +61,7 @@ pub fn add_member(ob: &Onboard, name: &str) -> anyhow::Result<()> {
         anyhow::bail!("there is already an agent called {name}");
     }
     let role = ui::input("Role (one line)", "assistant")?;
-    let soul = format!(
-        "You are {name}, {role}. You prefer doing over describing, verify your work, and report briefly."
-    );
-    let m = MemberSpec {
-        name: name.into(),
-        role,
-        lead: existing.is_empty(),
-        model_role: "main".into(),
-        tools: vec!["*".into()],
-        skills: vec![],
-        soul,
-        delegates_to: vec![],
-    };
+    let m = team::plain_member(name, &role, existing.is_empty());
     team::write_member(&m, &ob.cfg.workspace_dir())?;
     ui::ok(&format!("created {name}; edit its SOUL.md in {}", ob.cfg.agents_dir().join(name).display()));
     if let Some(lead) = existing.iter().find(|a| a.file.lead) {
