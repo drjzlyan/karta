@@ -115,6 +115,15 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
         call("request_secret", json!({"name": "stripe", "reason": "revenue report"}))
     } else if text.contains("ask scout") {
         call("delegate", json!({"to": "scout", "task": "look around"}))
+    } else if text.contains("show the page") {
+        call("show_preview", json!({"kind": "file", "target": "shop/index.html", "title": "Shop"}))
+    } else if text.contains("show the server") {
+        let port = text.split_whitespace().last().unwrap().parse::<u16>().unwrap();
+        let command = format!("python3 -m http.server {port} --bind 127.0.0.1");
+        call(
+            "show_preview",
+            json!({"kind": "server", "target": "shop", "title": "Shop server", "command": command, "port": port}),
+        )
     } else if text.contains("how many") {
         say(format!("{} user messages", msgs.iter().filter(|m| m["role"] == "user").count()))
     } else {
@@ -877,4 +886,66 @@ async fn interrupted_onboarding_starts_the_service_again() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Scout's own tool list is just `read_file`. It can still show its work, but
+/// starting a server is running a command, which it may not.
+#[tokio::test]
+async fn every_agent_can_show_a_preview() {
+    let e = Env::new().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    let shop = e.dir.path().join("ws/projects/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.join("index.html"), "<link rel=stylesheet href=style.css><h1>My shop</h1>").unwrap();
+    std::fs::write(shop.join("style.css"), "h1 { color: teal }").unwrap();
+    std::fs::write(shop.join(".env"), "TOKEN=1").unwrap();
+    let karta = e.start();
+
+    e.say_in_group(OWNER, "@scout_bot show the page", None);
+    let (bot, text, _) = e.expect("👀 Shop").await;
+    assert_eq!(&bot[..1], "2");
+    let url = text.split_whitespace().find(|w| w.starts_with("http")).unwrap().to_string();
+    let http = reqwest::Client::new();
+    let get = async |url: String| {
+        let r = http.get(&url).header("Tailscale-User-Login", "me@example.com").send().await.unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    };
+    assert!(get(url.clone()).await.1.contains("My shop"));
+    // The page's own files come along, but not hidden ones.
+    assert_eq!(get(url.replace("index.html", "style.css")).await, (200, "h1 { color: teal }".into()));
+    assert_eq!(get(url.replace("index.html", ".env")).await.0, 404);
+    // It is told what previews are.
+    let asked = e.w.lock().unwrap().llm.last().unwrap()["messages"][0].to_string();
+    assert!(asked.contains("show_preview"), "{asked}");
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    e.say_in_group(OWNER, &format!("@scout_bot show the server {port}"), None);
+    e.expect("tool said: error").await;
+
+    // The lead has every tool. Without a sandbox (not Linux) it asks first.
+    e.say(OWNER, &format!("show the server {port}"));
+    let start = Instant::now();
+    let url = loop {
+        assert!(start.elapsed() < Duration::from_secs(40), "no preview\n{}", e.log());
+        let ask = {
+            let mut w = e.w.lock().unwrap();
+            let i = w.sent.iter().position(|(_, t, _)| t.contains("wants to run show_preview"));
+            i.map(|i| w.sent.remove(i))
+        };
+        if let Some((_, _, kb)) = ask {
+            e.press(kb[0][0]["callback_data"].as_str().unwrap());
+        }
+        let live = format!("http://127.0.0.1:{port}/");
+        if let Ok(r) = http.get(&live).send().await
+            && r.text().await.unwrap_or_default().contains("My shop")
+        {
+            break live;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let (_, text, _) = e.expect("👀 Shop server").await;
+    assert!(text.contains(&url), "{text}");
+    stop(karta).await;
 }

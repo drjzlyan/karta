@@ -137,7 +137,8 @@ pub async fn generate(
         "You design small teams of AI agents for one person. Each member is a separate Telegram bot the owner can message directly. \
          Rules: exactly one lead who receives general requests and delegates; 2-5 members unless the owner asks otherwise; \
          give each a distinct, short, memorable lowercase name (not generic like 'agent1'); pick model_role 'main' for builders/planners, \
-         'small' for watchers/summarizers, 'vision' only for members that inspect screenshots or images; only grant tools a member needs. \
+         'small' for watchers/summarizers, 'vision' only for members that inspect screenshots or images; only grant tools a member needs, \
+         but members that make things need write_file, edit_file, read_file, list_dir and shell. \
          Available tools: {}. Model roles: {}. Respond by calling propose_team.",
         tool_names.join(", "),
         model_roles.join(", ")

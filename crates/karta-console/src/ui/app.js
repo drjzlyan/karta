@@ -135,7 +135,7 @@ const pages = {
     const roles = Object.keys(d.model_roles).filter((r) => r !== 'embedding');
     const model = h('select', null, roles.map((r) => option(r, modelName(d.model_roles, r), f.model)), !roles.includes(f.model) && option(f.model, f.model, f.model));
     const soul = h('textarea', { value: a.soul }), beat = h('textarea', { class: 'short', value: a.heartbeat });
-    const tools = pick('Tools', d.tools, f.tools, { all: 'All tools, including ones added later', hint: 'Memory, skills, reminders and asking for keys are always available.' });
+    const tools = pick('Tools', d.tools, f.tools, { all: 'All tools, including ones added later', hint: 'Memory, skills, reminders, previews and asking for keys are always available. Previews that start a server need shell or show_preview.' });
     const skills = pick('Skills', d.skills, f.skills, { all: 'All skills' });
     const mates = d.agents.map((x) => x.file.name).filter((x) => x !== name);
     const team = pick('Can hand work to', mates, f.delegates_to);

@@ -19,7 +19,7 @@ pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandb
     reg.register(Arc::new(RequestSecret { gw: gw.clone() }));
     reg.register(Arc::new(ListSecrets { gw: gw.clone() }));
     reg.register(Arc::new(RevokeSecret { gw: gw.clone() }));
-    reg.register(Arc::new(ShowPreview { gw: gw.clone(), sandbox }));
+    reg.register(Arc::new(ShowPreview { gw: gw.clone(), sandbox, servers: true }));
     reg.register(Arc::new(StopPreview { gw }));
 }
 
@@ -169,6 +169,13 @@ impl Tool for RevokeSecret {
 pub struct ShowPreview {
     gw: Arc<Gateway>,
     sandbox: Arc<dyn Sandbox>,
+    /// May start dev servers, which means running a command.
+    servers: bool,
+}
+
+/// `show_preview` for agents that may not run commands: files and changes only.
+pub fn show_preview_without_servers(gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) -> Arc<dyn Tool> {
+    Arc::new(ShowPreview { gw, sandbox, servers: false })
 }
 
 fn slug(s: &str) -> String {
@@ -194,14 +201,22 @@ fn feedback_buttons(id: &str, url: &str, with_stop: bool) -> Vec<Vec<Button>> {
 #[async_trait]
 impl Tool for ShowPreview {
     fn spec(&self) -> ToolSpec {
-        ToolSpec {
+        let server = if self.servers {
+            "kind=server: for apps that need one, start a dev server (command + port, must listen on 127.0.0.1:<port>; \
+             PORT and HOST env are set) and publish it on the tailnet. "
+        } else {
+            ""
+        };
+        let mut spec = ToolSpec {
             name: "show_preview".into(),
-            description: "Show your work to the owner on Telegram, with a link, a screenshot and feedback buttons. \
-                          kind=server: start a dev server (command + port, must listen on 127.0.0.1:<port>; PORT and HOST env are set) \
-                          and publish it on the tailnet. kind=diff: show code changes in a git project (target = project dir, base = git ref, default HEAD). \
-                          kind=file: serve a generated file or folder (HTML, image, PDF, build output). Returns immediately; \
-                          the owner's feedback arrives later as a new message."
-                .into(),
+            description: format!(
+                "Send the owner a preview: a link they open on their phone, a screenshot and feedback buttons. \
+                 Use it when they ask to see, open, preview or review something, and when you finish something worth looking at. \
+                 kind=file: a file or folder in the workspace (web page, image, PDF, document, build output); for a page with \
+                 its own styles or scripts, either its .html file or its folder. {server}\
+                 kind=diff: code changes in a git project (target = project dir, base = git ref, default HEAD). \
+                 Returns immediately; the owner's feedback arrives later as a new message."
+            ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -215,7 +230,15 @@ impl Tool for ShowPreview {
                 },
                 "required": ["kind", "target", "title"]
             }),
+        };
+        if !self.servers {
+            spec.parameters["properties"]["kind"]["enum"] = json!(["diff", "file"]);
+            if let Some(p) = spec.parameters["properties"].as_object_mut() {
+                p.remove("command");
+                p.remove("port");
+            }
         }
+        spec
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -260,6 +283,11 @@ impl Tool for ShowPreview {
                     render_diff(self.sandbox.as_ref(), &ctx.workspace, &target, base_ref, title).await?;
                 let id = self.gw.add_artifact(Artifact::Html { html: diff.html, title: title.into() }).await;
                 (id.clone(), format!("{base}/d/{id}"), None, format!("\nChanges: {}", diff.summary), false)
+            }
+            "server" if !self.servers => {
+                bail!(
+                    "you can't run commands, so you can't start a server; show a file, or ask a teammate who can"
+                )
             }
             "server" => {
                 let command = s(&args, "command")?;
@@ -451,7 +479,7 @@ mod tests {
             notifier: owner.clone(),
             origin: Some(Origin::new("telegram", "a", "42")),
         };
-        let tool = ShowPreview { gw, sandbox: Arc::new(karta_tools::sandbox::Unconfined) };
+        let tool = ShowPreview { gw, sandbox: Arc::new(karta_tools::sandbox::Unconfined), servers: true };
         let out: Value = serde_json::from_str(
             &tool
                 .call(&ctx, json!({"kind": "file", "target": "report.txt", "title": "Report"}))
