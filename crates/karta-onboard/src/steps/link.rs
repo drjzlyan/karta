@@ -1,4 +1,4 @@
-//! Step 8: link your phone's Tailscale login to Karta (the allowlist for
+//! Step 9: link your phone's Tailscale login to Karta (the allowlist for
 //! previews and the key-entry page).
 
 use std::time::{Duration, Instant};

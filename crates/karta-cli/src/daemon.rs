@@ -384,7 +384,14 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
         let notifier = Arc::new(TelegramNotifier { bot: bot.clone(), fallback });
         let guard = Arc::new(ApprovalGuard::new(broker.clone(), approver, timeout));
         let agent = rt.build_agent(&def, guard, notifier.clone())?;
-        let ctx = BotCtx::new(agent.clone(), owners.clone(), broker.clone(), commands.clone(), inbox.clone());
+        let ctx = BotCtx::new(
+            agent.clone(),
+            owners.clone(),
+            broker.clone(),
+            commands.clone(),
+            inbox.clone(),
+            name == lead,
+        );
         members.insert(name.clone(), Member { agent, notifier });
         starts.push((name, bot, ctx));
     }

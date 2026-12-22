@@ -1,6 +1,7 @@
 //! One module per wizard step.
 
 pub mod firewall;
+pub mod group;
 pub mod link;
 pub mod models;
 pub mod service;

@@ -1,4 +1,4 @@
-//! Step 9: end-to-end test: a model call, a real `request_secret` round trip
+//! Step 10: end-to-end test: a model call, a real `request_secret` round trip
 //! through the tailnet page, and a preview sent to Telegram.
 
 use std::time::Duration;
