@@ -1,4 +1,4 @@
-//! Step 7: one Telegram bot per team member, set up inside the wizard.
+//! Step 8: one Telegram bot per team member, set up inside the wizard.
 //!
 //! The Bot API can't create bots, so each one is made in @BotFather (about
 //! 20 seconds each). Everything else (checking the token, saving it to the

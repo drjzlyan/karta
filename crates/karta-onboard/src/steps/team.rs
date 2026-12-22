@@ -1,4 +1,4 @@
-//! Step 5: one agent, or a team generated from your description.
+//! Step 6: one agent, or a team generated from your description.
 
 use karta_core::config::load_agents;
 
@@ -103,7 +103,10 @@ pub async fn design(ob: &Onboard) -> anyhow::Result<TeamSpec> {
     let model = ob.cfg.models.resolve("main");
     let roles: Vec<String> = ["main", "small", "vision"].iter().map(|s| s.to_string()).collect();
     let tools: Vec<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-    let description = ui::input("What will this team do for you?", "")?;
+    let mut description = ui::input("What will this team do for you?", "")?;
+    if let Some(owner) = super::profile::read(&ob.cfg.workspace_dir().join("memory").join("USER.md")) {
+        description.push_str(&format!("\n\nAbout the owner:\n{owner}"));
+    }
     println!("  Designing your team…");
     let mut spec = team::generate(&p, &model, &description, None, None, &roles, &tools).await?;
     loop {

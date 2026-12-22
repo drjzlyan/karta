@@ -4,6 +4,7 @@ pub mod firewall;
 pub mod group;
 pub mod link;
 pub mod models;
+pub mod profile;
 pub mod service;
 pub mod synthetic;
 pub mod system;

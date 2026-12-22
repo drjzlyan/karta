@@ -1,4 +1,4 @@
-//! Step 6: Karta configures Tailscale itself (even if it's already set up):
+//! Step 7: Karta configures Tailscale itself (even if it's already set up):
 //! install/login check, HTTPS certs, operator, and Karta's own serve route.
 
 use std::time::Duration;
@@ -16,44 +16,61 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         Ok(v) => v,
         Err(_) => {
             ui::warn("Tailscale is not installed.");
-            if cfg!(target_os = "linux")
-                && ui::confirm(
-                    "Install it with the official script (curl -fsSL https://tailscale.com/install.sh | sh)?",
-                    true,
-                )?
-            {
-                std::fs::create_dir_all(ob.paths.state_dir())?;
-                let script = ob.paths.state_dir().join("tailscale-install.sh").display().to_string();
-                let url = "https://tailscale.com/install.sh";
-                ob.sys("curl", &["-fsSL", "-o", &script, url], Duration::from_secs(60)).await?;
-                ob.sys("sudo", &["sh", &script], Duration::from_secs(600)).await?;
-            } else {
-                anyhow::bail!(
-                    "install Tailscale from https://tailscale.com/download, then run `karta onboard tailscale`"
-                );
-            }
-            ts.version().await?
+            ui::info("It is the private network between this machine and your phone: only your own devices");
+            ui::info("can open Karta's pages and previews. It is free for personal use.");
+            install(ob).await?
         }
     };
     ui::ok(&format!("tailscale {version}"));
 
-    // 2. Logged in?
-    let mut st = ts.status().await?;
+    // 2. Running and logged in?
+    let mut st = match ts.status().await {
+        Ok(s) => s,
+        Err(e) => start_daemon(ob).await?.ok_or(e)?,
+    };
     if !st.running() {
-        ui::warn(&format!("Tailscale is not connected (state: {}).", st.backend_state));
-        if let Some(url) = &st.auth_url {
-            ui::info("Open this on your phone to log in:");
-            ui::qr(url);
-        } else if ui::confirm("Run `sudo tailscale up` now? It prints a login link.", true)? {
-            if ob.dry_run {
-                println!("  would run: sudo tailscale up");
-            } else {
-                std::process::Command::new("sudo").args(["tailscale", "up"]).status()?;
+        if st.backend_state != "NeedsMachineAuth" {
+            ui::warn("This machine is not connected to Tailscale yet.");
+            ui::info(
+                "Next you get a login link. No account? Signing in there creates one, for example with Google,",
+            );
+            ui::info("GitHub or Apple. Remember which one you used: your phone needs the same.");
+            if let Some(url) = &st.auth_url {
+                ui::qr(url);
+            } else if ui::confirm("Connect it now (sudo tailscale up)?", true)? {
+                if ob.dry_run {
+                    println!("  would run: sudo tailscale up --qr");
+                } else if !std::process::Command::new("sudo")
+                    .args(["tailscale", "up", "--qr"])
+                    .status()?
+                    .success()
+                {
+                    // Older versions can't draw the code.
+                    std::process::Command::new("sudo").args(["tailscale", "up"]).status()?;
+                }
             }
+            st = ts.status().await?;
         }
-        st = wait_for(ob, "Waiting for Tailscale to connect", |s| s.running()).await?;
+        if st.backend_state == "NeedsMachineAuth" {
+            ui::warn("Your tailnet wants new devices to be approved. Approve this one here:");
+            ui::qr("https://login.tailscale.com/admin/machines");
+        }
+        if !st.running() {
+            st = wait_for(ob, "Waiting for Tailscale to connect", |s| s.running()).await?;
+        }
     }
     ui::ok(&format!("connected as {}", st.dns_name));
+    if !st.has_phone && !ob.dry_run {
+        ui::info("Your phone needs the Tailscale app too, signed in with the same account:");
+        ui::qr("https://tailscale.com/download");
+        ui::pause("Press Enter when the app says it is connected (or to do it later)")?;
+        st = ts.status().await?;
+        if st.has_phone {
+            ui::ok("your phone is on your tailnet");
+        } else {
+            ui::warn("no phone on your tailnet yet; you need it for the step \"Link your phone\"");
+        }
+    }
 
     // 3. MagicDNS + HTTPS certificates (admin-console toggles).
     if st.magic_dns == Some(false) || st.dns_name.is_empty() || !st.https_enabled() {
@@ -148,6 +165,57 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         ui::warn("tailscale binary not on PATH for this user; previews need it at runtime");
     }
     Ok(())
+}
+
+/// Install Tailscale, or explain how and wait. Returns its version.
+async fn install(ob: &Onboard) -> anyhow::Result<String> {
+    let ts = ob.ts_read();
+    if cfg!(target_os = "linux") {
+        if !ui::confirm(
+            "Install it now with Tailscale's own script (tailscale.com/install.sh, uses sudo)?",
+            true,
+        )? {
+            anyhow::bail!(
+                "install Tailscale from https://tailscale.com/download, then run `karta onboard tailscale`"
+            );
+        }
+        std::fs::create_dir_all(ob.paths.state_dir())?;
+        let script = ob.paths.state_dir().join("tailscale-install.sh").display().to_string();
+        let url = "https://tailscale.com/install.sh";
+        ob.sys("curl", &["-fsSL", "-o", &script, url], Duration::from_secs(60)).await?;
+        println!("  Installing, this can take a few minutes…");
+        ob.sys("sudo", &["sh", &script], Duration::from_secs(600)).await?;
+        return ts.version().await;
+    }
+    ui::info("Install the app from https://tailscale.com/download, open it and sign in.");
+    ui::info("Then turn on its command line tool: in the app's settings, under CLI.");
+    loop {
+        ui::pause("Press Enter when that's done (Ctrl+C to stop)")?;
+        if let Ok(v) = ts.version().await {
+            return Ok(v);
+        }
+        ui::warn("the `tailscale` command isn't there yet");
+    }
+}
+
+/// Installed, but its service isn't running. `None` if it can't be started here.
+async fn start_daemon(ob: &Onboard) -> anyhow::Result<Option<Status>> {
+    if which("systemctl").is_none() {
+        ui::warn("Tailscale isn't running. Open the app, then run this step again.");
+        return Ok(None);
+    }
+    ui::warn("Tailscale is installed, but its service isn't running.");
+    if !ui::confirm("Start it, now and at every boot?", true)? {
+        return Ok(None);
+    }
+    ob.sys("sudo", &["systemctl", "enable", "--now", "tailscaled"], Duration::from_secs(60)).await?;
+    for _ in 0..10 {
+        if let Ok(s) = ob.ts_read().status().await {
+            return Ok(Some(s));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Ok(None)
 }
 
 fn port_is_shared(r: &karta_tailscale::ServeRoute) -> bool {

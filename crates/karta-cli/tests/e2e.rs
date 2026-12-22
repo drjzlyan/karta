@@ -438,21 +438,31 @@ async fn missed_scheduled_tasks_reach_the_owner() {
 const FAKE_SUDO: &str = r#"#!/bin/sh
 case "$1" in -n|-v) exit 0;; esac
 echo "$@" >> "$STUBS/sudo.log"
-case "$1" in tailscale|systemctl) exec "$@";; esac
+case "$1" in
+  tailscale|systemctl) exec "$@";;
+  # Tailscale's install script
+  sh) mv "$STUBS/tailscale.new" "$STUBS/tailscale";;
+esac
 "#;
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
+case "$*" in "enable --now tailscaled") touch "$STUBS/tailscaled";; esac
 case "$1" in
   is-active) test -f "$STUBS/active";;
   start|restart) touch "$STUBS/active";;
   stop) rm -f "$STUBS/active";;
 esac
 "#;
-/// Port 8080 already serves something else, as on a machine set up by hand.
+/// Starts stopped and logged out. Port 8080 already serves something else.
 const FAKE_TAILSCALE: &str = r#"#!/bin/sh
 host=box.tail1234.ts.net
 case "$*" in
   version) echo 1.90.6;;
-  "status --json") echo '{"BackendState":"Running","Self":{"DNSName":"box.tail1234.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":["box.tail1234.ts.net"]}';;
+  up*) touch "$STUBS/up";;
+  "status --json")
+    test -f "$STUBS/tailscaled" || { echo "failed to connect to local tailscaled" >&2; exit 1; }
+    test -f "$STUBS/up" || { echo '{"BackendState":"NeedsLogin"}'; exit 0; }
+    test -f "$STUBS/phone" && phone='"Peer":{"k":{"OS":"android"}},'
+    echo '{"BackendState":"Running",'"$phone"'"Self":{"DNSName":"box.tail1234.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":["box.tail1234.ts.net"]}';;
   "serve status --json")
     target=$(cat "$STUBS/target" 2>/dev/null || echo http://127.0.0.1:8080)
     echo "{\"TCP\":{\"8080\":{\"HTTPS\":true}},\"Web\":{\"$host:8080\":{\"Handlers\":{\"/\":{\"Proxy\":\"$target\"}}}}}";;
@@ -497,6 +507,12 @@ async fn onboarding_from_nothing_to_a_working_team() {
         std::fs::write(bin.join(name), text).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    if cfg!(target_os = "linux") {
+        // Not even installed.
+        std::fs::rename(bin.join("tailscale"), bin.join("tailscale.new")).unwrap();
+        std::fs::write(bin.join("curl"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
@@ -517,6 +533,8 @@ async fn onboarding_from_nothing_to_a_working_team() {
     // Question → keys. Everything else gets Enter, the default.
     let answers = [
         ("Synthetic API key", "sk-model"),
+        ("What should your agents call you", "Kim"),
+        ("How should they talk to you", "short, in English"),
         ("One agent, or a team?", DOWN),
         ("What will this team do", "run my shop"),
         ("port 8080 is already used", DOWN),
@@ -557,6 +575,9 @@ async fn onboarding_from_nothing_to_a_working_team() {
             paired = true;
             e.say(OWNER, &format!("/start {code}"));
         }
+        if screen.contains("Your phone needs the Tailscale app") {
+            std::fs::write(bin.join("phone"), "").unwrap();
+        }
         if grouped == 0 && screen.contains("t.me/k_bot?startgroup&admin=manage_chat") {
             grouped = 1;
             e.lead_becomes_admin(666, -9);
@@ -596,6 +617,8 @@ async fn onboarding_from_nothing_to_a_working_team() {
         "key works",
         "main = syn:large:text: tool call ✓",
         "wrote 2 agent(s)",
+        "connected as box.tail1234.ts.net",
+        "your phone is on your tailnet",
         "port 8080 now points at Karta",
         "buttons work",
         "Vega is in “Team -5”",
@@ -619,10 +642,22 @@ async fn onboarding_from_nothing_to_a_working_team() {
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
     assert!(cfg.contains("group = -1005"), "{cfg}");
 
+    // The team was designed for this owner, and every agent knows them.
+    let about = std::fs::read_to_string(e.dir.path().join("ws/memory/USER.md")).unwrap();
+    assert_eq!(about, "# About my owner\n\n- Name: Kim\n- How to talk to me: short, in English\n");
+    let knows = |tool: &str| {
+        let w = e.w.lock().unwrap();
+        w.llm
+            .iter()
+            .any(|r| r["tools"].to_string().contains(tool) && r["messages"].to_string().contains("Name: Kim"))
+    };
+    assert!(knows("propose_team"));
+
     // The result works.
     let karta = e.start();
     e.say(OWNER, "ask scout");
     e.expect("scout replied").await;
+    assert!(knows("read_file"));
     stop(karta).await;
 }
 

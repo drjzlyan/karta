@@ -1,4 +1,4 @@
-//! Step 8 (optional): one Telegram group with every bot in it.
+//! Step 9 (optional): one Telegram group with every bot in it.
 //!
 //! Bots can't create groups, so the owner does that part and Karta watches for
 //! the result. The lead has to be an admin: Telegram shows ordinary group
