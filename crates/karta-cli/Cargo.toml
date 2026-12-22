@@ -1,0 +1,33 @@
+[package]
+name = "karta-cli"
+description = "The karta binary: run, chat, secrets, pairing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "karta"
+path = "src/main.rs"
+
+[dependencies]
+karta-core.workspace = true
+karta-providers.workspace = true
+karta-tools.workspace = true
+karta-vault.workspace = true
+karta-channels.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+clap.workspace = true
+secrecy.workspace = true
+rpassword.workspace = true
+teloxide.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
