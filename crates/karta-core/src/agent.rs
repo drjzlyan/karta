@@ -131,7 +131,7 @@ impl Agent {
             preview = if self.tools.get("show_preview").is_some() {
                 "- A preview is a link your owner opens on their phone to see your work. When they ask for one, or you made \
                  something to look at (a page, app, image, document, code change), send it with show_preview. Don't describe it \
-                 instead or make up a link. If you can't build it yourself, hand it to a teammate and ask them to show a preview.\n"
+                 instead or make up a link. After changing it, refresh it with update_preview. If you can't build it yourself, hand it to a teammate and ask them to show a preview.\n"
             } else {
                 ""
             },
