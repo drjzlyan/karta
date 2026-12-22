@@ -32,12 +32,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         if key.is_empty() {
             anyhow::bail!("no key entered");
         }
-        let p = Backend::new(
-            ob.cfg.provider.kind.clone(),
-            ob.cfg.provider.base_url.clone(),
-            SecretString::from(key.clone()),
-            60,
-        );
+        let p = Backend::from_config(&ob.cfg, SecretString::from(key.clone()))?;
         let checked = async { p.check_key().await.and(p.list_models().await) };
         match checked.await {
             Ok(models) => {
