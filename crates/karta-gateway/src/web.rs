@@ -19,6 +19,7 @@ pub const LOGIN_HEADER: &str = "tailscale-user-login";
 pub fn router(gw: Arc<Gateway>) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/oxanium.woff2", get(font))
         .route("/vault/new/{token}", get(secret_form).post(secret_submit))
         .route("/link/{token}", get(link_form).post(link_submit))
         .route("/a/{id}", get(artifact_root))
@@ -27,6 +28,12 @@ pub fn router(gw: Arc<Gateway>) -> Router {
         .route("/d/{id}", get(artifact_root))
         .route("/p/{id}/logs", get(preview_logs))
         .with_state(gw)
+}
+
+/// Oxanium, under the SIL Open Font License (see oxanium-LICENSE.txt).
+async fn font() -> impl IntoResponse {
+    let headers = [(header::CONTENT_TYPE, "font/woff2"), (header::CACHE_CONTROL, "public, max-age=604800")];
+    (headers, include_bytes!("oxanium.woff2"))
 }
 
 pub fn esc(s: &str) -> String {
@@ -39,14 +46,10 @@ pub fn esc(s: &str) -> String {
 
 pub fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
-        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>\
-         <meta name=referrer content=no-referrer><title>{t}</title><style>\
-         body{{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem;color:#1d1d1f}}\
-         input,button{{font:inherit;padding:.6rem .8rem;border:1px solid #bbb;border-radius:8px;width:100%;box-sizing:border-box}}\
-         button{{background:#1d1d1f;color:#fff;border:0;margin-top:.8rem;cursor:pointer}}\
-         code{{background:#f2f2f2;padding:.1rem .3rem;border-radius:4px}}.muted{{color:#666;font-size:.9rem}}\
-         pre{{overflow:auto;background:#f7f7f7;padding:1rem;border-radius:8px;font-size:13px}}\
-         .add{{background:#e6ffec}}.del{{background:#ffebe9}}.hunk{{color:#6f42c1}}</style></head><body>{body}</body></html>",
+        "<!doctype html><html lang=en><head><meta charset=utf-8>\
+         <meta name=viewport content='width=device-width,initial-scale=1,viewport-fit=cover'>\
+         <meta name=referrer content=no-referrer><title>{t}</title><style>{css}</style></head><body>{body}</body></html>",
+        css = include_str!("page.css"),
         t = esc(title)
     ))
 }
@@ -61,7 +64,7 @@ fn login(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Allowlisted visitors only (or anyone in local dev mode).
-async fn require_identity(gw: &Gateway, headers: &HeaderMap) -> Result<String, Response> {
+pub async fn require_identity(gw: &Gateway, headers: &HeaderMap) -> Result<String, Response> {
     if !gw.cfg.require_tailscale_identity {
         return Ok(login(headers).unwrap_or_else(|| "local-dev".into()));
     }
@@ -84,7 +87,7 @@ async fn dashboard(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
     body.push_str("<h3>Previews</h3><ul>");
     for p in gw.previews.list().await {
         body.push_str(&format!(
-            "<li><a href='{u}'>{n}</a> — <code>{c}</code> (<a href='/p/{id}/logs'>logs</a>)</li>",
+            "<li><a href='{u}'>{n}</a><br><code>{c}</code><br><a href='/p/{id}/logs'>Show logs</a></li>",
             u = esc(&p.url),
             n = esc(&p.title),
             c = esc(&p.command),
@@ -103,7 +106,7 @@ async fn dashboard(State(gw): State<Arc<Gateway>>, headers: HeaderMap) -> Respon
             esc(&agent)
         ));
     }
-    body.push_str("</ul><p class=muted>Approvals happen on Telegram only.</p>");
+    body.push_str("</ul><p class=muted>Approvals happen on Telegram only. <a href='/console'>Open the console</a> to change agents, skills, memory and settings.</p>");
     page("Karta", &body).into_response()
 }
 
@@ -124,8 +127,8 @@ async fn secret_form(
     let body = format!(
         "<h2>Add <code>{name}</code></h2><p><b>{agent}</b> needs this key: {reason}</p>\
          <form method=post autocomplete=off>\
-         <label>Value<br><input type=password name=value required autofocus></label><br><br>\
-         <label>Allowed for (comma-separated tools / servers)<br><input name=scopes value='{scopes}'></label>\
+         <label>Value<input type=password name=value required autofocus></label>\
+         <label>Allowed for (tools or servers, separated by commas)<input name=scopes value='{scopes}' autocapitalize=none autocorrect=off spellcheck=false></label>\
          <button type=submit>Save to vault</button></form>\
          <p class=muted>It goes straight into the encrypted vault. The agent only ever sees <code>secret://{name}</code>.</p>",
         name = esc(&req.name),
@@ -247,7 +250,25 @@ async fn artifact_path(
     serve_artifact(&gw, &headers, &id, &rest).await
 }
 
+/// Agents write these pages. They get an origin of their own (the CSP sandbox),
+/// so their scripts can't read the console's session or act as its user.
+/// Module scripts and fetches of sibling files then need CORS; the random id in
+/// the address is what protects the content.
 async fn serve_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) -> Response {
+    let mut r = find_artifact(gw, headers, id, rest).await;
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads",
+        ),
+    );
+    h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    r
+}
+
+async fn find_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) -> Response {
     if let Err(r) = require_identity(gw, headers).await {
         return r;
     }
@@ -484,6 +505,9 @@ mod tests {
         let app = router(gw);
         let r =
             app.clone().oneshot(req("GET", &format!("/a/{id}/"), Some("me@example.com"), "")).await.unwrap();
+        // Agent-made pages must not share the console's origin.
+        let csp = r.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+        assert!(csp.starts_with("sandbox") && !csp.contains("allow-same-origin"));
         assert_eq!(body(r).await, "<h1>hello</h1>");
         let r = app
             .clone()

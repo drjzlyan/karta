@@ -19,6 +19,7 @@ karta-channels.workspace = true
 karta-gateway.workspace = true
 karta-tailscale.workspace = true
 karta-onboard.workspace = true
+karta-console.workspace = true
 karta-skills.workspace = true
 karta-mcp.workspace = true
 karta-memory.workspace = true

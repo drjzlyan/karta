@@ -28,6 +28,7 @@ fn commands(lead: bool) -> Vec<BotCommand> {
         BotCommand::new("model", "Show or change my model"),
         BotCommand::new("previews", "Running previews"),
         BotCommand::new("secrets", "Names of saved keys"),
+        BotCommand::new("console", "Change agents, skills, memory, settings"),
     ];
     if lead {
         c.push(BotCommand::new("team", "Show the team"));

@@ -114,6 +114,29 @@ impl Memory {
         })
     }
 
+    // ---- used by the console ----
+
+    pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<(Fact, bool)>> {
+        self.db().browse(query, limit)
+    }
+
+    pub async fn edit(&self, id: i64, text: &str, importance: f64) -> anyhow::Result<bool> {
+        let done = self.db().edit(id, text, importance)?;
+        if done && let Some(v) = self.embed_docs(&[text.to_string()]).await.and_then(|mut v| v.pop()) {
+            self.db().set_embedding(id, &v)?;
+        }
+        Ok(done)
+    }
+
+    pub fn delete(&self, agent: &str, id: i64) -> anyhow::Result<bool> {
+        self.db().delete(agent, id)
+    }
+
+    /// `USER.md`: what every agent knows about the owner.
+    pub fn profile_path(&self) -> &Path {
+        &self.user_file
+    }
+
     fn day(ts: i64) -> String {
         use chrono::TimeZone;
         chrono::Local

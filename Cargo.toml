@@ -21,9 +21,11 @@ karta-skills = { path = "crates/karta-skills" }
 karta-mcp = { path = "crates/karta-mcp" }
 karta-memory = { path = "crates/karta-memory" }
 karta-browser = { path = "crates/karta-browser" }
+karta-console = { path = "crates/karta-console" }
 karta-scheduler = { path = "crates/karta-scheduler" }
 
 anyhow = "1"
+sha2 = "0.10"
 async-trait = "0.1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

@@ -62,6 +62,12 @@ enum Cmd {
     Models,
     /// Add an agent next to the existing ones.
     AgentNew { name: String },
+    /// Print a one-time link to the web console.
+    Console {
+        /// End every console session instead.
+        #[arg(long)]
+        sign_out: bool,
+    },
     /// Connect to every server in mcp.toml and list what it offers.
     Mcp,
     /// Run the nightly memory consolidation now.
@@ -117,7 +123,30 @@ async fn main() -> anyhow::Result<()> {
 async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
     match cmd {
         Cmd::Init { workspace } => init(&paths, &workspace),
-        Cmd::Run => daemon::run(paths).await,
+        Cmd::Run => {
+            if daemon::run(paths).await? {
+                // Start over in place: the same process for systemd, and a newly
+                // installed binary is picked up.
+                use std::os::unix::process::CommandExt;
+                let mut args = std::env::args_os();
+                let me = args.next().context("no program name")?;
+                return Err(std::process::Command::new(me).args(args).exec()).context("restarting");
+            }
+            Ok(())
+        }
+        Cmd::Console { sign_out } => {
+            if sign_out {
+                karta_console::Auth::new(&paths.state_dir()).sign_out_everywhere()?;
+                println!("Every console session has ended.");
+            } else {
+                let cfg = KartaConfig::load(&paths.config_file())?;
+                println!(
+                    "Open this on a linked device (works once, 10 minutes):\n{}",
+                    karta_console::sign_in_link(&paths, &cfg)?
+                );
+            }
+            Ok(())
+        }
         Cmd::Onboard { steps, dry_run } => {
             let steps = steps
                 .iter()
