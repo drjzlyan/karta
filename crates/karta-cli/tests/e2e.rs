@@ -864,12 +864,12 @@ async fn interrupted_onboarding_starts_the_service_again() {
             }
         }
         assert!(!active.exists(), "paused while setup runs");
-        match how {
-            "ctrl-c" => press("\x03"),
+        if how == "ctrl-c" {
+            press("\x03");
+        } else {
             // What a terminal sends when its window is closed.
-            _ => {
-                drop(Command::new("kill").args(["-HUP", &term.child_pid.to_string()]).status().await.unwrap())
-            }
+            let pid = term.child_pid.to_string();
+            assert!(Command::new("kill").args(["-HUP", &pid]).status().await.unwrap().success());
         }
         let start = Instant::now();
         while !active.exists() {
