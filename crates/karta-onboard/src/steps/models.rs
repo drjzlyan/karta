@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use karta_core::llm::{ChatRequest, Message, Provider, ToolSpec};
+use karta_providers::Backend;
 use serde_json::json;
 
 use crate::{Onboard, ui};
@@ -51,11 +52,15 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         ob.cfg.models.roles.insert(role.to_string(), chosen);
     }
     ob.save()?;
+    test(ob, &p).await;
+    Ok(())
+}
 
+pub async fn test(ob: &Onboard, p: &Backend) {
     ui::info("Testing tool calling (this is what agents rely on)…");
     for role in ["main", "small", "vision"] {
         let model = ob.cfg.models.resolve(role);
-        let (ok, ms, note) = tool_call_test(&p, &model).await;
+        let (ok, ms, note) = tool_call_test(p, &model).await;
         if ok {
             ui::ok(&format!("{role} = {model}: tool call ✓ ({ms} ms)"));
         } else {
@@ -64,7 +69,6 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
             ));
         }
     }
-    Ok(())
 }
 
 pub async fn tool_call_test(p: &dyn Provider, model: &str) -> (bool, u128, String) {

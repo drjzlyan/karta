@@ -883,6 +883,92 @@ async fn in_a_group_the_lead_answers_unless_another_bot_is_meant() {
     stop(karta).await;
 }
 
+/// `karta onboard --non-interactive`, twice.
+#[tokio::test]
+async fn onboarding_without_questions() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::bare().await;
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, text) in [
+        ("sudo", FAKE_SUDO),
+        ("systemctl", FAKE_SYSTEMCTL),
+        ("tailscale", FAKE_TAILSCALE),
+        ("curl", "#!/bin/sh\n"),
+    ] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(bin.join("target"), format!("http://127.0.0.1:{}", e.gateway)).unwrap();
+    std::fs::create_dir_all(e.home()).unwrap();
+    let start =
+        format!("[telegram]\napi_url = \"{}\"\n[gateway]\nlisten = \"127.0.0.1:{}\"\n", e.api, e.gateway);
+    std::fs::write(e.home().join("config.toml"), &start).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    let file = e.dir.path().join("answers.toml");
+    let run = async |text: &str, keys: bool| {
+        std::fs::write(&file, text).unwrap();
+        let mut c = e.karta();
+        c.args(["onboard", "--non-interactive"]).arg(&file).env("PATH", &path).env("STUBS", &bin);
+        if keys {
+            c.env("T_KEY", "sk-model").env("T_LEAD", "1:lead").env("T_TS", "tskey-x");
+        }
+        let o = c.stdin(Stdio::null()).output().await.unwrap();
+        let text = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        (o.status.success(), text)
+    };
+
+    // Everything missing at once, and nothing touched.
+    let (ok, out) = run("system_changes = true\n[provider]\nkey = { env = \"T_KEY\" }\n", false).await;
+    assert!(!ok, "{out}");
+    for want in ["nothing was changed", "T_KEY is not set", "[[agents]] with a name", "tailscale.auth_key"] {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
+    assert_eq!(std::fs::read_to_string(e.home().join("config.toml")).unwrap(), start);
+    assert!(!e.home().join("vault.key").exists() && !bin.join("sudo.log").exists());
+
+    let answers = format!(
+        "workspace = \"{}\"\nsystem_changes = true\n\
+         [provider]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\nkey = {{ env = \"T_KEY\" }}\n\
+         [models]\nmain = \"hf:a/b\"\n[profile]\nname = \"Kim\"\n\
+         [[agents]]\nname = \"vega\"\nrole = \"leads\"\nlead = true\n\
+         [[agents]]\nname = \"scout\"\nrole = \"looks around\"\n\
+         [telegram]\nowners = [{OWNER}]\n[telegram.bots]\nvega = {{ env = \"T_LEAD\" }}\n\
+         [tailscale]\nauth_key = {{ env = \"T_TS\" }}\nlogins = [\"me@example.com\"]\n",
+        e.dir.path().join("ws").display(),
+        e.api
+    );
+    let (ok, out) = run(&answers, true).await;
+    assert!(ok, "{out}");
+    for want in
+        ["key works", "main = hf:a/b: tool call ✓", "vega → @k_bot", "Left for you", "scout have no bot"]
+    {
+        assert!(out.contains(want), "no {want:?} in {out}");
+    }
+    assert!(!out.contains("karta pair") && !out.contains("onboard link"), "{out}");
+    let sudo = std::fs::read_to_string(bin.join("sudo.log")).unwrap();
+    assert!(sudo.contains("tailscale up --auth-key=file:"), "{sudo}");
+    for secret in ["sk-model", "1:lead", "tskey-x"] {
+        assert!(!out.contains(secret) && !sudo.contains(secret), "{secret} leaked");
+    }
+    assert!(!e.home().join("state/tailscale-auth-key").exists());
+
+    // Again, with one more agent: the rest stays.
+    let soul = e.dir.path().join("ws/agents/vega/SOUL.md");
+    std::fs::write(&soul, "mine").unwrap();
+    let more = answers.replace("[telegram]\n", "[[agents]]\nname = \"iris\"\nrole = \"draws\"\n[telegram]\n");
+    let (ok, out) = run(&more, true).await;
+    assert!(ok && out.contains("added iris"), "{out}");
+    assert_eq!(std::fs::read_to_string(&soul).unwrap(), "mine");
+    let lead = std::fs::read_to_string(e.dir.path().join("ws/agents/vega/agent.toml")).unwrap();
+    assert!(lead.contains("scout") && lead.contains("iris"), "{lead}");
+
+    let karta = e.start();
+    e.say(OWNER, "ask scout");
+    e.expect("scout replied").await;
+    stop(karta).await;
+}
+
 /// Setup stops the service while it uses the bots itself. Leaving it half-way
 /// must not leave the bots silent.
 #[tokio::test]

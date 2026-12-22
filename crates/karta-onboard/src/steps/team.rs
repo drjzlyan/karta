@@ -96,16 +96,22 @@ fn single() -> anyhow::Result<TeamSpec> {
     })
 }
 
+/// The owner's wish, with what is known about them and about new bots.
+pub fn brief(ob: &Onboard, wish: &str) -> String {
+    let mut text = wish.to_string();
+    if let Some(owner) = super::profile::read(&ob.cfg.workspace_dir().join("memory").join("USER.md")) {
+        text.push_str(&format!("\n\nAbout the owner:\n{owner}"));
+    }
+    text.push_str(&format!("\n\n{}", crate::bots::advice(&ob.paths.state_dir())));
+    text
+}
+
 pub async fn design(ob: &Onboard) -> anyhow::Result<TeamSpec> {
     let p = ob.provider().await?;
     let model = ob.cfg.models.resolve("main");
     let roles: Vec<String> = ["main", "small", "vision"].iter().map(|s| s.to_string()).collect();
     let tools: Vec<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
-    let mut description = ui::input("What will this team do for you?", "")?;
-    if let Some(owner) = super::profile::read(&ob.cfg.workspace_dir().join("memory").join("USER.md")) {
-        description.push_str(&format!("\n\nAbout the owner:\n{owner}"));
-    }
-    description.push_str(&format!("\n\n{}", crate::bots::advice(&ob.paths.state_dir())));
+    let description = brief(ob, &ui::input("What will this team do for you?", "")?);
     println!("  Designing your team…");
     let mut spec = team::generate(&p, &model, &description, None, None, &roles, &tools).await?;
     loop {

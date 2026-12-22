@@ -20,22 +20,27 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     ui::info("Every agent reads this, so you don't have to explain yourself to each one.");
     ui::info("Press Enter to skip a question. Don't put passwords or keys here.");
     let answers = [
-        ("Name", "What should your agents call you?"),
-        ("What I do", "What do you do? (work, projects, what fills your day)"),
-        ("How to talk to me", "How should they talk to you? (language, short or detailed, formal or not)"),
-        ("Good to know", "Anything else they should know? (time zone, tools you use, what to avoid)"),
-    ]
-    .into_iter()
-    .map(|(label, question)| Ok((label, ui::input_allow_empty(question)?)))
-    .collect::<anyhow::Result<Vec<_>>>()?;
-    let Some(text) = profile(&answers) else {
+        ui::input_allow_empty("What should your agents call you?")?,
+        ui::input_allow_empty("What do you do? (work, projects, what fills your day)")?,
+        ui::input_allow_empty("How should they talk to you? (language, short or detailed, formal or not)")?,
+        ui::input_allow_empty("Anything else they should know? (time zone, tools you use, what to avoid)")?,
+    ];
+    if !save(&file, answers)? {
         ui::info("Skipped. `karta onboard profile` or the console (Memory → About you) does it later.");
         return Ok(());
-    };
-    std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(&file, text)?;
+    }
     ui::ok("saved; change it any time in the console under Memory → About you");
     Ok(())
+}
+
+/// Name, work, style and the rest. False if all are empty.
+pub fn save(file: &Path, answers: [String; 4]) -> anyhow::Result<bool> {
+    let labels = ["Name", "What I do", "How to talk to me", "Good to know"];
+    let answers: Vec<_> = labels.into_iter().zip(answers).collect();
+    let Some(text) = profile(&answers) else { return Ok(false) };
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
+    std::fs::write(file, text)?;
+    Ok(true)
 }
 
 /// `USER.md`, unless there is nothing in it but its heading.

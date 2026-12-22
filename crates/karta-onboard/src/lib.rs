@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod steps;
 pub mod team;
 pub mod ui;
+pub mod unattended;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use karta_core::secret::parse_handle;
 use karta_providers::Backend;
 use karta_tailscale::{DryRunner, Output, Runner, SystemRunner, Tailscale};
 use karta_vault::FileVault;
+use secrecy::SecretString;
 
 /// Wizard steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,8 @@ pub struct Onboard {
     pub paths: KartaPaths,
     pub cfg: KartaConfig,
     pub dry_run: bool,
+    /// Logs in to Tailscale when nobody can open the link.
+    pub auth_key: Option<SecretString>,
     pub runner: Arc<dyn Runner>,
 }
 
@@ -117,7 +121,7 @@ impl Onboard {
             KartaConfig::default()
         };
         let runner: Arc<dyn Runner> = if dry_run { Arc::new(DryRunner) } else { Arc::new(SystemRunner) };
-        Ok(Self { paths, cfg, dry_run, runner })
+        Ok(Self { paths, cfg, dry_run, auth_key: None, runner })
     }
 
     pub fn save(&self) -> anyhow::Result<()> {

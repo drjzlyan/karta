@@ -14,6 +14,9 @@ pub async fn run(ob: &Onboard) -> anyhow::Result<()> {
         return Ok(());
     }
     let port = ob.cfg.gateway.public_port;
+    if ui::unattended() && !ui::allow("Check the firewall (sudo ufw)?")? {
+        return Ok(());
+    }
     if !ob.dry_run {
         let t = Duration::from_secs(15);
         let status = ob.sys("sudo", &["ufw", "status"], t).await?.stdout;
@@ -24,7 +27,7 @@ pub async fn run(ob: &Onboard) -> anyhow::Result<()> {
     }
     ui::warn("The firewall (ufw) is on and may keep your phone from reaching Karta.");
     let port = port.to_string();
-    if ui::confirm(&format!("Allow port {port} for tailnet devices only (sudo ufw)?"), true)? {
+    if ui::allow(&format!("Allow port {port} for tailnet devices only (sudo ufw)?"))? {
         let rule = ["ufw", "allow", "in", "on", "tailscale0", "to", "any", "port", &port, "proto", "tcp"];
         ob.sys("sudo", &rule, Duration::from_secs(30)).await?;
         ui::ok("firewall rule added");

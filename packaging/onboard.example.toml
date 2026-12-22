@@ -1,0 +1,62 @@
+# For `karta onboard --non-interactive onboard.toml`: setup without questions.
+# Everything is optional except what isn't set up yet; Karta lists what is
+# missing before it changes anything. Run it again after a change: what is
+# already there stays.
+#
+# Keys never go in this file. Name an environment variable or a file instead:
+#   { env = "NAME" }   or   { file = "/run/secrets/name" }
+
+workspace = "~/karta-workspace"
+
+# Yes to every change to this machine: missing packages, Tailscale, the
+# firewall rule, the systemd service. They use sudo, which must not ask for a
+# password (run `sudo -v` first, or run all of this with sudo).
+system_changes = true
+
+# Afterwards only root and the service can open the vault.
+seal_vault_key = false
+
+# Karta designs a team for this. Or name the agents yourself, further down.
+# team = "Runs my online shop: orders, customer mail, a newsletter"
+
+[provider]
+kind = "synthetic" # or openai, anthropic, openai-compatible (needs base_url and models.main)
+key = { env = "KARTA_PROVIDER_KEY" }
+
+# Only where you don't want the provider's usual models:
+# main, small, vision, background, embedding
+[models]
+# main = "syn:large:text"
+
+[profile]
+name = "Kim"
+work = "I run an online shop"
+style = "short, in English"
+more = "Time zone: Europe/Berlin"
+
+[[agents]]
+name = "vega"
+role = "leads the team"
+lead = true
+
+[[agents]]
+name = "scout"
+role = "looks things up"
+model = "small"
+
+[telegram]
+# Your numeric Telegram id (@userinfobot tells you). Without it, pair later.
+owners = [123456789]
+
+# Make each bot with @BotFather first. Only the lead needs one.
+[telegram.bots]
+vega = { env = "KARTA_BOT_VEGA" }
+scout = { env = "KARTA_BOT_SCOUT" }
+
+[tailscale]
+# From https://login.tailscale.com/admin/settings/keys. Not needed if this
+# machine is already connected.
+auth_key = { env = "TS_AUTHKEY" }
+port = 8080
+# Who may open previews, the console and key pages. Without it, link later.
+logins = ["kim@example.com"]

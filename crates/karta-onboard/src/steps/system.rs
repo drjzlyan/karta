@@ -60,7 +60,7 @@ async fn sandbox(ob: &mut Onboard) -> anyhow::Result<()> {
     ui::warn("bubblewrap is missing or blocked; without it every shell command needs your approval.");
     if which("bwrap").is_none()
         && which("apt-get").is_some()
-        && ui::confirm("Install it now (sudo apt-get install -y bubblewrap)?", true)?
+        && ui::allow("Install it now (sudo apt-get install -y bubblewrap)?")?
     {
         ob.sys("sudo", &["apt-get", "install", "-y", "bubblewrap"], Duration::from_secs(300)).await?;
     }
@@ -71,7 +71,7 @@ async fn sandbox(ob: &mut Onboard) -> anyhow::Result<()> {
         ui::info(
             "Fix: an AppArmor profile that allows it for /usr/bin/bwrap. Any local program could then use bwrap this way too.",
         );
-        if ui::confirm("Install /etc/apparmor.d/karta-bwrap and load it (sudo)?", true)? {
+        if ui::allow("Install /etc/apparmor.d/karta-bwrap and load it (sudo)?")? {
             std::fs::create_dir_all(ob.paths.state_dir())?;
             let tmp = ob.paths.state_dir().join("karta-bwrap.apparmor");
             std::fs::write(&tmp, APPARMOR_PROFILE)?;
@@ -106,7 +106,7 @@ async fn browser(ob: &mut Onboard) -> anyhow::Result<()> {
     }
     if cfg!(all(target_os = "linux", target_arch = "x86_64"))
         && which("apt-get").is_some()
-        && ui::confirm("Install Google Chrome from dl.google.com (sudo apt-get)?", true)?
+        && ui::allow("Install Google Chrome from dl.google.com (sudo apt-get)?")?
     {
         // Not in /tmp, where another user could swap it before root installs it.
         std::fs::create_dir_all(ob.paths.state_dir())?;

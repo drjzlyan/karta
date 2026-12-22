@@ -1,0 +1,547 @@
+//! `karta onboard --non-interactive answers.toml`: setup without questions.
+//!
+//! The whole file is checked first, and everything missing is listed before
+//! anything changes. What is already set up stays, so it can run again. Steps
+//! that change the machine are the wizard's own; `ui` answers for them.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use karta_channels::Owners;
+use karta_channels::telegram::make_bot;
+use karta_core::SecretStore;
+use karta_core::config::{KartaPaths, expand_tilde, load_agents};
+use karta_core::secret::parse_handle;
+use karta_providers::{Backend, Kind, NO_EMBEDDING, choice, switch_to};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use teloxide::prelude::Requester;
+
+use crate::team::{self, MemberSpec, TeamSpec};
+use crate::{Onboard, Step, hand_back, steps, ui};
+
+const ROLES: [&str; 5] = ["main", "small", "vision", "background", "embedding"];
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct Answers {
+    workspace: Option<String>,
+    system_changes: bool,
+    seal_vault_key: bool,
+    team: Option<String>,
+    provider: ProviderAnswers,
+    models: BTreeMap<String, String>,
+    profile: ProfileAnswers,
+    agents: Vec<AgentAnswers>,
+    telegram: TelegramAnswers,
+    tailscale: TailscaleAnswers,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct ProviderAnswers {
+    kind: Option<String>,
+    base_url: Option<String>,
+    key: Option<Secret>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct ProfileAnswers {
+    name: String,
+    work: String,
+    style: String,
+    more: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentAnswers {
+    name: String,
+    role: String,
+    #[serde(default)]
+    lead: bool,
+    model: Option<String>,
+    soul: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct TelegramAnswers {
+    owners: Vec<u64>,
+    bots: BTreeMap<String, Secret>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct TailscaleAnswers {
+    auth_key: Option<Secret>,
+    port: Option<u16>,
+    logins: Vec<String>,
+}
+
+/// Where a key is, never the key itself.
+#[derive(Deserialize)]
+#[serde(try_from = "toml::Value")]
+enum Secret {
+    Env(String),
+    File(PathBuf),
+}
+
+impl TryFrom<toml::Value> for Secret {
+    type Error = &'static str;
+    fn try_from(v: toml::Value) -> Result<Self, Self::Error> {
+        // The value may be a key somebody typed here, so it is not repeated.
+        let t = v.as_table().filter(|t| t.len() == 1);
+        let get = |k: &str| t.and_then(|t| t.get(k)).and_then(|v| v.as_str());
+        match (get("env"), get("file")) {
+            (Some(e), _) => Ok(Secret::Env(e.into())),
+            (_, Some(f)) => Ok(Secret::File(expand_tilde(f))),
+            _ => Err("keys don't belong in this file; use { env = \"NAME\" } or { file = \"/path\" }"),
+        }
+    }
+}
+
+impl Secret {
+    fn read(&self) -> anyhow::Result<SecretString> {
+        let text = match self {
+            Secret::Env(n) => {
+                std::env::var(n).map_err(|_| anyhow::anyhow!("the environment variable {n} is not set"))?
+            }
+            Secret::File(f) => {
+                std::fs::read_to_string(f).with_context(|| format!("can't read {}", f.display()))?
+            }
+        };
+        let text = text.trim();
+        anyhow::ensure!(!text.is_empty(), "{} is empty", self.place());
+        Ok(SecretString::from(text.to_string()))
+    }
+
+    fn place(&self) -> String {
+        match self {
+            Secret::Env(n) => n.clone(),
+            Secret::File(f) => f.display().to_string(),
+        }
+    }
+}
+
+fn parse(text: &str) -> anyhow::Result<Answers> {
+    toml::from_str(text).map_err(|e| {
+        // Not the error's own text: it quotes the line, which may hold a key.
+        let line = e.span().map_or(1, |s| text[..s.start.min(text.len())].matches('\n').count() + 1);
+        anyhow::anyhow!("line {line}: {}", e.message())
+    })
+}
+
+/// The answers, checked, with every key read.
+struct Plan {
+    answers: Answers,
+    provider_key: Option<SecretString>,
+    bots: BTreeMap<String, SecretString>,
+    /// Agents to add.
+    fresh: Vec<MemberSpec>,
+}
+
+pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+    let answers = parse(&text).with_context(|| format!("{}", file.display()))?;
+    let needs_person = [Step::Group, Step::Link, Step::Verify];
+    if let Some(s) = only.iter().find(|s| needs_person.contains(s)) {
+        bail!("the step `{0}` needs you and your phone; run `karta onboard {0}`", s.name());
+    }
+    let steps: Vec<Step> = match only.is_empty() {
+        true => Step::ALL.into_iter().filter(|s| !needs_person.contains(s)).collect(),
+        false => only,
+    };
+    if karta_vault::needs_sudo(&paths.home) && steps.iter().any(|s| s.needs_vault()) {
+        bail!(
+            "your keys are sealed, so this needs sudo. sudo drops environment variables; name them with --preserve-env=NAME"
+        );
+    }
+    let mut ob = Onboard::new(paths, dry_run)?;
+    ui::answer_for_owner(answers.system_changes, answers.seal_vault_key);
+    let plan = match check(&mut ob, answers, &steps).await {
+        Ok(p) => p,
+        Err(missing) => {
+            bail!("nothing was changed. {} needs this first:\n  - {}", file.display(), missing.join("\n  - "))
+        }
+    };
+
+    let mut todo = Vec::new();
+    let total = steps.len();
+    for (i, step) in steps.iter().enumerate() {
+        ui::heading(i + 1, total, step.title());
+        if *step == Step::Service {
+            // It may seal the vault key, and then only root can look.
+            todo = left(&ob, &steps).await?;
+        }
+        let r = match step {
+            Step::System => steps::system::run(&mut ob).await,
+            Step::Workspace => workspace(&mut ob, &plan),
+            Step::Provider => provider(&mut ob, &plan).await,
+            Step::Models => models(&mut ob, &plan).await,
+            Step::Profile => profile(&ob, &plan.answers.profile),
+            Step::Team => team(&ob, &plan).await,
+            Step::Tailscale => tailscale(&mut ob, &plan).await,
+            Step::Telegram => telegram(&mut ob, &plan).await,
+            Step::Service => steps::service::run(&mut ob).await,
+            Step::Group | Step::Link | Step::Verify => unreachable!("refused above"),
+        };
+        hand_back(&ob.paths);
+        r.with_context(|| {
+            format!("stopped at step `{}`; run this again after fixing it. What is done stays", step.name())
+        })?;
+    }
+    if !steps.contains(&Step::Service) {
+        todo = left(&ob, &steps).await?;
+    }
+    println!("\nDone. Left for you:");
+    for l in todo {
+        println!("  - {l}");
+    }
+    Ok(())
+}
+
+/// Everything wrong or missing, without changing anything.
+async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec<String>> {
+    let doing = |s: Step| steps.contains(&s);
+    let mut bad: Vec<String> = Vec::new();
+    let read = |what: &str, s: &Option<Secret>, bad: &mut Vec<String>| {
+        s.as_ref().and_then(|s| s.read().map_err(|e| bad.push(format!("{what}: {e:#}"))).ok())
+    };
+    let vault: Vec<String> = match ob.vault() {
+        Ok(v) => v.list().await.map(|l| l.into_iter().map(|m| m.name).collect()).unwrap_or_default(),
+        Err(_) => vec![], // not made yet
+    };
+
+    // Provider and models.
+    let mut provider_key = None;
+    if doing(Step::Provider) {
+        let now = ob.cfg.provider.kind.clone();
+        let kind = a.provider.kind.clone().unwrap_or(now.clone());
+        if Kind::parse(&kind).is_none() {
+            bad.push(format!(
+                "provider.kind: `{kind}` is not synthetic, openai, anthropic or openai-compatible"
+            ));
+        }
+        if a.provider.base_url.is_some() && choice(&kind).is_some() {
+            bad.push("provider.base_url: only for kind = \"openai-compatible\"".into());
+        }
+        if kind != now && choice(&kind).is_none() {
+            if a.provider.base_url.is_none() {
+                bad.push("provider.base_url: the address of your server".into());
+            }
+            if !a.models.contains_key("main") {
+                bad.push("models.main: the model to use on your server".into());
+            }
+        }
+        provider_key = read("provider.key", &a.provider.key, &mut bad);
+        let handle = match choice(&kind) {
+            Some(c) if kind != now => c.key,
+            _ => parse_handle(&ob.cfg.provider.api_key).unwrap_or("synthetic"),
+        };
+        if a.provider.key.is_none() && !vault.iter().any(|v| v == handle) {
+            bad.push("provider.key: where the provider's API key is".into());
+        }
+    }
+    for role in a.models.keys().filter(|r| !ROLES.contains(&r.as_str())) {
+        bad.push(format!("models.{role}: roles are {}", ROLES.join(", ")));
+    }
+
+    // Agents. Those that exist stay as they are.
+    let dir = match (&a.workspace, doing(Step::Workspace)) {
+        (Some(w), true) => expand_tilde(w).join("agents"),
+        _ => ob.cfg.agents_dir(),
+    };
+    let existing = load_agents(&dir).unwrap_or_default();
+    let mut fresh: Vec<MemberSpec> = Vec::new();
+    if doing(Step::Team) {
+        for n in a.agents.iter().filter(|n| !existing.iter().any(|e| e.file.name == n.name)) {
+            let mut m = team::plain_member(&n.name, &n.role, n.lead);
+            m.model_role = n.model.clone().unwrap_or(m.model_role);
+            m.soul = n.soul.clone().unwrap_or(m.soul);
+            fresh.push(m);
+        }
+        if existing.is_empty() && fresh.len() == 1 {
+            fresh[0].lead = true;
+        }
+        let names: Vec<String> = fresh.iter().map(|m| m.name.clone()).collect();
+        if let Some(lead) = fresh.iter_mut().find(|m| m.lead) {
+            lead.delegates_to = names.into_iter().filter(|n| *n != lead.name).collect();
+        }
+        if a.team.is_some() && !a.agents.is_empty() {
+            bad.push("team and [[agents]]: give one of them".into());
+        } else if existing.is_empty() && fresh.is_empty() && a.team.is_none() {
+            bad.push("[[agents]] with a name and a role, or team = \"what it should do for you\"".into());
+        } else if !fresh.is_empty() {
+            let mut members: Vec<MemberSpec> = existing
+                .iter()
+                .map(|e| team::plain_member(&e.file.name, &e.file.role, e.file.lead))
+                .collect();
+            members.extend(fresh.iter().cloned());
+            let spec = TeamSpec { team_name: "team".into(), members };
+            if let Err(e) = team::validate(&spec, &team_roles(), &tool_names()) {
+                bad.extend(e.into_iter().map(|e| format!("[[agents]]: {e}")));
+            }
+        }
+    }
+
+    // Bots. The names of a team that isn't designed yet are unknown.
+    let mut bots = BTreeMap::new();
+    if doing(Step::Telegram) {
+        let old = existing.iter().map(|e| (e.file.name.as_str(), e.file.lead));
+        let team: Vec<(&str, bool)> = old.chain(fresh.iter().map(|m| (m.name.as_str(), m.lead))).collect();
+        for (name, s) in &a.telegram.bots {
+            if !team.iter().any(|(n, _)| n == name) {
+                bad.push(format!("telegram.bots.{name}: there is no agent with this name"));
+            } else {
+                match s.read() {
+                    Ok(t) => drop(bots.insert(name.clone(), t)),
+                    Err(e) => bad.push(format!("telegram.bots.{name}: {e:#}")),
+                }
+            }
+        }
+        if let Some((lead, _)) = team.iter().find(|(_, lead)| *lead)
+            && !a.telegram.bots.contains_key(*lead)
+            && !vault.contains(&format!("telegram/{lead}"))
+        {
+            bad.push(format!("telegram.bots.{lead}: where the token of the lead's bot is"));
+        }
+    }
+
+    // This machine.
+    if doing(Step::Tailscale) {
+        ob.auth_key = read("tailscale.auth_key", &a.tailscale.auth_key, &mut bad);
+        let ts = ob.ts_read();
+        let connected = ts.status().await.is_ok_and(|s| s.running());
+        if !connected && a.tailscale.auth_key.is_none() {
+            bad.push("tailscale.auth_key: this machine is not connected to Tailscale yet".into());
+        }
+        if !a.system_changes && !connected {
+            bad.push("system_changes = true: connecting Tailscale changes this machine".into());
+        }
+    }
+    if a.seal_vault_key && !a.system_changes {
+        bad.push("system_changes = true: sealing the vault key changes this machine".into());
+    }
+    let root = std::env::var("USER").is_ok_and(|u| u == "root");
+    let changes = [Step::System, Step::Tailscale, Step::Service].into_iter().any(doing);
+    if a.system_changes && changes && !root && !ob.dry_run {
+        let free = ob.probe("sudo", &["-n", "true"]).await.is_some_and(|o| o.success);
+        if !free {
+            bad.push("sudo without a password: run `sudo -v` right before, or run this with sudo".into());
+        }
+    }
+
+    if bad.is_empty() { Ok(Plan { answers: a, provider_key, bots, fresh }) } else { Err(bad) }
+}
+
+fn team_roles() -> Vec<String> {
+    ["main", "small", "vision"].map(String::from).to_vec()
+}
+
+fn tool_names() -> Vec<String> {
+    steps::TOOL_NAMES.map(String::from).to_vec()
+}
+
+fn workspace(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
+    if let Some(w) = &p.answers.workspace {
+        ob.cfg.workspace = w.clone();
+    }
+    steps::workspace::create(ob)
+}
+
+async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
+    let a = &p.answers.provider;
+    let kind = a.kind.clone().unwrap_or(ob.cfg.provider.kind.clone());
+    let mut next = ob.cfg.clone();
+    let switching = kind != next.provider.kind;
+    next.provider.kind = kind.clone();
+    match choice(&kind) {
+        Some(c) if switching => {
+            next.provider.base_url = c.base_url.into();
+            next.provider.api_key = karta_core::secret::handle(c.key);
+        }
+        Some(_) => {}
+        None => {
+            if let Some(url) = &a.base_url {
+                next.provider.base_url = url.clone();
+            }
+            if switching && let Some(main) = p.answers.models.get("main") {
+                for r in ROLES {
+                    next.models.roles.insert(r.into(), main.clone());
+                }
+                next.models.roles.insert("embedding".into(), NO_EMBEDDING.into());
+            }
+        }
+    }
+    // The key is proven before anything is saved.
+    if let Some(key) = &p.provider_key {
+        let b = Backend::from_config(&next, key.clone())?;
+        b.check_key().await.context("the provider refused the key")?;
+        let name = parse_handle(&next.provider.api_key).unwrap_or("synthetic");
+        ob.vault()?.put(name, key.clone(), vec!["provider".into()]).await?;
+        ui::ok(&format!("key works and is saved as secret://{name}"));
+    }
+    if let Some(c) = choice(&kind).filter(|_| switching) {
+        let agents = next.agents_dir();
+        let changed = switch_to(&mut next, c, &agents)?;
+        if !changed.is_empty() {
+            ui::info(&format!("{} now use `main` of the new provider", changed.join(", ")));
+        }
+    }
+    ob.cfg = next;
+    ob.save()?;
+    ui::ok(&format!("provider: {kind}"));
+    Ok(())
+}
+
+async fn models(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
+    ob.cfg.models.roles.extend(p.answers.models.clone());
+    ob.save()?;
+    steps::models::test(ob, &ob.provider().await?).await;
+    Ok(())
+}
+
+fn profile(ob: &Onboard, a: &ProfileAnswers) -> anyhow::Result<()> {
+    let file = ob.cfg.workspace_dir().join("memory").join("USER.md");
+    if steps::profile::read(&file).is_some() {
+        ui::ok("your agents already know you; kept");
+        return Ok(());
+    }
+    let saved = steps::profile::save(&file, [&a.name, &a.work, &a.style, &a.more].map(Clone::clone))?;
+    if saved {
+        ui::ok("saved")
+    } else {
+        ui::info("nothing given; the console has it under Memory → About you")
+    }
+    Ok(())
+}
+
+async fn team(ob: &Onboard, p: &Plan) -> anyhow::Result<()> {
+    let ws = ob.cfg.workspace_dir();
+    let mut existing = load_agents(&ob.cfg.agents_dir())?;
+    if existing.is_empty() {
+        let spec = match &p.answers.team {
+            Some(description) => {
+                println!("  Designing your team…");
+                let text = steps::team::brief(ob, description);
+                let model = ob.cfg.models.resolve("main");
+                let (roles, tools) = (team_roles(), tool_names());
+                let b = ob.provider().await?;
+                let s = team::generate(&b, &model, &text, None, None, &roles, &tools).await?;
+                team::validate(&s, &roles, &tools).map_err(|e| anyhow::anyhow!(e.join("; ")))?;
+                s
+            }
+            None => TeamSpec { team_name: "team".into(), members: p.fresh.clone() },
+        };
+        println!("{}", team::card(&spec));
+        team::write(&spec, &ws)?;
+        ui::ok(&format!("wrote {} agent(s)", spec.members.len()));
+        return Ok(());
+    }
+    for m in &p.fresh {
+        team::write_member(m, &ws)?;
+        ui::ok(&format!("added {}", m.name));
+    }
+    if !p.fresh.is_empty()
+        && let Some(lead) = existing.iter_mut().find(|e| e.file.lead)
+    {
+        lead.file.delegates_to.extend(p.fresh.iter().map(|m| m.name.clone()));
+        lead.save()?;
+    }
+    ui::ok(&format!("kept {} agent(s) as they are", existing.len()));
+    Ok(())
+}
+
+async fn tailscale(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
+    let a = &p.answers.tailscale;
+    if let Some(port) = a.port {
+        ob.cfg.gateway.public_port = port;
+    }
+    steps::tailscale::run(ob).await?;
+    for l in &a.logins {
+        if !ob.cfg.gateway.allowed_logins.contains(l) {
+            ob.cfg.gateway.allowed_logins.push(l.clone());
+        }
+    }
+    ob.save()
+}
+
+async fn telegram(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
+    let vault = ob.vault()?;
+    for a in load_agents(&ob.cfg.agents_dir())? {
+        let Some(token) = p.bots.get(&a.file.name) else { continue };
+        let bot = make_bot(token.expose_secret(), &ob.cfg.telegram);
+        let me =
+            bot.get_me().await.with_context(|| format!("Telegram refused the token for {}", a.file.name))?;
+        vault.put(&format!("telegram/{}", a.file.name), token.clone(), vec!["telegram".into()]).await?;
+        steps::telegram::configure(&bot, &a).await;
+        ui::ok(&format!("{} → @{}", a.file.name, me.username()));
+    }
+    for o in &p.answers.telegram.owners {
+        if !ob.cfg.telegram.owners.contains(o) {
+            ob.cfg.telegram.owners.push(*o);
+        }
+    }
+    ob.save()
+}
+
+/// What only a person can do.
+async fn left(ob: &Onboard, steps: &[Step]) -> anyhow::Result<Vec<String>> {
+    let mut l = Vec::new();
+    let have: Vec<String> = ob.vault()?.list().await?.into_iter().map(|m| m.name).collect();
+    let agents = load_agents(&ob.cfg.agents_dir())?;
+    let (with, without): (Vec<_>, Vec<_>) =
+        agents.iter().partition(|a| have.contains(&format!("telegram/{}", a.file.name)));
+    let names = |list: &[&karta_core::config::AgentDef]| {
+        list.iter().map(|a| a.file.name.as_str()).collect::<Vec<_>>().join(", ")
+    };
+    if without.iter().any(|a| a.file.lead) {
+        l.push("the lead has no bot yet, and nothing works without it: `karta onboard telegram`".into());
+    } else if !without.is_empty() {
+        l.push(format!(
+            "{} have no bot and work through the lead: `karta onboard telegram` adds one",
+            names(&without)
+        ));
+    }
+    if Owners::load(ob.paths.state_dir(), &ob.cfg.telegram.owners).all().await.is_empty() {
+        l.push("pair with your lead bot: `karta pair` shows how".into());
+    }
+    if !with.is_empty() {
+        l.push(format!("open each bot in Telegram once and press Start: {}", names(&with)));
+    }
+    if ob.cfg.gateway.allowed_logins.is_empty() {
+        l.push("link your phone, for previews and key pages: `karta onboard link`".into());
+    }
+    if !steps.contains(&Step::Service) {
+        l.push("restart Karta if it is running: `sudo systemctl restart karta`".into());
+    }
+    l.push("try everything end to end: `karta onboard verify`".into());
+    Ok(l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_example_is_valid() {
+        let a = parse(include_str!("../../../packaging/onboard.example.toml")).unwrap();
+        assert!(a.agents.len() == 2 && a.telegram.bots.len() == 2 && a.provider.key.is_some());
+    }
+
+    #[test]
+    fn a_key_in_the_file_is_refused_and_not_repeated() {
+        for text in [
+            "[provider]\nkey = \"sk-oops\"",
+            "[provider]\nkey = { value = \"sk-oops\" }",
+            "[provider]\nkey = \"sk-oops",
+        ] {
+            let e = format!("{:#}", parse(text).err().unwrap());
+            assert!(e.starts_with("line ") && !e.contains("sk-oops"), "{e}");
+        }
+        assert!(parse("workspce = \"x\"").err().unwrap().to_string().contains("workspce"));
+    }
+}
