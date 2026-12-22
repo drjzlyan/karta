@@ -17,10 +17,10 @@ brew install drjzlyan/tap/karta
 cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 ```
 
-While the repository is private, the first two don't work yet. Use the GitHub CLI instead:
+The first two install the newest full release. To try a test release, name it:
 
 ```sh
-gh release download --repo drjzlyan/karta --pattern '*linux*'"$(uname -m)"'*.tar.gz' --output - | tar xz
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.1 sh
 ```
 
 Then:
