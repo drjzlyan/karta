@@ -1,5 +1,7 @@
 //! `karta`: the always-on agent.
 
+mod daemon;
+mod eval;
 mod runtime;
 
 use std::io::{BufRead, IsTerminal, Write};
@@ -10,14 +12,11 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use karta_channels::Owners;
-use karta_channels::telegram::{BotCtx, BotExit, TelegramApprover, run_bot};
 use karta_core::SecretStore;
 use karta_core::config::{KartaConfig, KartaPaths, load_agents};
 use karta_core::guard::{Action, ApprovalBroker, ApprovalGuard, Approver};
-use karta_core::secret::parse_handle;
 use karta_vault::{FileVault, KeySource};
 use secrecy::SecretString;
-use tracing::{info, warn};
 
 use crate::runtime::Runtime;
 
@@ -30,7 +29,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create ~/.karta, the vault key, the workspace and a first agent.
+    /// Set everything up: key, models, team, Tailscale, Telegram, service.
+    Onboard {
+        /// Only these steps: system workspace synthetic models team tailscale telegram link verify service
+        steps: Vec<String>,
+        /// Print system commands instead of running them (answers are still saved).
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Without questions: create ~/.karta, the vault key, the workspace and one agent.
     Init {
         #[arg(long, default_value = "~/karta-workspace")]
         workspace: String,
@@ -51,6 +58,20 @@ enum Cmd {
     Pair,
     /// Check the setup without changing anything.
     Doctor,
+    /// Choose the model for each role (same as `onboard models`).
+    Models,
+    /// Add an agent next to the existing ones.
+    AgentNew { name: String },
+    /// Connect to every server in mcp.toml and list what it offers.
+    Mcp,
+    /// Run the nightly memory consolidation now.
+    Sleep,
+    /// Test how well a model drives an agent (uses about 25 requests).
+    Eval {
+        /// Role or model id
+        #[arg(default_value = "main")]
+        model: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -74,15 +95,57 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,teloxide=warn".into()),
+                .unwrap_or_else(|_| "info,teloxide=warn,rmcp=warn,chromiumoxide=off".into()),
         )
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
     let paths = KartaPaths::discover();
-    match cli.cmd {
+    // These run agent tools or MCP servers, which must never happen as root.
+    if std::env::var_os("SUDO_UID").is_some() && matches!(cli.cmd, Cmd::Run | Cmd::Chat { .. } | Cmd::Mcp) {
+        bail!("don't run this with sudo: agents would act as root. Use your Telegram bot instead");
+    }
+    let result = dispatch(paths.clone(), cli.cmd).await;
+    karta_onboard::hand_back(&paths);
+    if !result? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Returns false when the command worked but found problems.
+async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
+    match cmd {
         Cmd::Init { workspace } => init(&paths, &workspace),
-        Cmd::Run => run(paths).await,
+        Cmd::Run => daemon::run(paths).await,
+        Cmd::Onboard { steps, dry_run } => {
+            let steps = steps
+                .iter()
+                .map(|s| {
+                    karta_onboard::Step::parse(s)
+                        .with_context(|| format!("unknown step `{s}`; see `karta onboard --help`"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            karta_onboard::run(paths, steps, dry_run).await
+        }
+        Cmd::Models => karta_onboard::run(paths, vec![karta_onboard::Step::Models], false).await,
+        Cmd::AgentNew { name } => {
+            karta_onboard::steps::team::add_member(&karta_onboard::Onboard::new(paths, false)?, &name)
+        }
+        Cmd::Mcp => mcp(paths).await,
+        Cmd::Sleep => {
+            let rt = Runtime::load(paths).await?;
+            if let Some(note) = daemon::consolidate(&rt).await {
+                println!("{note}");
+            }
+            Ok(())
+        }
+        Cmd::Eval { model } => {
+            let rt = Runtime::load(paths).await?;
+            let model = rt.config.models.resolve(&model);
+            eval::run(rt.provider.clone(), rt.vault.clone(), &model).await?;
+            Ok(())
+        }
         Cmd::Chat { agent } => chat(paths, agent).await,
         Cmd::Secret { cmd } => secret(&paths, cmd).await,
         Cmd::Pair => {
@@ -93,8 +156,12 @@ async fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Cmd::Doctor => doctor(&paths).await,
-    }
+        Cmd::Doctor => {
+            let fails = karta_onboard::doctor::run(&paths).await;
+            return Ok(fails == 0);
+        }
+    }?;
+    Ok(true)
 }
 
 fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
@@ -104,10 +171,7 @@ fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
         println!("• config exists: {}", cfg_path.display());
         KartaConfig::load(&cfg_path)?
     } else {
-        let cfg = KartaConfig {
-            workspace: workspace.to_string(),
-            ..Default::default()
-        };
+        let cfg = KartaConfig { workspace: workspace.to_string(), ..Default::default() };
         cfg.save(&cfg_path)?;
         println!("• wrote {}", cfg_path.display());
         cfg
@@ -138,7 +202,7 @@ fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
     println!(
         "\nNext:\n  karta secret add synthetic          # your synthetic.new API key\n  \
          karta secret add telegram/main      # bot token from @BotFather\n  \
-         karta pair && karta run\n\n(Phase 2 replaces these steps with `karta onboard`.)"
+         karta pair && karta run"
     );
     Ok(())
 }
@@ -146,10 +210,8 @@ fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
 fn describe_key(src: &KeySource) -> String {
     match src {
         KeySource::SystemdCredential(p) => format!("systemd credential ({})", p.display()),
-        KeySource::File(p) => format!(
-            "file {} (dev mode; use systemd-creds in production)",
-            p.display()
-        ),
+        KeySource::SealedFile(p) => format!("sealed with systemd-creds ({})", p.display()),
+        KeySource::File(p) => format!("file {} (dev mode; use systemd-creds in production)", p.display()),
     }
 }
 
@@ -178,14 +240,8 @@ async fn secret(paths: &KartaPaths, cmd: SecretCmd) -> anyhow::Result<()> {
             if value.is_empty() {
                 bail!("empty value, nothing saved");
             }
-            let scopes = if scopes.is_empty() {
-                default_scopes(&name)
-            } else {
-                scopes
-            };
-            vault
-                .put(&name, SecretString::from(value), scopes.clone())
-                .await?;
+            let scopes = if scopes.is_empty() { default_scopes(&name) } else { scopes };
+            vault.put(&name, SecretString::from(value), scopes.clone()).await?;
             println!("saved secret://{name} (scopes: {})", scopes.join(", "));
         }
         SecretCmd::List => {
@@ -214,73 +270,22 @@ async fn secret(paths: &KartaPaths, cmd: SecretCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn run(paths: KartaPaths) -> anyhow::Result<()> {
+async fn mcp(paths: KartaPaths) -> anyhow::Result<()> {
     let rt = Runtime::load(paths).await?;
-    let owners = Arc::new(Owners::load(
-        rt.paths.state_dir(),
-        &rt.config.telegram.owners,
-    ));
-    if owners.all().await.is_empty() {
-        warn!("no owner paired yet: run `karta pair` and send /start <code> to a bot");
+    let results = rt.mcp.warm_up().await;
+    if results.is_empty() {
+        println!(
+            "No MCP servers yet. Add them to {}, for example:\n",
+            rt.config.workspace_dir().join("mcp.toml").display()
+        );
+        println!("[servers.docs]\nurl = \"https://example.com/mcp\"\nauth = \"secret://docs\"   # optional");
     }
-    let broker = ApprovalBroker::new();
-    let timeout = Duration::from_secs(rt.config.telegram.approval_timeout_secs);
-    let mut tasks = tokio::task::JoinSet::new();
-
-    for def in &rt.agents {
-        let Some(handle) = def.file.telegram_bot.as_deref() else {
-            warn!(agent = %def.file.name, "no telegram_bot configured; skipping");
-            continue;
-        };
-        let name = parse_handle(handle).context("telegram_bot must be a secret:// handle")?;
-        let token = match rt.vault.resolve(name, "telegram").await {
-            Ok(t) => t,
-            Err(e) => {
-                warn!(agent = %def.file.name, "{e}; add it with `karta secret add {name}`");
-                continue;
-            }
-        };
-        let bot = teloxide::Bot::new(secrecy::ExposeSecret::expose_secret(&token));
-        let approver = Arc::new(TelegramApprover {
-            bot: bot.clone(),
-            owners: owners.clone(),
-        });
-        let guard = Arc::new(ApprovalGuard::new(broker.clone(), approver, timeout));
-        let agent = rt.build_agent(def, guard)?;
-        let ctx = BotCtx {
-            agent,
-            owners: owners.clone(),
-            broker: broker.clone(),
-        };
-        let agent_name = def.file.name.clone();
-        tasks.spawn(async move { (agent_name, run_bot(bot, ctx).await) });
-    }
-    if tasks.is_empty() {
-        bail!("no agent has a usable Telegram bot token");
-    }
-    info!(bots = tasks.len(), "karta is running");
-
-    // Exit non-zero if every bot dies or one stops unexpectedly, so systemd's
-    // Restart=always brings the service back. SIGINT/SIGTERM exit cleanly.
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            _ = sigterm.recv() => break,
-            joined = tasks.join_next() => match joined {
-                None => bail!("all Telegram bots stopped"),
-                Some(Ok((name, BotExit::InvalidToken))) => {
-                    warn!(agent = %name, "bot disabled until its token is fixed");
-                    if tasks.is_empty() {
-                        bail!("no Telegram bot could start (all tokens rejected)");
-                    }
-                }
-                Some(Ok((name, BotExit::Stopped))) => bail!("telegram bot for `{name}` stopped unexpectedly"),
-                Some(Err(e)) => bail!("a bot task crashed: {e}"),
-            },
+    for (name, r) in results {
+        match r {
+            Ok(n) => println!("✅ {name}: {n} tools"),
+            Err(e) => println!("❌ {name}: {e:#}"),
         }
     }
-    info!("shutting down");
     Ok(())
 }
 
@@ -321,11 +326,24 @@ async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
         Arc::new(TerminalApprover { broker }),
         Duration::from_secs(300),
     ));
-    let agent = rt.build_agent(def, guard)?;
-    println!(
-        "Chatting with {} ({}). Ctrl-D to quit, /reset to clear.",
-        agent.spec.name, agent.spec.model
-    );
+    // Build the whole team so `delegate` works; talk to the chosen one.
+    for other in rt.agents.iter().filter(|a| a.file.name != def.file.name) {
+        rt.build_agent(other, guard.clone(), Arc::new(karta_core::notify::StderrNotifier))?;
+    }
+    let agent = rt.build_agent(def, guard, Arc::new(karta_core::notify::StderrNotifier))?;
+    let origin = karta_core::Origin::new("cli", agent.spec.name.clone(), "local");
+    // Serve previews locally too, so links printed here work on this machine.
+    let gw = rt.gateway.clone();
+    tokio::spawn(async move {
+        if let Err(e) = karta_gateway::serve(gw).await {
+            eprintln!(
+                "(no gateway here: {e:#}. If the karta service is running, use Telegram for previews and keys.)"
+            );
+        }
+    });
+    let mcp = rt.mcp.clone();
+    tokio::spawn(async move { mcp.warm_up().await });
+    println!("Chatting with {} ({}). Ctrl-D to quit, /reset to clear.", agent.spec.name, agent.spec.model);
     loop {
         print!("\n> ");
         std::io::stdout().flush()?;
@@ -342,91 +360,16 @@ async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
             continue;
         }
         if text == "/reset" {
-            agent.reset("cli").await;
+            agent.reset(&origin).await;
             println!("(cleared)");
             continue;
         }
-        match agent.handle("cli", text).await {
+        match agent.handle(&origin, text).await {
             Ok(r) => println!("\n{r}"),
             Err(e) => println!("\n⚠️ {e:#}"),
         }
     }
-    Ok(())
-}
-
-async fn doctor(paths: &KartaPaths) -> anyhow::Result<()> {
-    let mut problems = 0;
-    let mut check = |ok: bool, what: &str, fix: &str| {
-        if ok {
-            println!("✅ {what}");
-        } else {
-            problems += 1;
-            println!("❌ {what}\n   → {fix}");
-        }
-    };
-    let cfg = KartaConfig::load(&paths.config_file());
-    check(
-        cfg.is_ok(),
-        &format!("config at {}", paths.config_file().display()),
-        "run `karta init`",
-    );
-    let Ok(cfg) = cfg else { return Ok(()) };
-
-    let vault = FileVault::open_in(&paths.home, false);
-    match &vault {
-        Ok((_, src)) => check(true, &format!("vault key: {}", describe_key(src)), ""),
-        Err(e) => check(false, &format!("vault: {e}"), "run `karta init`"),
-    }
-    if let Ok((vault, _)) = &vault {
-        let names: Vec<String> = vault.list().await?.into_iter().map(|m| m.name).collect();
-        let key = parse_handle(&cfg.provider.api_key).unwrap_or("synthetic");
-        check(
-            names.iter().any(|n| n == key),
-            &format!("provider key secret://{key}"),
-            &format!("karta secret add {key}"),
-        );
-        for a in load_agents(&cfg.agents_dir())? {
-            let bot = a
-                .file
-                .telegram_bot
-                .as_deref()
-                .and_then(parse_handle)
-                .unwrap_or("");
-            check(
-                !bot.is_empty() && names.iter().any(|n| n == bot),
-                &format!("agent `{}` telegram token secret://{bot}", a.file.name),
-                &format!(
-                    "karta secret add {}",
-                    if bot.is_empty() {
-                        "telegram/<agent>"
-                    } else {
-                        bot
-                    }
-                ),
-            );
-        }
-    }
-    let sandbox = karta_tools::detect_sandbox();
-    check(
-        sandbox.isolated(),
-        &format!("shell sandbox: {}", sandbox.name()),
-        "install bubblewrap (`sudo apt install bubblewrap`); until then every shell command asks for approval",
-    );
-    let owners = Owners::load(paths.state_dir(), &cfg.telegram.owners)
-        .all()
-        .await;
-    check(
-        !owners.is_empty(),
-        &format!("telegram owners: {owners:?}"),
-        "run `karta pair`, then send /start <code> to a bot",
-    );
-    println!(
-        "\n{}",
-        if problems == 0 {
-            "All good.".to_string()
-        } else {
-            format!("{problems} problem(s) found.")
-        }
-    );
+    rt.gateway.previews.stop_all().await;
+    rt.browsers.close_all().await;
     Ok(())
 }

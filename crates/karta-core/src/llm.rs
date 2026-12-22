@@ -31,16 +31,14 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// `data:image/png;base64,...` URLs (vision models only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl Message {
     fn plain(role: Role, content: impl Into<String>) -> Self {
-        Self {
-            role,
-            content: content.into(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }
+        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }
     }
     pub fn system(content: impl Into<String>) -> Self {
         Self::plain(Role::System, content)
@@ -51,11 +49,16 @@ impl Message {
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::plain(Role::Assistant, content)
     }
+    pub fn with_images(mut self, images: Vec<String>) -> Self {
+        self.images = images;
+        self
+    }
+    /// Rough size, used to decide when to compact.
+    pub fn chars(&self) -> usize {
+        self.content.len() + self.tool_calls.iter().map(|c| c.name.len() + c.arguments.len()).sum::<usize>()
+    }
     pub fn tool_result(call_id: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            tool_call_id: Some(call_id.into()),
-            ..Self::plain(Role::Tool, content)
-        }
+        Self { tool_call_id: Some(call_id.into()), ..Self::plain(Role::Tool, content) }
     }
 }
 
@@ -68,12 +71,16 @@ pub struct ToolSpec {
     pub parameters: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<Message>,
     pub tools: Vec<ToolSpec>,
     pub max_tokens: Option<u32>,
+    /// Force the model to call this tool (used for structured output).
+    pub tool_choice: Option<String>,
+    /// Nobody is waiting: yield rate-limit budget to interactive turns.
+    pub background: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -93,4 +100,26 @@ pub struct ChatResponse {
 pub trait Provider: Send + Sync {
     fn name(&self) -> &str;
     async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse>;
+}
+
+/// Turns text into vectors for memory search.
+#[async_trait]
+pub trait Embedder: Send + Sync {
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub published: Option<String>,
+}
+
+#[async_trait]
+pub trait WebSearch: Send + Sync {
+    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>>;
 }

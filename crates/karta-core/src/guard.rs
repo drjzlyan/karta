@@ -52,6 +52,36 @@ impl Guard for AllowAll {
     }
 }
 
+/// Records every risky action, and every denial, in the audit log.
+pub struct AuditGuard {
+    inner: Arc<dyn Guard>,
+    log: Arc<crate::hooks::JsonLog>,
+}
+
+impl AuditGuard {
+    pub fn new(inner: Arc<dyn Guard>, log: Arc<crate::hooks::JsonLog>) -> Self {
+        Self { inner, log }
+    }
+}
+
+#[async_trait]
+impl Guard for AuditGuard {
+    async fn check(&self, action: &Action) -> Decision {
+        let decision = self.inner.check(action).await;
+        if action.risk > Risk::Low || decision != Decision::Allow {
+            let (allowed, why) = match &decision {
+                Decision::Allow => (true, ""),
+                Decision::Deny(why) => (false, why.as_str()),
+            };
+            self.log.write(
+                "action",
+                serde_json::json!({"agent": action.agent, "tool": action.tool, "summary": action.summary, "allowed": allowed, "why": why}),
+            );
+        }
+        decision
+    }
+}
+
 /// Something that can put an approval question in front of a human.
 #[async_trait]
 pub trait Approver: Send + Sync {
@@ -100,11 +130,7 @@ pub struct ApprovalGuard {
 
 impl ApprovalGuard {
     pub fn new(broker: ApprovalBroker, approver: Arc<dyn Approver>, timeout: Duration) -> Self {
-        Self {
-            broker,
-            approver,
-            timeout,
-        }
+        Self { broker, approver, timeout }
     }
 }
 
@@ -146,12 +172,7 @@ mod tests {
     }
 
     fn action(risk: Risk) -> Action {
-        Action {
-            agent: "a".into(),
-            tool: "shell".into(),
-            summary: "rm -rf x".into(),
-            risk,
-        }
+        Action { agent: "a".into(), tool: "shell".into(), summary: "rm -rf x".into(), risk }
     }
 
     #[tokio::test]
@@ -170,10 +191,19 @@ mod tests {
             Arc::new(AutoAnswer(broker.clone(), false)),
             Duration::from_secs(1),
         );
-        assert!(matches!(
-            no.check(&action(Risk::High)).await,
-            Decision::Deny(_)
-        ));
+        assert!(matches!(no.check(&action(Risk::High)).await, Decision::Deny(_)));
+    }
+
+    #[tokio::test]
+    async fn risky_actions_are_audited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let g = AuditGuard::new(Arc::new(AllowAll), Arc::new(crate::hooks::JsonLog::new(&path)));
+        g.check(&action(Risk::Low)).await;
+        g.check(&action(Risk::High)).await;
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        assert!(log.contains("rm -rf x") && log.contains("\"allowed\":true"));
     }
 
     struct Silent;
@@ -186,14 +216,7 @@ mod tests {
 
     #[tokio::test]
     async fn no_answer_times_out_to_deny() {
-        let g = ApprovalGuard::new(
-            ApprovalBroker::new(),
-            Arc::new(Silent),
-            Duration::from_millis(20),
-        );
-        assert_eq!(
-            g.check(&action(Risk::High)).await,
-            Decision::Deny("approval timed out".into())
-        );
+        let g = ApprovalGuard::new(ApprovalBroker::new(), Arc::new(Silent), Duration::from_millis(20));
+        assert_eq!(g.check(&action(Risk::High)).await, Decision::Deny("approval timed out".into()));
     }
 }

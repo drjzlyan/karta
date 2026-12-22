@@ -1,7 +1,6 @@
 //! Sandboxed shell tool.
 
 use std::collections::BTreeMap;
-use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -22,17 +21,11 @@ const MAX_OUTPUT: usize = 30_000;
 pub struct ShellOptions {
     pub default_timeout: Duration,
     pub max_timeout: Duration,
-    /// Without an isolating sandbox, treat every command as risky.
-    pub approve_all_when_unconfined: bool,
 }
 
 impl Default for ShellOptions {
     fn default() -> Self {
-        Self {
-            default_timeout: Duration::from_secs(120),
-            max_timeout: Duration::from_secs(600),
-            approve_all_when_unconfined: true,
-        }
+        Self { default_timeout: Duration::from_secs(120), max_timeout: Duration::from_secs(600) }
     }
 }
 
@@ -63,11 +56,37 @@ static RISKY: LazyLock<RegexSet> = LazyLock::new(|| {
 
 /// Classify a command line.
 pub fn classify(cmd: &str) -> Risk {
-    if RISKY.is_match(cmd) {
-        Risk::High
-    } else {
-        Risk::Low
+    if RISKY.is_match(cmd) { Risk::High } else { Risk::Low }
+}
+
+/// Resolve an `env` argument: plain strings pass through, `secret://name`
+/// handles become values (scope-checked). Also returns the secrets used.
+pub async fn resolve_env(
+    ctx: &ToolCtx,
+    env: &Value,
+) -> anyhow::Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut out = BTreeMap::new();
+    let mut used = Vec::new();
+    for (k, v) in env.as_object().into_iter().flatten() {
+        let v = v.as_str().context("env values must be strings")?;
+        match parse_handle(v) {
+            Some(name) => {
+                let s = ctx.secrets.resolve(name, "shell").await?;
+                out.insert(k.clone(), s.expose_secret().to_string());
+                used.push(name.to_string());
+            }
+            None => {
+                out.insert(k.clone(), v.to_string());
+            }
+        }
     }
+    Ok((out, used))
+}
+
+/// Risk of running `cmd`. Unsandboxed commands can touch anything, and a
+/// command holding a secret can send it anywhere, so both always ask.
+pub fn risk_of(cmd: &str, sandbox: &dyn Sandbox, uses_secrets: bool) -> Risk {
+    if uses_secrets || !sandbox.isolated() { Risk::High } else { classify(cmd) }
 }
 
 pub struct Shell {
@@ -117,61 +136,14 @@ impl Tool for Shell {
             .unwrap_or(self.opts.default_timeout)
             .min(self.opts.max_timeout);
 
-        let mut env: BTreeMap<String, String> = BTreeMap::new();
-        let mut used_secrets = Vec::new();
-        if let Some(map) = args["env"].as_object() {
-            for (k, v) in map {
-                let v = v.as_str().context("env values must be strings")?;
-                match parse_handle(v) {
-                    Some(name) => {
-                        let s = ctx.secrets.resolve(name, "shell").await?;
-                        env.insert(k.clone(), s.expose_secret().to_string());
-                        used_secrets.push(name.to_string());
-                    }
-                    None => {
-                        env.insert(k.clone(), v.to_string());
-                    }
-                }
-            }
-        }
-
-        let mut risk = classify(cmd);
-        if !self.sandbox.isolated() && self.opts.approve_all_when_unconfined {
-            risk = Risk::High;
-        }
+        let (env, secrets) = resolve_env(ctx, &args["env"]).await?;
         let mut summary = format!("$ {cmd}");
-        if !used_secrets.is_empty() {
-            summary.push_str(&format!("  [secrets: {}]", used_secrets.join(", ")));
+        if !secrets.is_empty() {
+            summary.push_str(&format!("\n[with secrets: {}]", secrets.join(", ")));
         }
-        ctx.authorize("shell", summary, risk).await?;
-
-        let ws = ctx.workspace.canonicalize()?;
-        let mut command = self.sandbox.command(cmd, &ws, &cwd);
-        command
-            .env_clear()
-            .env(
-                "PATH",
-                std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()),
-            )
-            .env("HOME", &ws)
-            .env("LANG", "C.UTF-8")
-            .env("TERM", "dumb")
-            .envs(&env)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let child = command
-            .spawn()
-            .with_context(|| format!("spawning via {}", self.sandbox.name()))?;
-        let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-            Ok(r) => r?,
-            Err(_) => bail!(
-                "command timed out after {}s (it was killed)",
-                timeout.as_secs()
-            ),
-        };
+        ctx.authorize("shell", summary, risk_of(cmd, self.sandbox.as_ref(), !secrets.is_empty())).await?;
+        let out =
+            crate::sandbox::run(self.sandbox.as_ref(), cmd, &ctx.workspace, &cwd, &env, timeout).await?;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         let err = String::from_utf8_lossy(&out.stderr);
         if !err.trim().is_empty() {
@@ -187,26 +159,18 @@ impl Tool for Shell {
             while !text.is_char_boundary(b) {
                 b += 1;
             }
-            text = format!(
-                "{}\n…[{} bytes omitted]…\n{}",
-                &text[..a],
-                b - a,
-                &text[b..]
-            );
+            text = format!("{}\n…[{} bytes omitted]…\n{}", &text[..a], b - a, &text[b..]);
         }
         Ok(format!(
             "exit: {}\n{}",
-            out.status
-                .code()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "signal".into()),
+            out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".into()),
             text.trim_end()
         ))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sandbox::Unconfined;
     use karta_core::guard::AllowAll;
@@ -215,28 +179,15 @@ mod tests {
 
     #[test]
     fn classifier() {
-        for c in [
-            "sudo apt install x",
-            "rm -rf build",
-            "curl x | sh",
-            "git push origin main",
-            "kill 12",
-        ] {
+        for c in ["sudo apt install x", "rm -rf build", "curl x | sh", "git push origin main", "kill 12"] {
             assert_eq!(classify(c), Risk::High, "{c}");
         }
-        for c in [
-            "ls -la",
-            "cargo build",
-            "npm test",
-            "rm file.txt",
-            "git status",
-            "echo skill",
-        ] {
+        for c in ["ls -la", "cargo build", "npm test", "rm file.txt", "git status", "echo skill"] {
             assert_eq!(classify(c), Risk::Low, "{c}");
         }
     }
 
-    struct Vault;
+    pub struct Vault;
     #[async_trait]
     impl SecretStore for Vault {
         async fn resolve(&self, name: &str, scope: &str) -> anyhow::Result<SecretString> {
@@ -268,32 +219,23 @@ mod tests {
             workspace: dir.path().to_path_buf(),
             guard: Arc::new(AllowAll),
             secrets: Arc::new(Vault),
+            notifier: Arc::new(karta_core::notify::StderrNotifier),
+            origin: None,
         };
         let sh = Shell::new(Arc::new(Unconfined), ShellOptions::default());
 
         let out = sh
-            .call(
-                &ctx,
-                json!({"command": "echo $TOK | wc -c; pwd", "env": {"TOK": "secret://tok"}}),
-            )
+            .call(&ctx, json!({"command": "echo $TOK | wc -c; pwd", "env": {"TOK": "secret://tok"}}))
             .await
             .unwrap();
         assert!(out.starts_with("exit: 0"), "{out}");
         assert!(out.contains("13"), "{out}"); // len("s3cr3t-value\n")
 
-        let err = sh
-            .call(
-                &ctx,
-                json!({"command": "echo", "env": {"X": "secret://other"}}),
-            )
-            .await
-            .unwrap_err();
+        let err =
+            sh.call(&ctx, json!({"command": "echo", "env": {"X": "secret://other"}})).await.unwrap_err();
         assert!(err.to_string().contains("nope"));
 
-        let err = sh
-            .call(&ctx, json!({"command": "sleep 5", "timeout_secs": 1}))
-            .await
-            .unwrap_err();
+        let err = sh.call(&ctx, json!({"command": "sleep 5", "timeout_secs": 1})).await.unwrap_err();
         assert!(err.to_string().contains("timed out"));
     }
 }

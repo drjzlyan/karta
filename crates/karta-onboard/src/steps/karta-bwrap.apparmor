@@ -1,0 +1,7 @@
+abi <abi/4.0>,
+include <tunables/global>
+
+# Lets bubblewrap create user namespaces (written by `karta onboard`).
+profile karta-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}

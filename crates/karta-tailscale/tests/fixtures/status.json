@@ -1,0 +1,13 @@
+{
+  "Version": "1.90.6-t1234",
+  "BackendState": "Running",
+  "Self": {
+    "ID": "n123",
+    "HostName": "ubuntu-box",
+    "DNSName": "ubuntu-box.tail1234.ts.net.",
+    "TailscaleIPs": ["100.101.102.103", "fd7a:115c:a1e0::1"],
+    "Online": true
+  },
+  "CurrentTailnet": {"Name": "user@example.com", "MagicDNSSuffix": "tail1234.ts.net", "MagicDNSEnabled": true},
+  "CertDomains": ["ubuntu-box.tail1234.ts.net"]
+}

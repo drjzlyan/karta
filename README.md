@@ -1,33 +1,102 @@
 # Karta
 
-An always-on, self-growing agent written in Rust. It runs on your Ubuntu box and you talk to it over Telegram. The model provider is [Synthetic](https://synthetic.new). See [docs/PLAN.md](docs/PLAN.md) for the full design.
+An always-on personal agent, or a team of them, that you talk to on Telegram. It runs on your own Ubuntu machine, uses models from [Synthetic](https://synthetic.new), shows you its work over your tailnet, and gets better over time by remembering and writing its own skills.
 
-## Status: Phase 1 (core)
+## Install
 
-| Crate | What |
-|---|---|
-| `karta-core` | agent loop, `Provider`/`Tool`/`SecretStore`/`Guard` traits, approvals, config |
-| `karta-providers` | OpenAI-compatible client for Synthetic: rate limiter, retries |
-| `karta-tools` | `read_file`, `write_file`, `edit_file`, `list_dir`, `shell` (bubblewrap on Linux) |
-| `karta-vault` | XChaCha20-Poly1305 vault, scoped `secret://` handles, systemd-creds key |
-| `karta-channels` | Telegram, one bot per agent, pairing, approval buttons |
-| `karta-cli` | the `karta` binary |
-
-## Try it
-
-Install Rust with [rustup](https://rustup.rs). Ubuntu's apt `cargo` is too old (Rust 1.89 or newer is needed).
+On the Ubuntu machine, as your normal user (not root). Any one of these:
 
 ```sh
-cargo build --release
-./target/release/karta init
-./target/release/karta secret add synthetic        # hidden prompt
-./target/release/karta chat                        # local terminal chat
-./target/release/karta secret add telegram/main    # token from @BotFather
-./target/release/karta pair                        # then send /start <code> to the bot
-./target/release/karta run
-./target/release/karta doctor
+# Script: downloads the latest release and checks its checksum
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | sh
+
+# Homebrew (macOS and Linux)
+brew install drjzlyan/tap/karta
+
+# From source (Rust 1.89 or newer, build-essential)
+cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 ```
 
-On Ubuntu, run `sudo apt install bubblewrap` so shell commands are sandboxed. Karta test-runs bwrap at start-up and falls back to asking for approval on every command if it doesn't work. `deploy/karta.service` lists the setup steps for the service: a dedicated `karta` user, and the vault key sealed with systemd-creds.
+While the repository is private, the first two don't work yet. Use the GitHub CLI instead:
 
-Phase 2 adds `karta onboard` (one wizard for everything) and the Tailscale gateway (previews, the key-entry page).
+```sh
+gh release download --repo drjzlyan/karta --pattern '*linux*'"$(uname -m)"'*.tar.gz' --output - | tar xz
+```
+
+Then:
+
+```sh
+karta onboard
+```
+
+To upgrade, install again and run `karta onboard service`.
+
+`onboard` asks for everything: Synthetic key, models, one agent or a team made from your description, Tailscale, a Telegram bot per agent, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
+
+`system` `workspace` `synthetic` `models` `team` `tailscale` `telegram` `link` `verify` `service`
+
+`--dry-run` prints system commands instead of running them. Your answers are still saved.
+
+## Everyday use
+
+Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /setup`. Photos and documents you send land in `projects/inbox/`.
+
+On the machine:
+
+| Command | What it does |
+|---|---|
+| `karta doctor` | Checks the setup, changes nothing |
+| `karta chat` | Talk to an agent in the terminal (only while the vault key is not sealed) |
+| `karta secret add/list/rm` | Manage keys (use `sudo` once the vault key is sealed) |
+| `karta models` | Choose models |
+| `karta agent-new <name>` | Add an agent |
+| `karta mcp` | Test the servers in `mcp.toml` |
+| `karta eval [model]` | Test how well a model drives an agent |
+| `karta sleep` | Run the nightly memory work now |
+
+## What it can do
+
+- **Files and shell** in `projects/`, inside a bubblewrap sandbox.
+- **Previews**: dev servers, diffs and files, as a private link with a screenshot.
+- **Keys**: it asks with a one-time page on your tailnet. Keys are never typed into Telegram and the model only sees `secret://name`.
+- **Web**: search, fetch, and a real browser that stays logged in.
+- **Skills**: standard `SKILL.md` folders in `skills/`. Agents write new ones when they work something out; you approve each.
+- **MCP**: servers in `mcp.toml`. The model reads a TypeScript API and writes one script that chains the calls, run in a sandboxed JS engine.
+- **Memory**: conversations and facts in SQLite, found by words, meaning and connections. Every night it learns from the day, merges duplicates, and tells you when something it knew has changed.
+- **Quota**: when under a quarter of your plan is left, background work pauses so your messages go first.
+- **Schedule**: reminders and recurring tasks. Put a checklist in `agents/<name>/HEARTBEAT.md` and set `heartbeat_minutes` to have an agent look at it regularly.
+
+```toml
+# <workspace>/mcp.toml
+[servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+auth = "secret://github"     # the key needs the scope "github"
+approve = "writes"           # writes (default) | always | never
+```
+
+## Where things are
+
+```
+~/.karta/                config.toml, vault.enc, state/ (memory.db, audit.jsonl, turns.jsonl)
+~/karta-workspace/       agents/<name>/{agent.toml,SOUL.md}, skills/, memory/USER.md, mcp.toml, projects/
+```
+
+Back up both folders. If you sealed the vault key with `systemd-creds`, it only opens on that machine: keep the original keys somewhere else too.
+
+## Safety, and its limits
+
+- Every risky action asks you on Telegram and is written to `state/audit.jsonl`: risky shell commands, any command that uses a key, browser clicks that buy, send or delete, MCP calls not marked read-only, new skills and new MCP servers.
+- Which commands and clicks count as risky is decided by pattern matching. It catches the usual cases, not everything.
+- Sandboxed commands can use the network and reach other services on this machine's localhost, so anything there without a password is open to them. They can't see your home folder or the vault, and they can't control the browser.
+- Without a working bubblewrap, every shell command asks first.
+- Whoever you share your tailnet with can open a running dev-server preview (ports 8081–8099) if they know the address. Files, diffs and the key page also check your login.
+- Text from web pages, files and MCP servers is marked as data, but a model can still be fooled. The approvals are the real barrier.
+
+## Development
+
+```sh
+cargo test --workspace        # KARTA_REQUIRE_SANDBOX=1 KARTA_REQUIRE_BROWSER=1: fail instead of skip
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+`crates/karta-cli/tests/e2e.rs` runs the real program, including the whole onboarding wizard, against a fake Telegram, model and Tailscale. The design is in [docs/PLAN.md](docs/PLAN.md).

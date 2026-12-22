@@ -10,12 +10,16 @@
 pub mod agent;
 pub mod config;
 pub mod guard;
+pub mod hooks;
 pub mod llm;
+pub mod notify;
 pub mod secret;
+pub mod team;
 pub mod tool;
 
 pub use agent::{Agent, AgentSpec};
 pub use guard::{Decision, Guard, Risk};
 pub use llm::{ChatRequest, ChatResponse, Message, Provider, Role, ToolCall, ToolSpec};
+pub use notify::{Button, Notice, Notifier, Origin};
 pub use secret::{SecretMeta, SecretStore};
 pub use tool::{Tool, ToolCtx, ToolRegistry};

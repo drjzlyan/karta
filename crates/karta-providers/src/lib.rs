@@ -1,16 +1,24 @@
 //! Model providers.
 //!
 //! [`OpenAiCompat`] speaks the OpenAI chat-completions wire format, which is
-//! what Synthetic (`https://api.synthetic.new/openai/v1`) exposes. It adds a
-//! token-bucket limiter (Standard plan rate limits) and retries on 429/5xx.
+//! what Synthetic (`https://api.synthetic.new/openai/v1`) exposes, plus
+//! Synthetic's own `/v2/quotas` and `/v2/search`. It adds a token-bucket
+//! limiter that favors interactive turns, and retries on 429/5xx.
+//!
+//! `infinite:` models must be streamed (long pauses would time out a plain
+//! request), so those go through the SSE path automatically.
 
 mod limiter;
+mod stream;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
-use karta_core::llm::{ChatRequest, ChatResponse, Message, Provider, Role, ToolCall, Usage};
+use karta_core::llm::{
+    ChatRequest, ChatResponse, Embedder, Message, Provider, Role, SearchHit, ToolCall, Usage, WebSearch,
+};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -18,7 +26,8 @@ use tracing::warn;
 
 pub use limiter::RateLimiter;
 
-pub const SYNTHETIC_BASE_URL: &str = "https://api.synthetic.new/openai/v1";
+/// Longest silence tolerated on a stream before giving up.
+const STREAM_IDLE: Duration = Duration::from_secs(600);
 
 pub struct OpenAiCompat {
     name: String,
@@ -27,6 +36,16 @@ pub struct OpenAiCompat {
     http: reqwest::Client,
     limiter: RateLimiter,
     max_retries: u32,
+    embedding_model: String,
+    saving: AtomicBool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Cost {
+    Interactive,
+    Background,
+    /// Doesn't count against the subscription (embeddings, quotas, models).
+    Free,
 }
 
 impl OpenAiCompat {
@@ -41,38 +60,55 @@ impl OpenAiCompat {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             api_key,
             http: reqwest::Client::builder()
-                .timeout(Duration::from_secs(300))
+                .connect_timeout(Duration::from_secs(20))
                 .user_agent(concat!("karta/", env!("CARGO_PKG_VERSION")))
                 .build()
                 .expect("http client"),
             limiter: RateLimiter::per_minute(requests_per_minute),
             max_retries: 3,
+            embedding_model: "hf:nomic-ai/nomic-embed-text-v1.5".into(),
+            saving: AtomicBool::new(false),
         }
     }
 
-    pub fn synthetic(api_key: SecretString, requests_per_minute: u32) -> Self {
-        Self::new(
-            "synthetic",
-            SYNTHETIC_BASE_URL,
-            api_key,
-            requests_per_minute,
-        )
+    pub fn with_embedding_model(mut self, model: impl Into<String>) -> Self {
+        self.embedding_model = model.into();
+        self
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder) -> anyhow::Result<Value> {
+    /// While on, background requests that count against the plan are refused,
+    /// so what is left goes to the owner's messages.
+    pub fn set_saving(&self, on: bool) {
+        self.saving.store(on, Ordering::Relaxed);
+    }
+
+    pub fn saving(&self) -> bool {
+        self.saving.load(Ordering::Relaxed)
+    }
+
+    /// Send with retries; returns the successful response, body unread.
+    async fn send(
+        &self,
+        req: reqwest::RequestBuilder,
+        cost: Cost,
+        timeout: Option<Duration>,
+    ) -> anyhow::Result<reqwest::Response> {
         let mut attempt = 0;
         loop {
-            self.limiter.acquire().await;
-            let r = req
+            match cost {
+                Cost::Interactive => self.limiter.acquire().await,
+                Cost::Background => self.limiter.acquire_background().await,
+                Cost::Free => {}
+            }
+            let mut r = req
                 .try_clone()
-                .expect("cloneable request")
-                .bearer_auth(self.api_key.expose_secret())
-                .send()
-                .await;
-            let retry_after = match r {
-                Ok(resp) if resp.status().is_success() => {
-                    return resp.json().await.context("decoding provider response");
-                }
+                .context("request can't be retried")?
+                .bearer_auth(self.api_key.expose_secret());
+            if let Some(t) = timeout {
+                r = r.timeout(t);
+            }
+            let retry_after = match r.send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
                     let status = resp.status();
                     let wait = resp
@@ -82,9 +118,10 @@ impl OpenAiCompat {
                         .and_then(|v| v.parse::<u64>().ok())
                         .map(Duration::from_secs);
                     let body = resp.text().await.unwrap_or_default();
-                    if !(status.as_u16() == 429 || status.is_server_error())
-                        || attempt >= self.max_retries
-                    {
+                    let retryable = status.as_u16() == 429 || status.is_server_error();
+                    // A quota that renews in hours isn't worth holding a turn for.
+                    let too_long = wait.is_some_and(|w| w > Duration::from_secs(120));
+                    if !retryable || too_long || attempt >= self.max_retries {
                         bail!("{} returned {status}: {}", self.name, truncate(&body, 500));
                     }
                     warn!(provider = %self.name, %status, attempt, "retrying");
@@ -97,18 +134,26 @@ impl OpenAiCompat {
                 Err(e) => return Err(e).context(format!("calling {}", self.name)),
             };
             attempt += 1;
-            tokio::time::sleep(
-                retry_after.unwrap_or(Duration::from_millis(500 * 2u64.pow(attempt))),
-            )
-            .await;
+            tokio::time::sleep(retry_after.unwrap_or(Duration::from_millis(500 * 2u64.pow(attempt)))).await;
         }
+    }
+
+    async fn send_json(&self, req: reqwest::RequestBuilder, cost: Cost) -> anyhow::Result<Value> {
+        self.send(req, cost, Some(Duration::from_secs(300)))
+            .await?
+            .json()
+            .await
+            .context("decoding provider response")
+    }
+
+    /// Synthetic's own endpoints live at the API root, beside `/openai/v1`.
+    fn root(&self) -> &str {
+        self.base_url.trim_end_matches("/v1").trim_end_matches("/openai")
     }
 
     /// `GET /models`: model ids available to this key.
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
-        let v = self
-            .send(self.http.get(format!("{}/models", self.base_url)))
-            .await?;
+        let v = self.send_json(self.http.get(format!("{}/models", self.base_url)), Cost::Free).await?;
         Ok(v["data"]
             .as_array()
             .into_iter()
@@ -117,12 +162,37 @@ impl OpenAiCompat {
             .collect())
     }
 
-    /// Synthetic's `GET /quotas`. The exact path is unverified against a live
-    /// key; onboarding treats a failure here as non-fatal.
-    pub async fn quotas(&self) -> anyhow::Result<Value> {
-        self.send(self.http.get(format!("{}/quotas", self.base_url)))
-            .await
+    /// Fails if the key is wrong. Synthetic lists its models to anyone, so only
+    /// the quota call proves the key; other providers have no such endpoint.
+    pub async fn check_key(&self) -> anyhow::Result<()> {
+        match self.quotas().await {
+            Err(e) if format!("{e:#}").contains("returned 404") => self.list_models().await.map(drop),
+            r => r.map(drop),
+        }
     }
+
+    /// `GET /v2/quotas`, e.g. `{"subscription": {"limit": 135, "requests": 0, "renewsAt": "..."}}`.
+    pub async fn quotas(&self) -> anyhow::Result<Value> {
+        self.send_json(self.http.get(format!("{}/v2/quotas", self.root())), Cost::Free).await
+    }
+}
+
+/// One line for `/status` and onboarding.
+pub fn describe_quota(q: &Value) -> Option<String> {
+    let s = &q["subscription"];
+    Some(format!(
+        "{} of {} requests used, renews {}",
+        s["requests"].as_f64()?,
+        s["limit"].as_f64()?,
+        s["renewsAt"].as_str().unwrap_or("later")
+    ))
+}
+
+/// Share of the plan's requests still unused, 0.0 to 1.0.
+pub fn quota_left(q: &Value) -> Option<f64> {
+    let s = &q["subscription"];
+    let limit = s["limit"].as_f64().filter(|l| *l > 0.0)?;
+    Some((1.0 - s["requests"].as_f64()? / limit).clamp(0.0, 1.0))
 }
 
 fn truncate(s: &str, n: usize) -> &str {
@@ -143,6 +213,10 @@ struct WireRequest<'a> {
     tools: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -161,13 +235,15 @@ struct WireChoice {
 struct WireMessage {
     #[serde(default)]
     content: Option<String>,
+    /// Backends send `null`, `[]` or nothing at all when there are no calls.
     #[serde(default)]
-    tool_calls: Vec<WireToolCall>,
+    tool_calls: Option<Vec<WireToolCall>>,
 }
 
 #[derive(Deserialize)]
 struct WireToolCall {
-    id: String,
+    #[serde(default)]
+    id: Option<String>,
     function: WireFunction,
 }
 
@@ -178,12 +254,18 @@ struct WireFunction {
     arguments: Value,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct WireUsage {
     #[serde(default)]
     prompt_tokens: u32,
     #[serde(default)]
     completion_tokens: u32,
+}
+
+impl From<WireUsage> for Usage {
+    fn from(u: WireUsage) -> Self {
+        Usage { prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens }
+    }
 }
 
 fn to_wire(m: &Message) -> Value {
@@ -194,6 +276,11 @@ fn to_wire(m: &Message) -> Value {
         Role::Tool => "tool",
     };
     let mut v = json!({ "role": role, "content": m.content });
+    if !m.images.is_empty() {
+        let mut parts = vec![json!({"type": "text", "text": m.content})];
+        parts.extend(m.images.iter().map(|u| json!({"type": "image_url", "image_url": {"url": u}})));
+        v["content"] = Value::Array(parts);
+    }
     if !m.tool_calls.is_empty() {
         v["tool_calls"] = m
             .tool_calls
@@ -217,6 +304,7 @@ impl Provider for OpenAiCompat {
     }
 
     async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+        let infinite = req.model.starts_with("infinite:");
         let body = WireRequest {
             model: &req.model,
             messages: req.messages.iter().map(to_wire).collect(),
@@ -226,27 +314,32 @@ impl Provider for OpenAiCompat {
                 .map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.parameters}}))
                 .collect(),
             max_tokens: req.max_tokens,
+            tool_choice: req.tool_choice.as_ref().map(|n| json!({"type": "function", "function": {"name": n}})),
+            stream: infinite,
         };
-        let raw = self
-            .send(
-                self.http
-                    .post(format!("{}/chat/completions", self.base_url))
-                    .json(&body),
-            )
-            .await?;
-        let wire: WireResponse =
-            serde_json::from_value(raw).context("unexpected chat completion shape")?;
-        let choice = wire
-            .choices
-            .into_iter()
-            .next()
-            .context("provider returned no choices")?;
+        let cost = match (infinite, req.background) {
+            (true, _) => Cost::Free,
+            (_, true) => Cost::Background,
+            _ => Cost::Interactive,
+        };
+        if cost == Cost::Background && self.saving() {
+            bail!("few requests are left on your plan, so background work waits until it renews");
+        }
+        let http = self.http.post(format!("{}/chat/completions", self.base_url)).json(&body);
+        if infinite {
+            return stream::collect(self.send(http, cost, None).await?, STREAM_IDLE).await;
+        }
+        let raw = self.send_json(http, cost).await?;
+        let wire: WireResponse = serde_json::from_value(raw).context("unexpected chat completion shape")?;
+        let choice = wire.choices.into_iter().next().context("provider returned no choices")?;
         let tool_calls = choice
             .message
             .tool_calls
+            .unwrap_or_default()
             .into_iter()
-            .map(|c| ToolCall {
-                id: c.id,
+            .enumerate()
+            .map(|(i, c)| ToolCall {
+                id: c.id.filter(|i| !i.is_empty()).unwrap_or_else(|| format!("call_{i}")),
                 name: c.function.name,
                 // Some backends send arguments as an object instead of a string.
                 arguments: match c.function.arguments {
@@ -256,22 +349,44 @@ impl Provider for OpenAiCompat {
                 },
             })
             .collect();
-        let usage = wire
-            .usage
-            .map(|u| Usage {
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-            })
-            .unwrap_or_default();
         Ok(ChatResponse {
-            message: Message {
-                role: Role::Assistant,
-                content: choice.message.content.unwrap_or_default(),
-                tool_calls,
-                tool_call_id: None,
-            },
-            usage,
+            message: Message { tool_calls, ..Message::assistant(choice.message.content.unwrap_or_default()) },
+            usage: wire.usage.unwrap_or_default().into(),
         })
+    }
+}
+
+#[async_trait]
+impl Embedder for OpenAiCompat {
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        #[derive(Deserialize)]
+        struct Resp {
+            data: Vec<Item>,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            index: usize,
+            embedding: Vec<f32>,
+        }
+        let body = json!({"model": self.embedding_model, "input": texts});
+        let raw = self
+            .send_json(self.http.post(format!("{}/embeddings", self.base_url)).json(&body), Cost::Free)
+            .await?;
+        let mut r: Resp = serde_json::from_value(raw).context("unexpected embeddings shape")?;
+        if r.data.len() != texts.len() {
+            bail!("asked for {} embeddings, got {}", texts.len(), r.data.len());
+        }
+        r.data.sort_by_key(|i| i.index);
+        Ok(r.data.into_iter().map(|i| i.embedding).collect())
+    }
+}
+
+#[async_trait]
+impl WebSearch for OpenAiCompat {
+    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+        let req = self.http.post(format!("{}/v2/search", self.root())).json(&json!({"query": query}));
+        let v = self.send_json(req, Cost::Interactive).await?;
+        serde_json::from_value(v["results"].clone()).context("unexpected search response")
     }
 }
 
@@ -315,7 +430,7 @@ mod tests {
                 description: "d".into(),
                 parameters: json!({"type":"object"}),
             }],
-            max_tokens: None,
+            ..Default::default()
         };
         let resp = provider(&server).chat(req).await.unwrap();
         assert_eq!(resp.message.tool_calls.len(), 1);
@@ -323,8 +438,7 @@ mod tests {
         assert_eq!(resp.message.tool_calls[0].arguments, r#"{"path":"a.txt"}"#);
         assert_eq!(resp.usage.prompt_tokens, 10);
 
-        let body: Value =
-            serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        let body: Value = serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
         assert_eq!(body["model"], "syn:large:text");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
     }
@@ -344,16 +458,8 @@ mod tests {
             )
             .mount(&server)
             .await;
-        let req = ChatRequest {
-            model: "m".into(),
-            messages: vec![Message::user("x")],
-            tools: vec![],
-            max_tokens: None,
-        };
-        assert_eq!(
-            provider(&server).chat(req).await.unwrap().message.content,
-            "hi"
-        );
+        let req = ChatRequest { model: "m".into(), messages: vec![Message::user("x")], ..Default::default() };
+        assert_eq!(provider(&server).chat(req).await.unwrap().message.content, "hi");
     }
 
     #[tokio::test]
@@ -364,12 +470,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let req = ChatRequest {
-            model: "m".into(),
-            messages: vec![Message::user("x")],
-            tools: vec![],
-            max_tokens: None,
-        };
+        let req = ChatRequest { model: "m".into(), messages: vec![Message::user("x")], ..Default::default() };
         let err = provider(&server).chat(req).await.unwrap_err().to_string();
         assert!(err.contains("401") && err.contains("bad key"), "{err}");
     }
@@ -377,21 +478,118 @@ mod tests {
     #[test]
     fn assistant_tool_call_messages_serialize_with_null_content() {
         let m = Message {
-            role: Role::Assistant,
-            content: String::new(),
-            tool_calls: vec![ToolCall {
-                id: "1".into(),
-                name: "x".into(),
-                arguments: "{}".into(),
-            }],
-            tool_call_id: None,
+            tool_calls: vec![ToolCall { id: "1".into(), name: "x".into(), arguments: "{}".into() }],
+            ..Message::assistant("")
         };
         let v = to_wire(&m);
         assert!(v["content"].is_null());
         assert_eq!(v["tool_calls"][0]["type"], "function");
-        assert_eq!(
-            to_wire(&Message::tool_result("1", "ok"))["tool_call_id"],
-            "1"
+        assert_eq!(to_wire(&Message::tool_result("1", "ok"))["tool_call_id"], "1");
+    }
+
+    #[tokio::test]
+    async fn null_tool_calls_are_fine() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"choices": [{"message": {"content": "hi", "tool_calls": null}}], "usage": null}),
+            ))
+            .mount(&server)
+            .await;
+        let req = ChatRequest { model: "m".into(), messages: vec![Message::user("x")], ..Default::default() };
+        assert_eq!(provider(&server).chat(req).await.unwrap().message.content, "hi");
+    }
+
+    #[tokio::test]
+    async fn infinite_models_are_streamed() {
+        let server = MockServer::start().await;
+        let sse = concat!(
+            ": keep-alive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"né\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"w\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"save\",\"arguments\":\"{\\\"a\\\"\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":1}\"}}]}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n",
+            "data: [DONE]\n\n"
         );
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let req = ChatRequest {
+            model: "infinite:small:vision".into(),
+            messages: vec![Message::user("x")],
+            ..Default::default()
+        };
+        let r = provider(&server).chat(req).await.unwrap();
+        assert_eq!(r.message.content, "néw");
+        assert_eq!(r.message.tool_calls[0].name, "save");
+        assert_eq!(r.message.tool_calls[0].arguments, "{\"a\":1}");
+        assert_eq!(r.usage.completion_tokens, 4);
+        let body: Value = serde_json::from_slice(&server.received_requests().await.unwrap()[0].body).unwrap();
+        assert_eq!(body["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn background_work_stops_when_the_quota_is_low() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"choices": [{"message": {"content": "hi"}}]})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let p = provider(&server);
+        p.set_saving(true);
+        let req = ChatRequest { model: "m".into(), messages: vec![Message::user("x")], ..Default::default() };
+        assert!(p.chat(ChatRequest { background: true, ..req.clone() }).await.is_err());
+        assert!(p.chat(req).await.is_ok());
+        assert_eq!(quota_left(&json!({"subscription": {"limit": 100, "requests": 75}})), Some(0.25));
+        assert_eq!(quota_left(&json!({})), None);
+    }
+
+    #[tokio::test]
+    async fn a_model_list_does_not_prove_the_key() {
+        let server = MockServer::start().await;
+        Mock::given(path("/openai/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": [{"id": "m"}]})))
+            .mount(&server)
+            .await;
+        let quotas = |status| Mock::given(path("/v2/quotas")).respond_with(ResponseTemplate::new(status));
+        quotas(401).up_to_n_times(1).mount(&server).await;
+        quotas(404).mount(&server).await;
+        assert!(provider(&server).check_key().await.is_err());
+        assert!(provider(&server).check_key().await.is_ok(), "providers without quotas");
+    }
+
+    #[tokio::test]
+    async fn synthetic_endpoints_live_at_the_api_root() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/quotas"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"subscription": {"limit": 135, "requests": 7, "renewsAt": "2025-09-21T14:36:14.288Z"}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v2/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"results": [{"url": "https://a.b", "title": "A", "text": "t", "published": null}]}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"data": [{"index": 1, "embedding": [2.0]}, {"index": 0, "embedding": [1.0]}]}),
+            ))
+            .mount(&server)
+            .await;
+        let p = provider(&server);
+        assert!(describe_quota(&p.quotas().await.unwrap()).unwrap().starts_with("7 of 135"));
+        assert_eq!(p.search("x").await.unwrap()[0].title, "A");
+        assert_eq!(p.embed(&["a".into(), "b".into()]).await.unwrap(), vec![vec![1.0], vec![2.0]]);
     }
 }

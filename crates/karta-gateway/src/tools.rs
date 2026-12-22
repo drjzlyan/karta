@@ -1,0 +1,468 @@
+//! Agent tools that work with the gateway: `request_secret`, `list_secrets`,
+//! `revoke_secret`, `show_preview`, `stop_preview`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use karta_core::notify::{Button, Notice};
+use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
+use karta_tools::Sandbox;
+use karta_tools::fs::confine;
+use serde_json::{Value, json};
+
+use crate::preview::{render_diff, screenshot};
+use crate::{Artifact, Gateway, TOKEN_TTL};
+
+pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) {
+    reg.register(Arc::new(RequestSecret { gw: gw.clone() }));
+    reg.register(Arc::new(ListSecrets { gw: gw.clone() }));
+    reg.register(Arc::new(RevokeSecret { gw: gw.clone() }));
+    reg.register(Arc::new(ShowPreview { gw: gw.clone(), sandbox }));
+    reg.register(Arc::new(StopPreview { gw }));
+}
+
+fn s<'a>(args: &'a Value, k: &str) -> anyhow::Result<&'a str> {
+    args.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).with_context(|| format!("missing `{k}`"))
+}
+
+// ---- secrets --------------------------------------------------------------
+
+pub struct RequestSecret {
+    gw: Arc<Gateway>,
+}
+
+#[async_trait]
+impl Tool for RequestSecret {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "request_secret".into(),
+            description: "Get an API key or password you need. If it is already in the vault for this scope you get its \
+                          handle at once. Otherwise the owner gets a private link (on their tailnet) to type it in, and this \
+                          call waits up to 10 minutes. You only ever receive a handle like secret://name, which you pass \
+                          to tools (e.g. shell env). Never ask for secrets in chat."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Vault name, e.g. github or openai (letters, digits, - _ . /)"},
+                    "reason": {"type": "string", "description": "One sentence shown to the owner: what it's for"},
+                    "scope": {"type": "string", "description": "Tool or server that will use it, e.g. shell", "default": "shell"}
+                },
+                "required": ["name", "reason"]
+            }),
+        }
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        let name = s(&args, "name")?;
+        let reason = s(&args, "reason")?;
+        let scope = args.get("scope").and_then(Value::as_str).unwrap_or("shell");
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            || name.len() > 64
+        {
+            bail!("invalid secret name `{name}`");
+        }
+        if let Some(meta) = self.gw.vault.list().await?.into_iter().find(|m| m.name == name) {
+            if meta.allows(scope) {
+                return Ok(format!(
+                    "secret://{name} is available for `{scope}`. Pass it as a handle, e.g. env {{\"KEY\": \"secret://{name}\"}}."
+                ));
+            }
+            bail!(
+                "secret://{name} exists but is not allowed for `{scope}` (allowed: {}). Ask the owner to change its scope.",
+                meta.scopes.join(", ")
+            );
+        }
+
+        let origin = ctx.origin()?.clone();
+        let (url, rx) = self.gw.open_secret_request(name, vec![scope.to_string()], reason, &ctx.agent).await;
+        ctx.notifier
+            .notify(
+                &origin,
+                Notice {
+                    text: format!(
+                        "🔑 {} needs {name}\n{reason}\n\nTap to add it privately (link works once, 10 min).",
+                        ctx.agent
+                    ),
+                    buttons: vec![vec![Button::Url { label: format!("Add {name}"), url }]],
+                    photo: None,
+                },
+            )
+            .await
+            .context("could not send the key-entry link")?;
+
+        match tokio::time::timeout(TOKEN_TTL + Duration::from_secs(5), rx).await {
+            Ok(Ok(scopes)) => Ok(format!(
+                "secret://{name} saved (allowed for: {}). Use the handle; you will never see the value.",
+                scopes.join(", ")
+            )),
+            _ => Ok(format!(
+                "The owner did not add {name} within 10 minutes. Continue without it or ask again later."
+            )),
+        }
+    }
+}
+
+pub struct ListSecrets {
+    gw: Arc<Gateway>,
+}
+
+#[async_trait]
+impl Tool for ListSecrets {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "list_secrets".into(),
+            description: "List secret names in the vault with their scopes (never values).".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, _args: Value) -> anyhow::Result<String> {
+        let list = self.gw.vault.list().await?;
+        if list.is_empty() {
+            return Ok("(vault is empty)".into());
+        }
+        Ok(list
+            .iter()
+            .map(|m| {
+                format!(
+                    "secret://{} — allowed for: {} — last used: {}",
+                    m.name,
+                    m.scopes.join(", "),
+                    m.last_used_at.as_deref().unwrap_or("never")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+}
+
+pub struct RevokeSecret {
+    gw: Arc<Gateway>,
+}
+
+#[async_trait]
+impl Tool for RevokeSecret {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "revoke_secret".into(),
+            description: "Delete a secret from the vault (asks the owner first).".into(),
+            parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
+        }
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        let name = s(&args, "name")?;
+        ctx.authorize("revoke_secret", format!("delete secret://{name} from the vault"), Risk::High).await?;
+        Ok(if self.gw.vault.remove(name).await? {
+            format!("secret://{name} deleted")
+        } else {
+            format!("secret://{name} was not in the vault")
+        })
+    }
+}
+
+// ---- previews -------------------------------------------------------------
+
+pub struct ShowPreview {
+    gw: Arc<Gateway>,
+    sandbox: Arc<dyn Sandbox>,
+}
+
+fn slug(s: &str) -> String {
+    let mut out: String =
+        s.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    out = out.trim_matches('-').to_string();
+    if out.is_empty() { crate::short_id() } else { out.chars().take(32).collect() }
+}
+
+fn feedback_buttons(id: &str, url: &str, with_stop: bool) -> Vec<Vec<Button>> {
+    let mut rows = vec![vec![Button::Url { label: "Open preview".into(), url: url.into() }]];
+    let mut row = vec![
+        Button::Callback { label: "👍 Looks good".into(), data: format!("pv:{id}:ok") },
+        Button::Callback { label: "✏️ Request changes".into(), data: format!("pv:{id}:chg") },
+    ];
+    if with_stop {
+        row.push(Button::Callback { label: "⏹ Stop".into(), data: format!("pv:{id}:stop") });
+    }
+    rows.push(row);
+    rows
+}
+
+#[async_trait]
+impl Tool for ShowPreview {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "show_preview".into(),
+            description: "Show your work to the owner on Telegram, with a link, a screenshot and feedback buttons. \
+                          kind=server: start a dev server (command + port, must listen on 127.0.0.1:<port>; PORT and HOST env are set) \
+                          and publish it on the tailnet. kind=diff: show code changes in a git project (target = project dir, base = git ref, default HEAD). \
+                          kind=file: serve a generated file or folder (HTML, image, PDF, build output). Returns immediately; \
+                          the owner's feedback arrives later as a new message."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["server", "diff", "file"]},
+                    "target": {"type": "string", "description": "Workspace path: project dir (server/diff) or file/folder (file)"},
+                    "title": {"type": "string"},
+                    "note": {"type": "string", "description": "One or two lines for the owner: what to look at"},
+                    "command": {"type": "string", "description": "server only, e.g. `npm run dev -- --port 5173`"},
+                    "port": {"type": "integer", "description": "server only: local port the command listens on"},
+                    "base": {"type": "string", "description": "diff only: git ref to compare against"}
+                },
+                "required": ["kind", "target", "title"]
+            }),
+        }
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        let kind = s(&args, "kind")?;
+        let title = s(&args, "title")?;
+        let note = args.get("note").and_then(Value::as_str).unwrap_or("");
+        let target = confine(&ctx.workspace, s(&args, "target")?)?;
+        let origin = ctx.origin()?.clone();
+        let base = self.gw.base_url();
+
+        let (id, url, photo, extra, stoppable) = match kind {
+            "file" => {
+                if !target.exists() {
+                    bail!("{} does not exist", target.display());
+                }
+                let id =
+                    self.gw.add_artifact(Artifact::Path { path: target.clone(), title: title.into() }).await;
+                let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let url = if target.is_file() {
+                    format!("{base}/a/{id}/{name}")
+                } else {
+                    format!("{base}/a/{id}/")
+                };
+                let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                let photo = match ext.as_str() {
+                    "png" | "jpg" | "jpeg" | "webp" => tokio::fs::read(&target).await.ok(),
+                    "html" | "htm" | "svg" => screenshot(&format!("file://{}", target.display())).await,
+                    _ if target.join("index.html").is_file() => {
+                        screenshot(&format!("file://{}", target.join("index.html").display())).await
+                    }
+                    _ => None,
+                };
+                (id, url, photo, String::new(), false)
+            }
+            "diff" => {
+                let base_ref = args.get("base").and_then(Value::as_str).unwrap_or("HEAD");
+                if !self.sandbox.isolated() {
+                    let what = format!("run git in {} (no sandbox)", target.display());
+                    ctx.authorize("show_preview", what, Risk::High).await?;
+                }
+                let diff =
+                    render_diff(self.sandbox.as_ref(), &ctx.workspace, &target, base_ref, title).await?;
+                let id = self.gw.add_artifact(Artifact::Html { html: diff.html, title: title.into() }).await;
+                (id.clone(), format!("{base}/d/{id}"), None, format!("\nChanges: {}", diff.summary), false)
+            }
+            "server" => {
+                let command = s(&args, "command")?;
+                let port = args.get("port").and_then(Value::as_u64).context("missing `port`")?;
+                let port = u16::try_from(port).context("`port` is out of range")?;
+                if port < 1024 || self.gw.cfg.listen.ends_with(&format!(":{port}")) {
+                    bail!("pick a port >= 1024 that isn't the gateway's");
+                }
+                if !target.is_dir() {
+                    bail!("target must be the project directory");
+                }
+                ctx.authorize(
+                    "show_preview",
+                    format!("start dev server `{command}` in {} on port {port}", target.display()),
+                    karta_tools::shell::risk_of(command, self.sandbox.as_ref(), false),
+                )
+                .await?;
+                let id = slug(title);
+                let info =
+                    self.gw.previews.start(&id, title, command, &target, port, self.sandbox.as_ref()).await?;
+                let photo = screenshot(&info.local_url).await;
+                (id, info.url, photo, format!("\nLogs: {base}/p/{}/logs", info.id), true)
+            }
+            other => bail!("unknown kind `{other}` (server, diff, file)"),
+        };
+
+        let text =
+            format!("👀 {title}{}{extra}", if note.is_empty() { String::new() } else { format!("\n{note}") });
+        ctx.notifier
+            .notify(&origin, Notice { text, buttons: feedback_buttons(&id, &url, stoppable), photo })
+            .await
+            .context("could not send the preview")?;
+        Ok(json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"}).to_string())
+    }
+}
+
+pub struct StopPreview {
+    gw: Arc<Gateway>,
+}
+
+#[async_trait]
+impl Tool for StopPreview {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "stop_preview".into(),
+            description: "Stop a running dev-server preview and remove its tailnet route.".into(),
+            parameters: json!({"type": "object", "properties": {"preview_id": {"type": "string"}}, "required": ["preview_id"]}),
+        }
+    }
+
+    async fn call(&self, _ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        let id = s(&args, "preview_id")?;
+        self.gw.previews.stop(id).await?;
+        Ok(format!("preview {id} stopped"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PreviewManager;
+    use karta_core::config::GatewayConfig;
+    use karta_core::guard::AllowAll;
+    use karta_core::notify::{Notifier, Origin};
+    use karta_core::secret::{SecretMeta, SecretStore};
+    use secrecy::{ExposeSecret, SecretString};
+    use tokio::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemVault(Mutex<Vec<(String, String, Vec<String>)>>);
+    #[async_trait]
+    impl SecretStore for MemVault {
+        async fn resolve(&self, n: &str, _: &str) -> anyhow::Result<SecretString> {
+            self.0
+                .lock()
+                .await
+                .iter()
+                .find(|e| e.0 == n)
+                .map(|e| SecretString::from(e.1.clone()))
+                .context("missing")
+        }
+        async fn put(&self, n: &str, v: SecretString, sc: Vec<String>) -> anyhow::Result<()> {
+            self.0.lock().await.push((n.into(), v.expose_secret().into(), sc));
+            Ok(())
+        }
+        async fn list(&self) -> anyhow::Result<Vec<SecretMeta>> {
+            Ok(self
+                .0
+                .lock()
+                .await
+                .iter()
+                .map(|e| SecretMeta {
+                    name: e.0.clone(),
+                    scopes: e.2.clone(),
+                    created_at: String::new(),
+                    last_used_at: None,
+                })
+                .collect())
+        }
+        async fn remove(&self, _: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn values_for_redaction(&self) -> Vec<SecretString> {
+            vec![]
+        }
+    }
+
+    /// Captures notices and simulates the owner submitting the form.
+    struct Owner {
+        gw: std::sync::OnceLock<Arc<Gateway>>,
+        seen: Mutex<Vec<Notice>>,
+    }
+    #[async_trait]
+    impl Notifier for Owner {
+        async fn notify(&self, _o: &Origin, n: Notice) -> anyhow::Result<()> {
+            if let Some(Button::Url { url, .. }) = n.buttons.first().and_then(|r| r.first()).cloned()
+                && url.contains("/vault/new/")
+            {
+                let gw = self.gw.get().unwrap().clone();
+                let token = url.rsplit('/').next().unwrap().to_string();
+                tokio::spawn(async move {
+                    let req = gw.secret_requests.lock().await.remove(&token).unwrap();
+                    gw.vault
+                        .put(&req.name, SecretString::from("tok-very-secret".to_string()), req.scopes.clone())
+                        .await
+                        .unwrap();
+                    req.done.unwrap().send(req.scopes).unwrap();
+                });
+            }
+            self.seen.lock().await.push(n);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn request_secret_never_leaks_value_or_token_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Arc::new(MemVault::default());
+        let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
+        let gw = Gateway::new(
+            cfg.clone(),
+            vault.clone(),
+            PreviewManager::new(cfg, dir.path().into(), dir.path().into(), None),
+            dir.path(),
+        );
+        let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
+        owner.gw.set(gw.clone()).ok();
+        let ctx = ToolCtx {
+            agent: "forge".into(),
+            workspace: dir.path().into(),
+            guard: Arc::new(AllowAll),
+            secrets: vault.clone(),
+            notifier: owner.clone(),
+            origin: Some(Origin::new("telegram", "forge", "42")),
+        };
+        let tool = RequestSecret { gw: gw.clone() };
+        let out = tool.call(&ctx, json!({"name": "github", "reason": "push the repo"})).await.unwrap();
+        assert!(out.contains("secret://github saved"), "{out}");
+        assert!(!out.contains("tok-very-secret"));
+        assert!(!out.contains("/vault/new/"));
+        // The owner got the link.
+        assert!(
+            matches!(&owner.seen.lock().await[0].buttons[0][0], Button::Url { url, .. } if url.starts_with("https://box.tail1.ts.net:8080/vault/new/"))
+        );
+        // Second call: already there, no new notice.
+        let out = tool.call(&ctx, json!({"name": "github", "reason": "again"})).await.unwrap();
+        assert!(out.contains("available"));
+        assert_eq!(owner.seen.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn file_preview_sends_link_and_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("report.txt"), "hi").unwrap();
+        let vault = Arc::new(MemVault::default());
+        let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
+        let gw = Gateway::new(
+            cfg.clone(),
+            vault.clone(),
+            PreviewManager::new(cfg, dir.path().into(), dir.path().into(), None),
+            dir.path(),
+        );
+        let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
+        let ctx = ToolCtx {
+            agent: "a".into(),
+            workspace: dir.path().into(),
+            guard: Arc::new(AllowAll),
+            secrets: vault,
+            notifier: owner.clone(),
+            origin: Some(Origin::new("telegram", "a", "42")),
+        };
+        let tool = ShowPreview { gw, sandbox: Arc::new(karta_tools::sandbox::Unconfined) };
+        let out: Value = serde_json::from_str(
+            &tool
+                .call(&ctx, json!({"kind": "file", "target": "report.txt", "title": "Report"}))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(out["url"].as_str().unwrap().ends_with("/report.txt"));
+        let n = &owner.seen.lock().await[0];
+        assert!(n.text.contains("Report"));
+        assert_eq!(n.buttons[1].len(), 2);
+        assert!(tool.call(&ctx, json!({"kind": "file", "target": "../etc", "title": "x"})).await.is_err());
+    }
+}

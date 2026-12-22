@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::guard::{Action, Decision, Guard, Risk};
 use crate::llm::ToolSpec;
+use crate::notify::{Notifier, Origin};
 use crate::secret::SecretStore;
 
 /// Everything a tool may use while running. Tools never get raw access to the
@@ -21,22 +22,22 @@ pub struct ToolCtx {
     pub workspace: PathBuf,
     pub guard: Arc<dyn Guard>,
     pub secrets: Arc<dyn SecretStore>,
+    /// Posts back into the chat the current turn came from.
+    pub notifier: Arc<dyn Notifier>,
+    /// Set by the agent for each turn.
+    pub origin: Option<Origin>,
 }
 
 impl ToolCtx {
+    /// The turn's origin, or an error for tools that need a chat to reply into.
+    pub fn origin(&self) -> anyhow::Result<&Origin> {
+        self.origin.as_ref().ok_or_else(|| anyhow::anyhow!("this tool needs a chat to reply into"))
+    }
+
     /// Ask the guard; turn a denial into an error the model can read.
-    pub async fn authorize(
-        &self,
-        tool: &str,
-        summary: impl Into<String>,
-        risk: Risk,
-    ) -> anyhow::Result<()> {
-        let action = Action {
-            agent: self.agent.clone(),
-            tool: tool.to_string(),
-            summary: summary.into(),
-            risk,
-        };
+    pub async fn authorize(&self, tool: &str, summary: impl Into<String>, risk: Risk) -> anyhow::Result<()> {
+        let action =
+            Action { agent: self.agent.clone(), tool: tool.to_string(), summary: summary.into(), risk };
         match self.guard.check(&action).await {
             Decision::Allow => Ok(()),
             Decision::Deny(why) => anyhow::bail!("action not allowed: {why}"),
@@ -64,6 +65,10 @@ impl ToolRegistry {
 
     pub fn register(&mut self, tool: Arc<dyn Tool>) {
         self.tools.insert(tool.spec().name, tool);
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.tools.remove(name);
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<dyn Tool>> {

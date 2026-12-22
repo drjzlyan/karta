@@ -1,3 +1,7 @@
 /target
 *.key
 .karta/
+/packaging/karta
+/packaging/README.md
+/packaging/LICENSE
+.DS_Store

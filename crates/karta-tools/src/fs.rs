@@ -14,14 +14,9 @@ const MAX_READ: usize = 200_000;
 /// Resolve `p` (relative to the workspace, or absolute inside it) and make
 /// sure neither `..` nor symlinks lead outside the workspace.
 pub fn confine(workspace: &Path, p: &str) -> anyhow::Result<PathBuf> {
-    let ws = workspace
-        .canonicalize()
-        .with_context(|| format!("workspace {} missing", workspace.display()))?;
-    let candidate = if Path::new(p).is_absolute() {
-        PathBuf::from(p)
-    } else {
-        ws.join(p)
-    };
+    let ws =
+        workspace.canonicalize().with_context(|| format!("workspace {} missing", workspace.display()))?;
+    let candidate = if Path::new(p).is_absolute() { PathBuf::from(p) } else { ws.join(p) };
 
     // Lexical normalization first (handles paths that don't exist yet).
     let mut norm = PathBuf::new();
@@ -37,10 +32,12 @@ pub fn confine(workspace: &Path, p: &str) -> anyhow::Result<PathBuf> {
         }
     }
 
-    // Then resolve symlinks on the longest existing prefix.
+    // Then resolve symlinks on the longest existing prefix. `symlink_metadata`
+    // (not `exists`) so a dangling symlink counts as existing: writing through
+    // one would create its target outside the workspace.
     let mut existing = norm.as_path();
     let mut rest = Vec::new();
-    while !existing.exists() {
+    while existing.symlink_metadata().is_err() {
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 rest.push(name.to_os_string());
@@ -49,9 +46,7 @@ pub fn confine(workspace: &Path, p: &str) -> anyhow::Result<PathBuf> {
             _ => break,
         }
     }
-    let mut real = existing
-        .canonicalize()
-        .unwrap_or_else(|_| existing.to_path_buf());
+    let mut real = existing.canonicalize().with_context(|| format!("{p} is a broken symlink"))?;
     for name in rest.into_iter().rev() {
         real.push(name);
     }
@@ -63,9 +58,7 @@ pub fn confine(workspace: &Path, p: &str) -> anyhow::Result<PathBuf> {
 
 fn rel(ws: &Path, p: &Path) -> String {
     let ws = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
-    p.strip_prefix(&ws)
-        .map(|r| r.display().to_string())
-        .unwrap_or_else(|_| p.display().to_string())
+    p.strip_prefix(&ws).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string())
 }
 
 pub struct ReadFile;
@@ -116,8 +109,7 @@ impl Tool for WriteFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "write_file".into(),
-            description: "Create or overwrite a file in the workspace (parent dirs are created)."
-                .into(),
+            description: "Create or overwrite a file in the workspace (parent dirs are created).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
@@ -129,21 +121,12 @@ impl Tool for WriteFile {
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let path = confine(&ctx.workspace, arg_str(&args, "path")?)?;
         let content = arg_str(&args, "content")?;
-        ctx.authorize(
-            "write_file",
-            format!("write {}", rel(&ctx.workspace, &path)),
-            Risk::Low,
-        )
-        .await?;
+        ctx.authorize("write_file", format!("write {}", rel(&ctx.workspace, &path)), Risk::Low).await?;
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
         tokio::fs::write(&path, content).await?;
-        Ok(format!(
-            "wrote {} ({} bytes)",
-            rel(&ctx.workspace, &path),
-            content.len()
-        ))
+        Ok(format!("wrote {} ({} bytes)", rel(&ctx.workspace, &path), content.len()))
     }
 }
 
@@ -154,10 +137,9 @@ impl Tool for EditFile {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "edit_file".into(),
-            description:
-                "Replace exactly one occurrence of old_text with new_text in a workspace file. \
+            description: "Replace exactly one occurrence of old_text with new_text in a workspace file. \
                           Include enough context in old_text to make it unique."
-                    .into(),
+                .into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -183,17 +165,9 @@ impl Tool for EditFile {
         match text.matches(old).count() {
             0 => bail!("old_text not found in {}", rel(&ctx.workspace, &path)),
             1 => {}
-            n => bail!(
-                "old_text occurs {n} times in {}; add more context",
-                rel(&ctx.workspace, &path)
-            ),
+            n => bail!("old_text occurs {n} times in {}; add more context", rel(&ctx.workspace, &path)),
         }
-        ctx.authorize(
-            "edit_file",
-            format!("edit {}", rel(&ctx.workspace, &path)),
-            Risk::Low,
-        )
-        .await?;
+        ctx.authorize("edit_file", format!("edit {}", rel(&ctx.workspace, &path)), Risk::Low).await?;
         tokio::fs::write(&path, text.replacen(old, new, 1)).await?;
         Ok(format!("edited {}", rel(&ctx.workspace, &path)))
     }
@@ -223,11 +197,7 @@ impl Tool for ListDir {
             names.push(n);
         }
         names.sort();
-        Ok(if names.is_empty() {
-            "(empty)".into()
-        } else {
-            names.join("\n")
-        })
+        Ok(if names.is_empty() { "(empty)".into() } else { names.join("\n") })
     }
 }
 
@@ -247,6 +217,9 @@ mod tests {
         {
             std::os::unix::fs::symlink("/etc", ws.join("link")).unwrap();
             assert!(confine(ws, "link/passwd").is_err());
+            std::os::unix::fs::symlink("/tmp/karta-does-not-exist-yet", ws.join("dangling")).unwrap();
+            assert!(confine(ws, "dangling").is_err());
+            assert!(confine(ws, "dangling/x").is_err());
         }
     }
 }

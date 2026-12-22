@@ -1,0 +1,25 @@
+[package]
+name = "karta-scheduler"
+description = "Reminders, recurring tasks and the heartbeat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+karta-core.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+croner.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

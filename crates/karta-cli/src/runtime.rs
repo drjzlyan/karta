@@ -1,108 +1,273 @@
-//! Wiring: config + vault + provider + tools → agents.
+//! Wiring: config + vault + provider + memory + tools → agents.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
+use karta_browser::Browsers;
 use karta_core::config::{AgentDef, KartaConfig, KartaPaths, load_agents};
-use karta_core::guard::Guard;
+use karta_core::guard::{AuditGuard, Guard};
+use karta_core::hooks::JsonLog;
+use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
-use karta_core::{Agent, AgentSpec, Provider, SecretStore, ToolCtx, ToolRegistry};
+use karta_core::team::{AgentDirectory, Delegate};
+use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
+use karta_gateway::preview::ServeControl;
+use karta_gateway::{Gateway, PreviewManager};
+use karta_mcp::McpHub;
+use karta_memory::Memory;
 use karta_providers::OpenAiCompat;
-use karta_tools::shell::ShellOptions;
+use karta_scheduler::Scheduler;
+use karta_skills::SkillStore;
+use karta_tools::web::Vision;
 use karta_vault::FileVault;
+
+/// Every agent has these, whatever its allowlist says: they are how it
+/// remembers, learns, asks and keeps in touch.
+const BASE_TOOLS: &[&str] = &[
+    "remember",
+    "recall",
+    "forget",
+    "update_profile",
+    "use_skill",
+    "save_skill",
+    "request_secret",
+    "send_message",
+    "schedule_task",
+    "list_scheduled",
+    "cancel_scheduled",
+];
 
 pub struct Runtime {
     pub paths: KartaPaths,
     pub config: KartaConfig,
     pub vault: Arc<FileVault>,
-    pub provider: Arc<dyn Provider>,
+    pub provider: Arc<OpenAiCompat>,
     pub tools: ToolRegistry,
     pub agents: Vec<AgentDef>,
+    pub gateway: Arc<Gateway>,
+    pub directory: Arc<AgentDirectory>,
+    pub memory: Arc<Memory>,
+    pub skills: Arc<SkillStore>,
+    pub mcp: Arc<McpHub>,
+    pub browsers: Arc<Browsers>,
+    pub scheduler: Arc<Scheduler>,
+    audit: Arc<JsonLog>,
+    trace: Arc<JsonLog>,
 }
 
 impl Runtime {
     pub async fn load(paths: KartaPaths) -> anyhow::Result<Self> {
-        let config = KartaConfig::load(&paths.config_file())
-            .context("no config found; run `karta init` first")?;
+        let config =
+            KartaConfig::load(&paths.config_file()).context("no config found; run `karta onboard` first")?;
         let (vault, _) = FileVault::open_in(&paths.home, false)?;
         let vault = Arc::new(vault);
 
-        let key_name = parse_handle(&config.provider.api_key)
-            .context("provider.api_key must be a secret:// handle")?;
-        let key = vault.resolve(key_name, "provider").await.with_context(|| {
-            format!("missing provider key; run `karta secret add {key_name} --scope provider`")
-        })?;
-        let provider: Arc<dyn Provider> = match config.provider.kind.as_str() {
-            "synthetic" | "openai-compatible" => Arc::new(OpenAiCompat::new(
-                config.provider.kind.clone(),
-                config.provider.base_url.clone(),
-                key,
-                config.provider.requests_per_minute,
-            )),
+        let key_name =
+            parse_handle(&config.provider.api_key).context("provider.api_key must be a secret:// handle")?;
+        let key = vault
+            .resolve(key_name, "provider")
+            .await
+            .context("missing provider key; run `karta onboard synthetic`")?;
+        let provider = match config.provider.kind.as_str() {
+            "synthetic" | "openai-compatible" => Arc::new(
+                OpenAiCompat::new(
+                    config.provider.kind.clone(),
+                    config.provider.base_url.clone(),
+                    key,
+                    config.provider.requests_per_minute,
+                )
+                .with_embedding_model(config.models.resolve("embedding")),
+            ),
             other => bail!("unknown provider kind `{other}`"),
         };
 
-        let mut tools = ToolRegistry::new();
-        karta_tools::register_builtin(
-            &mut tools,
-            karta_tools::detect_sandbox(),
-            ShellOptions::default(),
-        );
-
         let agents = load_agents(&config.agents_dir())?;
         if agents.is_empty() {
-            bail!(
-                "no agents in {}; run `karta init`",
-                config.agents_dir().display()
-            );
+            bail!("no agents in {}; run `karta onboard team`", config.agents_dir().display());
         }
+
+        let ws = config.workspace_dir();
+        let projects = ws.join("projects");
+        std::fs::create_dir_all(&projects)?;
+        let skills_dir = ws.join("skills");
+        std::fs::create_dir_all(&skills_dir)?;
+        let state = paths.state_dir();
+
+        let serve: Option<Arc<dyn ServeControl>> = config
+            .gateway
+            .public_host
+            .as_ref()
+            .filter(|h| !h.is_empty())
+            .map(|_| Arc::new(karta_tailscale::Tailscale::system()) as Arc<dyn ServeControl>);
+        let previews = PreviewManager::new(config.gateway.clone(), state.clone(), projects.clone(), serve);
+        let gateway = Gateway::new(config.gateway.clone(), vault.clone(), previews, state.clone());
+
+        let sandbox = karta_tools::detect_sandbox(&state, std::slice::from_ref(&skills_dir));
+        let vision = Arc::new(Vision { provider: provider.clone(), model: config.models.resolve("vision") });
+        let skills = SkillStore::new(
+            &skills_dir,
+            agents.iter().map(|a| (a.file.name.clone(), a.file.skills.clone())).collect(),
+        );
+        let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone());
+        let souls: BTreeMap<_, _> =
+            agents.iter().map(|a| (a.file.name.clone(), a.dir.join("SOUL.md"))).collect();
+        let memory = Memory::open(
+            &ws.join("memory"),
+            &state.join("memory.db"),
+            Some(provider.clone()),
+            provider.clone(),
+            vec![config.models.resolve("background"), config.models.resolve("small")],
+            souls,
+        )?;
+        let browsers = Browsers::new(state.join("browser"));
+        let scheduler = Scheduler::open(state.join("schedule.json"));
+        let directory = AgentDirectory::new();
+
+        let mut tools = ToolRegistry::new();
+        karta_tools::register_builtin(&mut tools, sandbox.clone(), provider.clone(), vision.clone());
+        karta_gateway::tools::register(&mut tools, gateway.clone(), sandbox);
+        karta_skills::register(&mut tools, skills.clone());
+        karta_mcp::register(&mut tools, mcp.clone());
+        karta_memory::register(&mut tools, memory.clone());
+        karta_browser::register(&mut tools, browsers.clone(), vision);
+        karta_scheduler::register(&mut tools, scheduler.clone());
+        tools.register(Arc::new(Delegate { dir: directory.clone() }));
+
         Ok(Self {
+            audit: Arc::new(JsonLog::new(state.join("audit.jsonl"))),
+            trace: Arc::new(JsonLog::new(state.join("turns.jsonl"))),
             paths,
             config,
             vault,
             provider,
             tools,
             agents,
+            gateway,
+            directory,
+            memory,
+            skills,
+            mcp,
+            browsers,
+            scheduler,
         })
     }
 
     /// Build a live agent with the given guard.
-    pub fn build_agent(&self, def: &AgentDef, guard: Arc<dyn Guard>) -> anyhow::Result<Arc<Agent>> {
-        let workspace = self.config.workspace_dir().join("projects");
-        std::fs::create_dir_all(&workspace)?;
+    pub fn build_agent(
+        &self,
+        def: &AgentDef,
+        guard: Arc<dyn Guard>,
+        notifier: Arc<dyn Notifier>,
+    ) -> anyhow::Result<Arc<Agent>> {
         let ctx = ToolCtx {
             agent: def.file.name.clone(),
-            workspace,
-            guard,
+            workspace: self.config.workspace_dir().join("projects"),
+            guard: Arc::new(AuditGuard::new(guard, self.audit.clone())),
             secrets: self.vault.clone(),
+            notifier,
+            origin: None,
         };
         let spec = AgentSpec {
             name: def.file.name.clone(),
             role: def.file.role.clone(),
             model: self.config.models.resolve(&def.file.model),
+            small_model: Some(self.config.models.resolve("small")),
             soul: def.soul.clone(),
+            soul_path: Some(def.dir.join("SOUL.md")),
             max_steps: def.file.max_steps,
+            context_chars: 0,
         };
-        Ok(Arc::new(Agent::new(
-            spec,
-            self.provider.clone(),
-            self.tools.filtered(&def.file.tools),
-            ctx,
-        )))
+        let mut allow = def.file.tools.clone();
+        allow.extend(BASE_TOOLS.iter().map(|s| s.to_string()));
+        if !def.file.delegates_to.is_empty() {
+            allow.push("delegate".into());
+        }
+        let mut tools = self.tools.filtered(&allow);
+        if def.file.delegates_to.is_empty() {
+            tools.remove("delegate");
+        }
+        let team = TeamSection {
+            me: def.file.name.clone(),
+            lines: self
+                .agents
+                .iter()
+                .filter(|a| def.file.delegates_to.contains(&a.file.name))
+                .map(|a| format!("- {}: {}", a.file.name, a.file.role))
+                .collect(),
+        };
+        let agent = Arc::new(
+            Agent::new(spec, self.provider.clone(), tools, ctx)
+                .with_memory(self.memory.clone())
+                .with_trace(self.trace.clone())
+                .with_section(Arc::new(team))
+                .with_section(self.skills.clone())
+                .with_section(self.mcp.clone()),
+        );
+        self.directory.insert(agent.clone(), def.file.delegates_to.clone());
+        Ok(agent)
     }
 
     pub fn find_agent(&self, name: Option<&str>) -> anyhow::Result<&AgentDef> {
         match name {
-            Some(n) => self
-                .agents
-                .iter()
-                .find(|a| a.file.name == n)
-                .with_context(|| format!("no agent named `{n}`")),
-            None => Ok(self
-                .agents
-                .iter()
-                .find(|a| a.file.lead)
-                .unwrap_or(&self.agents[0])),
+            Some(n) => {
+                self.agents.iter().find(|a| a.file.name == n).with_context(|| format!("no agent named `{n}`"))
+            }
+            None => Ok(self.agents.iter().find(|a| a.file.lead).unwrap_or(&self.agents[0])),
         }
+    }
+}
+
+/// Tells an agent who it can delegate to.
+struct TeamSection {
+    me: String,
+    lines: Vec<String>,
+}
+
+impl karta_core::hooks::PromptSection for TeamSection {
+    fn section(&self, agent: &str) -> String {
+        if self.lines.is_empty() || agent != self.me {
+            return String::new();
+        }
+        format!("Your teammates (hand them work with `delegate`):\n{}", self.lines.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use karta_core::guard::AllowAll;
+    use karta_core::notify::StderrNotifier;
+    use secrecy::SecretString;
+
+    async fn runtime(dir: &std::path::Path, agent_toml: &str) -> Runtime {
+        let paths = KartaPaths::at(dir.join("home"));
+        let cfg = KartaConfig { workspace: dir.join("ws").display().to_string(), ..Default::default() };
+        cfg.save(&paths.config_file()).unwrap();
+        let (vault, _) = FileVault::open_in(&paths.home, true).unwrap();
+        vault
+            .put("synthetic", SecretString::from("sk-test".to_string()), vec!["provider".into()])
+            .await
+            .unwrap();
+        std::fs::create_dir_all(dir.join("ws/agents/a")).unwrap();
+        std::fs::write(dir.join("ws/agents/a/agent.toml"), agent_toml).unwrap();
+        Runtime::load(paths).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn onboarding_knows_every_tool() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path(), "name = \"a\"\n").await;
+        assert_eq!(rt.tools.names(), karta_onboard::steps::TOOL_NAMES);
+    }
+
+    #[tokio::test]
+    async fn allowlists_keep_base_tools_and_drop_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path(), "name = \"a\"\ntools = [\"read_file\"]\n").await;
+        let agent = rt.build_agent(&rt.agents[0], Arc::new(AllowAll), Arc::new(StderrNotifier)).unwrap();
+        let names = agent.tool_names();
+        assert!(names.contains(&"read_file".into()) && names.contains(&"remember".into()));
+        assert!(!names.contains(&"shell".into()) && !names.contains(&"delegate".into()));
     }
 }

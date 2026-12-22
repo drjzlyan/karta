@@ -1,0 +1,488 @@
+//! The SQLite store: episodes (what happened) and facts (what was learned),
+//! with full-text search, vectors and an entity graph.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use karta_core::llm::{Message, Role};
+use rusqlite::{Connection, OptionalExtension, params};
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+CREATE TABLE IF NOT EXISTS episodes(
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, agent TEXT NOT NULL,
+  conversation TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS episodes_conv ON episodes(agent, conversation, id);
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(text, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS cleared(
+  agent TEXT, conversation TEXT, upto INTEGER, PRIMARY KEY(agent, conversation));
+-- agent = '' means shared by the whole team
+CREATE TABLE IF NOT EXISTS facts(
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL,
+  importance REAL NOT NULL, strength REAL NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL, last_used INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', replaced_by INTEGER, embedding BLOB);
+CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(text, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS entities(fact INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(fact, name));
+CREATE INDEX IF NOT EXISTS entities_name ON entities(name);
+CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
+";
+
+const DAY: f64 = 86_400.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fact {
+    pub id: i64,
+    pub agent: String,
+    pub text: String,
+    pub importance: f64,
+    pub strength: f64,
+    pub uses: i64,
+    pub created: i64,
+    pub last_used: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewFact {
+    /// Empty = shared by the team.
+    pub agent: String,
+    pub text: String,
+    /// 1 (trivia) to 5 (must never be forgotten).
+    pub importance: f64,
+    pub entities: Vec<String>,
+    pub embedding: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Episode {
+    pub id: i64,
+    pub ts: i64,
+    pub conversation: String,
+    pub role: String,
+    pub text: String,
+}
+
+pub struct Store {
+    db: Connection,
+}
+
+pub fn now() -> i64 {
+    chrono::Utc::now().timestamp()
+}
+
+fn to_blob(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+fn from_blob(b: &[u8]) -> Vec<f32> {
+    b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+}
+
+pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0; // e.g. the embedding model was changed
+    }
+    let (mut dot, mut na, mut nb) = (0.0, 0.0, 0.0);
+    for (x, y) in a.iter().zip(b) {
+        dot += x * y;
+        na += x * x;
+        nb += y * y;
+    }
+    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
+}
+
+/// User text → a safe FTS5 query (any of the meaningful words).
+fn fts_query(text: &str) -> Option<String> {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "you", "are", "was", "what", "when", "who", "how", "can", "did", "does", "that",
+        "this", "with", "have", "from", "your", "about", "please", "want", "will",
+    ];
+    let mut seen = HashSet::new();
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str()) && seen.insert(w.clone()))
+        .take(24)
+        .map(|w| format!("\"{w}\""))
+        .collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
+fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
+    Ok(Fact {
+        id: r.get(0)?,
+        agent: r.get(1)?,
+        text: r.get(2)?,
+        importance: r.get(3)?,
+        strength: r.get(4)?,
+        uses: r.get(5)?,
+        created: r.get(6)?,
+        last_used: r.get(7)?,
+    })
+}
+
+const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used";
+
+impl Store {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let db = Connection::open(path)?;
+        db.execute_batch(SCHEMA)?;
+        Ok(Self { db })
+    }
+
+    // ---- episodes ---------------------------------------------------------
+
+    pub fn add_episode(&mut self, agent: &str, conv: &str, role: Role, text: &str) -> anyhow::Result<()> {
+        let role = if role == Role::User { "user" } else { "assistant" };
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO episodes(ts, agent, conversation, role, text) VALUES(?,?,?,?,?)",
+            params![now(), agent, conv, role, text],
+        )?;
+        tx.execute("INSERT INTO episodes_fts(rowid, text) VALUES(last_insert_rowid(), ?)", [text])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The end of a conversation (after the last `/reset`), starting with a
+    /// user message.
+    pub fn recent(&self, agent: &str, conv: &str, max: usize, since: i64) -> anyhow::Result<Vec<Message>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT role, text FROM episodes WHERE agent=?1 AND conversation=?2 AND ts>=?4
+             AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)
+             ORDER BY id DESC LIMIT ?3",
+        )?;
+        let mut rows: Vec<(String, String)> = q
+            .query_map(params![agent, conv, max as i64, since], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        rows.reverse();
+        Ok(rows
+            .into_iter()
+            .skip_while(|(role, _)| role != "user")
+            .map(|(role, text)| if role == "user" { Message::user(text) } else { Message::assistant(text) })
+            .collect())
+    }
+
+    pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO cleared SELECT ?1, ?2, COALESCE(MAX(id), 0) FROM episodes",
+            params![agent, conv],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_episodes(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Episode>> {
+        let Some(q) = fts_query(query) else { return Ok(vec![]) };
+        let mut st = self.db.prepare_cached(
+            "SELECT e.id, e.ts, e.conversation, e.role, e.text FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
+             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 ORDER BY rank LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![q, agent, limit as i64], episode)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn episodes_after(&self, agent: &str, after: i64, limit: usize) -> anyhow::Result<Vec<Episode>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id, ts, conversation, role, text FROM episodes WHERE agent=? AND id>? ORDER BY id LIMIT ?",
+        )?;
+        let rows = st.query_map(params![agent, after, limit as i64], episode)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    // ---- facts ------------------------------------------------------------
+
+    pub fn add_fact(&mut self, f: &NewFact) -> anyhow::Result<i64> {
+        let t = now();
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO facts(agent, text, importance, created, last_used, embedding) VALUES(?,?,?,?,?,?)",
+            params![f.agent, f.text, f.importance.clamp(1.0, 5.0), t, t, f.embedding.as_deref().map(to_blob)],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO facts_fts(rowid, text) VALUES(?, ?)", params![id, f.text])?;
+        for e in &f.entities {
+            let e = e.trim().to_lowercase();
+            if !e.is_empty() {
+                tx.execute("INSERT OR IGNORE INTO entities VALUES(?, ?)", params![id, e])?;
+            }
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Active facts this agent may see (its own and the team's), with vectors.
+    fn visible(&self, agent: &str) -> anyhow::Result<Vec<(Fact, Option<Vec<f32>>)>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {FACT_COLS}, f.embedding FROM facts f WHERE f.status='active' AND f.agent IN ('', ?)"
+        ))?;
+        let rows = st.query_map([agent], |r| {
+            Ok((row_to_fact(r)?, r.get::<_, Option<Vec<u8>>>(8)?.map(|b| from_blob(&b))))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn facts(&self, agent: &str) -> anyhow::Result<Vec<Fact>> {
+        Ok(self.visible(agent)?.into_iter().map(|(f, _)| f).collect())
+    }
+
+    /// Hybrid recall. Keyword, vector and entity-graph hits are combined by
+    /// rank, then weighted by importance, strength (use) and age.
+    pub fn recall(
+        &self,
+        agent: &str,
+        query: &str,
+        vector: Option<&[f32]>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Fact>> {
+        let all = self.visible(agent)?;
+        if all.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut score: HashMap<i64, f64> = HashMap::new();
+        let mut add = |ids: &[i64], weight: f64| {
+            for (rank, id) in ids.iter().enumerate() {
+                *score.entry(*id).or_default() += weight / (10.0 + rank as f64);
+            }
+        };
+
+        let mut direct: Vec<i64> = Vec::new();
+        if let Some(q) = fts_query(query) {
+            let mut st = self.db.prepare_cached(
+                "SELECT x.rowid FROM facts_fts x JOIN facts f ON f.id = x.rowid
+                 WHERE facts_fts MATCH ?1 AND f.status='active' AND f.agent IN ('', ?2) ORDER BY rank LIMIT 30",
+            )?;
+            let ids: Vec<i64> = st.query_map(params![q, agent], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            add(&ids, 1.0);
+            direct.extend(ids.iter().take(5));
+        }
+        if let Some(v) = vector {
+            let mut near: Vec<(i64, f32)> = all
+                .iter()
+                .filter_map(|(f, e)| Some((f.id, cosine(v, e.as_ref()?))))
+                .filter(|(_, c)| *c > 0.55)
+                .collect();
+            near.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let ids: Vec<i64> = near.iter().take(30).map(|(id, _)| *id).collect();
+            add(&ids, 1.2);
+            direct.extend(ids.iter().take(5));
+        }
+        // Graph: entities named in the question or attached to the best hits
+        // pull in the facts connected to them.
+        let mut names: HashSet<String> = HashSet::new();
+        let lower = format!(" {} ", query.to_lowercase());
+        let mut st = self.db.prepare_cached("SELECT DISTINCT name FROM entities WHERE instr(?, name) > 0")?;
+        names.extend(st.query_map([&lower], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+        let mut st = self.db.prepare_cached("SELECT name FROM entities WHERE fact = ?")?;
+        for id in &direct {
+            names.extend(st.query_map([id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+        }
+        let mut linked: HashMap<i64, usize> = HashMap::new();
+        let mut st = self.db.prepare_cached("SELECT fact FROM entities WHERE name = ? LIMIT 200")?;
+        for n in &names {
+            for id in st.query_map([n], |r| r.get::<_, i64>(0))?.collect::<Result<Vec<_>, _>>()? {
+                *linked.entry(id).or_default() += 1;
+            }
+        }
+        let mut ids: Vec<(i64, usize)> = linked.into_iter().collect();
+        ids.sort_by_key(|(id, n)| (std::cmp::Reverse(*n), std::cmp::Reverse(*id)));
+        add(&ids.iter().take(20).map(|(id, _)| *id).collect::<Vec<_>>(), 0.4);
+
+        let t = now();
+        let mut hits: Vec<(f64, Fact)> = all
+            .into_iter()
+            .filter_map(|(f, _)| {
+                let s = score.get(&f.id)?;
+                let age_days = (t - f.last_used).max(0) as f64 / DAY;
+                let recency = 0.5 + 0.5 * (-age_days / 60.0).exp();
+                let weight = recency * (0.7 + 0.1 * f.importance) * (0.8 + 0.2 * f.strength.min(3.0));
+                Some((s * weight, f))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+        Ok(hits.into_iter().take(limit).map(|(_, f)| f).collect())
+    }
+
+    /// Facts closest in meaning, for merging and contradiction checks.
+    pub fn similar(
+        &self,
+        agent: &str,
+        vector: &[f32],
+        min: f32,
+        limit: usize,
+    ) -> anyhow::Result<Vec<(Fact, f32)>> {
+        let mut v: Vec<(Fact, f32)> = self
+            .visible(agent)?
+            .into_iter()
+            .filter_map(|(f, e)| {
+                let c = cosine(vector, e.as_ref()?);
+                (c >= min).then_some((f, c))
+            })
+            .collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v.truncate(limit);
+        Ok(v)
+    }
+
+    /// A fact proved useful or was seen again.
+    pub fn strengthen(&self, id: i64, by: f64) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE facts SET uses = uses + 1, last_used = ?, strength = MIN(strength + ?, 5) WHERE id = ?",
+            params![now(), by, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn raise_importance(&self, id: i64, to: f64) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE facts SET importance = MAX(importance, ?) WHERE id = ?",
+            params![to.min(5.0), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn replace(&self, old: i64, new: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET status='replaced', replaced_by=? WHERE id=?", params![new, old])?;
+        Ok(())
+    }
+
+    /// Forget on request: the text is really deleted.
+    pub fn delete(&mut self, agent: &str, id: i64) -> anyhow::Result<bool> {
+        let tx = self.db.transaction()?;
+        let n = tx.execute("DELETE FROM facts WHERE id=? AND agent IN ('', ?)", params![id, agent])?;
+        if n > 0 {
+            tx.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
+            tx.execute("DELETE FROM entities WHERE fact=?", [id])?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Let unused facts fade; returns how many dropped out of recall.
+    pub fn fade(&self, days: f64) -> anyhow::Result<usize> {
+        let idle = now() - 7 * DAY as i64;
+        // Important facts fade more slowly; 4 and 5 never disappear.
+        for importance in 1..=5 {
+            let factor = 0.985f64.powf(days * f64::from(6 - importance) / 3.0);
+            self.db.execute(
+                "UPDATE facts SET strength = strength * ?1
+                 WHERE status='active' AND last_used < ?2 AND CAST(importance AS INTEGER) = ?3",
+                params![factor, idle, importance],
+            )?;
+        }
+        Ok(self.db.execute(
+            "UPDATE facts SET status='faded' WHERE status='active' AND strength < 0.15 AND importance < 4",
+            [],
+        )?)
+    }
+
+    pub fn missing_embeddings(&self, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id, text FROM facts WHERE embedding IS NULL AND status='active' LIMIT ?",
+        )?;
+        let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn set_embedding(&self, id: i64, v: &[f32]) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET embedding=? WHERE id=?", params![to_blob(v), id])?;
+        Ok(())
+    }
+
+    pub fn get_state(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.db.query_row("SELECT value FROM state WHERE key=?", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", [key, value])?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn age(&self, id: i64, days: i64) {
+        self.db
+            .execute("UPDATE facts SET last_used = last_used - ? WHERE id=?", params![days * 86_400, id])
+            .unwrap();
+    }
+}
+
+fn episode(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
+    Ok(Episode { id: r.get(0)?, ts: r.get(1)?, conversation: r.get(2)?, role: r.get(3)?, text: r.get(4)? })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("m.db")).unwrap();
+        (d, s)
+    }
+
+    fn fact(agent: &str, text: &str, entities: &[&str], v: Option<Vec<f32>>) -> NewFact {
+        NewFact {
+            agent: agent.into(),
+            text: text.into(),
+            importance: 3.0,
+            entities: entities.iter().map(|s| s.to_string()).collect(),
+            embedding: v,
+        }
+    }
+
+    #[test]
+    fn recall_combines_words_meaning_and_graph() {
+        let (_d, mut s) = store();
+        s.add_fact(&fact("", "The shop runs on Hetzner", &["shop", "hetzner"], Some(vec![1.0, 0.0])))
+            .unwrap();
+        s.add_fact(&fact("", "Hetzner invoices arrive on the 3rd", &["hetzner"], Some(vec![0.0, 1.0])))
+            .unwrap();
+        s.add_fact(&fact("", "Kim likes green tea", &["kim"], Some(vec![-1.0, 0.0]))).unwrap();
+        s.add_fact(&fact("other", "private shop note", &["shop"], None)).unwrap();
+        // Words, plus the invoice fact through the shared entity.
+        let r = s.recall("a", "where is the shop hosted?", None, 5).unwrap();
+        assert_eq!(r[0].text, "The shop runs on Hetzner");
+        assert!(r.iter().any(|f| f.text.contains("invoices")));
+        assert!(!r.iter().any(|f| f.text.contains("tea") || f.text.contains("private")));
+        // Meaning only: no words in common.
+        let r = s.recall("a", "beverage", Some(&[-0.9, 0.1]), 5).unwrap();
+        assert_eq!(r[0].text, "Kim likes green tea");
+        // Punctuation and FTS operators in user text are harmless.
+        s.recall("a", "\"NOT (shop* AND ^ : -", None, 5).unwrap();
+    }
+
+    #[test]
+    fn use_strengthens_and_neglect_fades() {
+        let (_d, mut s) = store();
+        let trivia =
+            s.add_fact(&NewFact { importance: 1.0, ..fact("", "trivia about cats", &[], None) }).unwrap();
+        let vital =
+            s.add_fact(&NewFact { importance: 5.0, ..fact("", "allergic to nuts", &[], None) }).unwrap();
+        s.age(trivia, 200);
+        s.age(vital, 200);
+        assert_eq!(s.fade(200.0).unwrap(), 1);
+        assert_eq!(s.facts("a").unwrap()[0].id, vital);
+        s.strengthen(vital, 1.0).unwrap();
+        assert_eq!(s.facts("a").unwrap()[0].uses, 1);
+        assert!(s.delete("a", vital).unwrap());
+        assert!(s.recall("a", "nuts", None, 5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn conversations_reload_after_restart_but_not_after_reset() {
+        let (_d, mut s) = store();
+        for (r, t) in [(Role::User, "one"), (Role::Assistant, "two"), (Role::User, "three")] {
+            s.add_episode("a", "c", r, t).unwrap();
+        }
+        let m = s.recent("a", "c", 2, 0).unwrap();
+        assert_eq!(m.len(), 1); // starts at a user message
+        assert_eq!(s.recent("a", "c", 10, 0).unwrap().len(), 3);
+        s.clear("a", "c").unwrap();
+        assert!(s.recent("a", "c", 10, 0).unwrap().is_empty());
+        assert_eq!(s.search_episodes("a", "three", 5).unwrap().len(), 1);
+    }
+}

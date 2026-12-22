@@ -1,0 +1,300 @@
+//! `karta doctor`: the same checks as the wizard, read-only.
+
+use std::time::Duration;
+
+use karta_channels::Owners;
+use karta_channels::telegram::make_bot;
+use karta_core::SecretStore;
+use karta_core::config::{KartaConfig, KartaPaths, load_agents};
+use karta_core::llm::Embedder;
+use karta_core::secret::parse_handle;
+use secrecy::ExposeSecret;
+use teloxide::prelude::*;
+
+use crate::Onboard;
+use crate::steps::which;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Ok,
+    /// Works, but something is missing or weaker than it should be.
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    pub level: Level,
+    pub what: String,
+    pub fix: String,
+}
+
+impl Check {
+    pub fn line(&self) -> String {
+        let icon = match self.level {
+            Level::Ok => "✅",
+            Level::Warn => "⚠️",
+            Level::Fail => "❌",
+        };
+        if self.fix.is_empty() || self.level == Level::Ok {
+            format!("{icon} {}", self.what)
+        } else {
+            format!("{icon} {}\n   → {}", self.what, self.fix)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Report(Vec<Check>);
+
+impl Report {
+    fn add(&mut self, ok: bool, bad: Level, what: impl Into<String>, fix: impl Into<String>) -> bool {
+        let level = if ok { Level::Ok } else { bad };
+        self.0.push(Check { level, what: what.into(), fix: fix.into() });
+        ok
+    }
+}
+
+/// Run every check. Makes network calls to Synthetic, Telegram and the local
+/// tailscaled, but changes nothing.
+pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
+    let mut r = Report::default();
+    let cfg = match KartaConfig::load(&paths.config_file()) {
+        Ok(c) => c,
+        Err(e) => {
+            r.add(false, Level::Fail, format!("config: {e:#}"), "run `karta onboard`");
+            return r.0;
+        }
+    };
+    r.add(true, Level::Fail, format!("config: {}", paths.config_file().display()), "");
+    let ob = match Onboard::new(paths.clone(), true) {
+        Ok(ob) => ob,
+        Err(e) => {
+            r.add(false, Level::Fail, format!("{e:#}"), "run `karta onboard`");
+            return r.0;
+        }
+    };
+
+    let sandbox = karta_tools::detect_sandbox(&paths.state_dir(), &[]);
+    r.add(
+        sandbox.isolated(),
+        Level::Warn,
+        format!("shell sandbox: {}", sandbox.name()),
+        "`karta onboard system`; until then every shell command asks for approval",
+    );
+    r.add(
+        which("git").is_some(),
+        Level::Warn,
+        "git",
+        "sudo apt-get install -y git (needed for change previews)",
+    );
+    r.add(
+        karta_tools::find_browser().is_some(),
+        Level::Warn,
+        "Chrome or Chromium",
+        "`karta onboard system` (screenshots and browser tools)",
+    );
+
+    let agents = match load_agents(&cfg.agents_dir()) {
+        Ok(a) => {
+            r.add(!a.is_empty(), Level::Fail, format!("{} agent(s)", a.len()), "`karta onboard team`");
+            a
+        }
+        Err(e) => {
+            r.add(false, Level::Fail, format!("agents: {e:#}"), "fix that agent.toml");
+            Vec::new()
+        }
+    };
+
+    match ob.vault() {
+        Err(e) => {
+            r.add(false, Level::Fail, format!("vault: {e:#}"), "`karta onboard workspace`");
+        }
+        Ok(vault) => {
+            r.add(true, Level::Fail, "vault opens", "");
+            provider(&mut r, &ob).await;
+            for a in &agents {
+                let name = &a.file.name;
+                let token = match a.file.telegram_bot.as_deref().and_then(parse_handle) {
+                    Some(h) => vault.resolve(h, "telegram").await.ok(),
+                    None => None,
+                };
+                let Some(token) = token else {
+                    r.add(false, Level::Fail, format!("{name}: no Telegram bot"), "`karta onboard telegram`");
+                    continue;
+                };
+                let me = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    make_bot(token.expose_secret(), &cfg.telegram).get_me(),
+                );
+                match me.await {
+                    Ok(Ok(me)) => r.add(true, Level::Fail, format!("{name}: @{}", me.username()), ""),
+                    Ok(Err(teloxide::RequestError::Api(_))) => r.add(
+                        false,
+                        Level::Fail,
+                        format!("{name}: Telegram rejects this bot token"),
+                        "`karta onboard telegram`",
+                    ),
+                    _ => r.add(
+                        false,
+                        Level::Warn,
+                        format!("{name}: Telegram not reachable"),
+                        "check the network",
+                    ),
+                };
+            }
+        }
+    }
+
+    let owners = Owners::load(paths.state_dir(), &cfg.telegram.owners).all().await;
+    r.add(
+        !owners.is_empty(),
+        Level::Fail,
+        format!("{} paired owner(s)", owners.len()),
+        "`karta onboard telegram`",
+    );
+    tailscale(&mut r, &ob).await;
+    if cfg!(target_os = "linux") && which("systemctl").is_some() {
+        r.add(
+            crate::steps::service_active(&ob).await,
+            Level::Warn,
+            "karta service is running",
+            "`karta onboard service`, or see `journalctl -u karta -e`",
+        );
+    }
+    r.0
+}
+
+async fn provider(r: &mut Report, ob: &Onboard) {
+    let p = match ob.provider().await {
+        Ok(p) => p,
+        Err(e) => {
+            r.add(false, Level::Fail, format!("provider key: {e:#}"), "`karta onboard synthetic`");
+            return;
+        }
+    };
+    let checked = async { p.check_key().await.and(p.list_models().await) };
+    match checked.await {
+        Ok(models) => {
+            r.add(true, Level::Fail, format!("provider answers ({} models)", models.len()), "");
+            for (role, id) in &ob.cfg.models.roles {
+                // Aliases (`syn:`, `infinite:`) may not be in the list.
+                if role != "embedding" && id.starts_with("hf:") && !models.contains(id) {
+                    r.add(
+                        false,
+                        Level::Warn,
+                        format!("model {role} = {id} isn't in your plan's list"),
+                        "`karta onboard models`",
+                    );
+                }
+            }
+        }
+        Err(e) => {
+            r.add(
+                false,
+                Level::Fail,
+                format!("provider: {e:#}"),
+                "check the network, or `karta onboard synthetic`",
+            );
+        }
+    }
+    let quota = p.quotas().await.ok().as_ref().and_then(karta_providers::describe_quota);
+    let embedding = ob.cfg.models.resolve("embedding");
+    if let Err(e) = p.with_embedding_model(embedding).embed(&["test".into()]).await {
+        r.add(
+            false,
+            Level::Warn,
+            format!("embeddings: {e:#}; memory finds things by words only"),
+            "`karta onboard models`",
+        );
+    }
+    if let Some(q) = quota {
+        r.add(true, Level::Warn, format!("quota: {q}"), "");
+    }
+}
+
+async fn tailscale(r: &mut Report, ob: &Onboard) {
+    let fix = "`karta onboard tailscale`";
+    let g = &ob.cfg.gateway;
+    let ts = ob.ts_read();
+    let st = match ts.status().await {
+        Ok(s) => s,
+        Err(e) => {
+            r.add(false, Level::Warn, format!("tailscale: {e:#}"), fix);
+            return;
+        }
+    };
+    if !r.add(st.running(), Level::Fail, format!("tailscale is {}", st.backend_state), fix) {
+        return;
+    }
+    r.add(st.https_enabled(), Level::Fail, "tailnet HTTPS certificates", fix);
+    r.add(
+        g.public_host.as_deref() == Some(st.dns_name.as_str()),
+        Level::Fail,
+        format!("tailnet name {}", st.dns_name),
+        format!("config has {:?}; run {fix}", g.public_host.as_deref().unwrap_or("none")),
+    );
+    match ts.serve_status().await {
+        Ok(s) => {
+            let target = format!("http://{}", g.listen);
+            r.add(
+                s.proxies_to(g.public_port, &target),
+                Level::Fail,
+                format!("route :{} → {target}", g.public_port),
+                fix,
+            );
+            let public = s.route(g.public_port).is_some_and(|r| r.funnel);
+            r.add(
+                !public,
+                Level::Fail,
+                "Karta's port is private (no Funnel)",
+                format!("tailscale funnel --https={} off", g.public_port),
+            );
+        }
+        Err(e) => {
+            r.add(false, Level::Fail, format!("tailscale serve: {e:#}"), fix);
+        }
+    }
+    let linked = std::fs::read_to_string(ob.paths.state_dir().join("logins.json"))
+        .is_ok_and(|s| s.contains('@'))
+        || !g.allowed_logins.is_empty();
+    r.add(
+        linked,
+        Level::Fail,
+        "a device is linked for previews and keys",
+        "`karta onboard link`, or /setup in Telegram",
+    );
+}
+
+/// Print the report; returns the number of failures.
+pub async fn run(paths: &KartaPaths) -> usize {
+    let checks = checks(paths).await;
+    for c in &checks {
+        println!("{}", c.line());
+    }
+    let count = |l| checks.iter().filter(|c| c.level == l).count();
+    let (fails, warns) = (count(Level::Fail), count(Level::Warn));
+    println!(
+        "\n{}",
+        if fails + warns == 0 {
+            "All good.".into()
+        } else {
+            format!("{fails} problem(s), {warns} warning(s).")
+        }
+    );
+    fails
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_config_is_reported_not_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = checks(&KartaPaths::at(dir.path())).await;
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].level, Level::Fail);
+        assert!(c[0].line().contains("karta onboard"));
+    }
+}
