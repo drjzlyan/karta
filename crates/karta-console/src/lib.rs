@@ -52,6 +52,8 @@ pub struct Console {
     /// Things the owner should hear about on Telegram.
     pub tell: mpsc::UnboundedSender<String>,
     auth: Auth,
+    skill_directory: karta_skills::find::Directory,
+    mcp_registry: karta_mcp::registry::Registry,
     /// The files that are only read at start, as they were then.
     started_with: String,
 }
@@ -128,6 +130,8 @@ impl Console {
     pub fn new(p: Parts) -> Arc<Self> {
         let mut c = Self {
             auth: Auth::new(&p.paths.state_dir()),
+            skill_directory: Default::default(),
+            mcp_registry: Default::default(),
             started_with: String::new(),
             paths: p.paths,
             gateway: p.gateway,
@@ -178,6 +182,8 @@ pub fn router(c: Arc<Console>) -> Router {
         .route("/skills", get(skills))
         .route("/skills/{name}", put(put_skill).delete(remove_skill))
         .route("/skills/{name}/file", get(skill_file).put(put_skill_file).delete(remove_skill_file))
+        .route("/find/skills", get(find_skills).post(install_skill))
+        .route("/find/mcp", get(find_mcp))
         .route("/mcp", get(mcp))
         .route("/mcp/{name}", put(put_mcp).delete(remove_mcp))
         .route("/mcp/{name}/tools", get(mcp_tools))
@@ -336,7 +342,7 @@ async fn agents(State(c): Shared) -> Reply {
         .collect();
     let skills: Vec<String> = c.skills.all().into_iter().map(|s| s.name).collect();
     Ok(Json(json!({
-        "agents": list, "tools": TOOL_NAMES, "skills": skills, "model_roles": cfg.models.roles,
+        "agents": list, "tools": &TOOL_NAMES[..], "skills": skills, "model_roles": cfg.models.roles,
         "heartbeat_minutes": cfg.automation.heartbeat_minutes,
     })))
 }
@@ -356,7 +362,7 @@ fn check_agent(f: &AgentFile, cfg: &KartaConfig, others: &[AgentDef]) -> anyhow:
     let known_model = cfg.models.roles.contains_key(&f.model) || f.model.contains(':');
     ensure!(known_model, "`{}` is neither a model role nor a model id", f.model);
     ensure!((1..=200).contains(&f.max_steps), "steps per message must be between 1 and 200");
-    ensure!(!f.tools.is_empty(), "choose at least one tool");
+    ensure!(f.basic_tools || !f.tools.is_empty(), "choose at least one tool");
     if let Some(t) = f.tools.iter().find(|t| *t != "*" && !TOOL_NAMES.contains(&t.as_str())) {
         bail!("there is no tool called `{t}`");
     }
@@ -555,7 +561,43 @@ async fn remove_skill_file(State(c): Shared, Path(name): Path<String>, Query(q):
     done()
 }
 
+async fn find_skills(State(c): Shared, Query(s): Query<Search>) -> Reply {
+    let q = s.q.trim();
+    ensure_text(q, "write what the skill should help with")?;
+    let list = c.skill_directory.find(q).await?;
+    let link = |id: &str| {
+        let repo: Vec<&str> = id.split('/').take(2).collect();
+        format!("https://github.com/{}", repo.join("/"))
+    };
+    Ok(Json(json!(
+        list.iter()
+            .map(|f| json!({"id": f.id, "name": f.name, "installs": f.installs, "link": link(&f.id)}))
+            .collect::<Vec<_>>()
+    )))
+}
+
+#[derive(Deserialize)]
+struct SkillId {
+    id: String,
+}
+
+async fn install_skill(State(c): Shared, Json(b): Json<SkillId>) -> Reply {
+    let p = c.skill_directory.get(&b.id).await?;
+    c.skills.install(&p)?;
+    Ok(Json(json!({"name": p.name})))
+}
+
+fn ensure_text(s: &str, msg: &str) -> anyhow::Result<()> {
+    ensure!(!s.trim().is_empty(), "{msg}");
+    Ok(())
+}
+
 // ---- MCP servers ----------------------------------------------------------
+
+async fn find_mcp(State(c): Shared, Query(s): Query<Search>) -> Reply {
+    ensure_text(&s.q, "write the name of an app or service")?;
+    Ok(Json(json!(c.mcp_registry.find(&s.q).await?)))
+}
 
 async fn mcp(State(c): Shared) -> Reply {
     Ok(Json(json!(c.mcp.servers()?)))

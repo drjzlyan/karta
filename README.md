@@ -80,8 +80,9 @@ There you can see and change agents (character, model, tools, skills, checklist,
 - **Previews**: dev servers, diffs and files, as a private link with a screenshot.
 - **Keys**: it asks with a one-time page on your tailnet. Keys are never typed into Telegram and the model only sees `secret://name`.
 - **Web**: search, fetch, and a real browser that stays logged in.
-- **Skills**: standard `SKILL.md` folders in `skills/`. Agents write new ones when they work something out; you approve each.
-- **MCP**: servers in `mcp.toml`. The model reads a TypeScript API and writes one script that chains the calls, run in a sandboxed JS engine.
+- **Skills**: standard `SKILL.md` folders in `skills/`. Agents write new ones when they work something out, and can find ones other people published (skills.sh); you approve each.
+- **MCP**: servers in `mcp.toml`. The model reads a TypeScript API and writes one script that chains the calls, run in a sandboxed JS engine. Ask an agent to connect an app and it searches the public MCP registry for you; the console can search too.
+- **Basic tools**: every agent can search the web, read and write files in the workspace and run commands in the sandbox. Turn this off per agent in the console, or with `basic_tools = false` in its `agent.toml`.
 - **Memory**: conversations and facts in SQLite, found by words, meaning and connections. Every night it learns from the day, merges duplicates, and tells you when something it knew has changed.
 - **Quota**: when under a quarter of your plan is left, background work pauses so your messages go first.
 - **Schedule**: reminders and recurring tasks. Put a checklist in `agents/<name>/HEARTBEAT.md` and set `heartbeat_minutes` to have an agent look at it regularly.

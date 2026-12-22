@@ -951,6 +951,9 @@ async fn every_agent_can_show_a_preview() {
     std::fs::write(shop.join("index.html"), "<link rel=stylesheet href=style.css><h1>My shop</h1>").unwrap();
     std::fs::write(shop.join("style.css"), "h1 { color: teal }").unwrap();
     std::fs::write(shop.join(".env"), "TOKEN=1").unwrap();
+    let scout = e.dir.path().join("ws/agents/scout/agent.toml");
+    let text = std::fs::read_to_string(&scout).unwrap();
+    std::fs::write(&scout, format!("{text}basic_tools = false\n")).unwrap();
     let karta = e.start();
 
     e.say_in_group(OWNER, "@scout_bot show the page", None);

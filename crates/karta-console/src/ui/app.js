@@ -85,6 +85,19 @@ function pick(legend, names, chosen, { all, hint } = {}) {
   return { el, get: () => (sw && sw.checked ? null : boxes.filter((b) => b.checked).map((b) => b.value)) };
 }
 
+/** A search box whose results appear below it. */
+function finder(placeholder, search, show) {
+  const q = h('input', { type: 'search', placeholder, 'aria-label': placeholder }), box = h('div');
+  const run = async () => {
+    box.replaceChildren(h('p', { class: 'faint' }, 'Searching…'));
+    try { box.replaceChildren(list((await search(q.value)).map(show), 'Nothing found. Try other words.')); } catch (e) { box.replaceChildren(h('p', { class: 'bad' }, e.message)); }
+    dirty = false;
+  };
+  return h('div', null, h('form', { class: 'row', onsubmit: (e) => { e.preventDefault(); run(); } }, q, h('button', { type: 'submit' }, 'Search')), box);
+}
+/** A server chosen in the registry, on its way to the "Add a server" form. */
+let chosen = null;
+
 // ---- pages ----------------------------------------------------------------
 
 const pages = {
@@ -135,7 +148,8 @@ const pages = {
     const roles = Object.keys(d.model_roles).filter((r) => r !== 'embedding');
     const model = h('select', null, roles.map((r) => option(r, modelName(d.model_roles, r), f.model)), !roles.includes(f.model) && option(f.model, f.model, f.model));
     const soul = h('textarea', { value: a.soul }), beat = h('textarea', { class: 'short', value: a.heartbeat });
-    const tools = pick('Tools', d.tools, f.tools, { all: 'All tools, including ones added later', hint: 'Memory, skills, reminders, previews and asking for keys are always available. Previews that start a server need shell or show_preview.' });
+    const tools = pick('More tools', d.tools, f.tools.length ? f.tools : ['none'], { all: 'All tools, including ones added later', hint: 'Memory, skills, reminders, previews and asking for keys are always available.' });
+    const basic = h('input', { type: 'checkbox', checked: f.basic_tools });
     const skills = pick('Skills', d.skills, f.skills, { all: 'All skills' });
     const mates = d.agents.map((x) => x.file.name).filter((x) => x !== name);
     const team = pick('Can hand work to', mates, f.delegates_to);
@@ -145,6 +159,7 @@ const pages = {
       field('Role', role),
       field('Character and rules', soul, 'SOUL.md. Applies from the next message. The agent can also add to it at night.'),
       field('Model', model), h('label', { class: 'check' }, lead, 'Lead: speaks for the team'),
+      h('label', { class: 'check' }, basic, 'Basic tools: web search, files, command line, and finding skills and MCP servers'),
       tools.el, skills.el, mates.length > 0 && team.el,
       field('Steps per message', steps, 'How many model calls one message may use.'),
       field('Regular checklist', beat, `HEARTBEAT.md. ${d.heartbeat_minutes ? `Checked every ${d.heartbeat_minutes} minutes.` : 'Off: set the interval in Settings to use it.'}`),
@@ -153,7 +168,7 @@ const pages = {
           const t = tools.get(), s = skills.get();
           if (s && !s.length) throw new Error('Choose at least one skill, or allow all of them.');
           await api('PUT', `/agents/${seg(name)}`, {
-            file: { ...f, role: role.value, lead: lead.checked, model: model.value, tools: t || ['*'], skills: s || [], delegates_to: team.get(), max_steps: Number(steps.value) },
+            file: { ...f, role: role.value, lead: lead.checked, model: model.value, tools: t || ['*'], basic_tools: basic.checked, skills: s || [], delegates_to: team.get(), max_steps: Number(steps.value) },
             soul: soul.value, heartbeat: beat.value, was_soul: a.soul, was_heartbeat: a.heartbeat,
           });
           go(`#/agents/${seg(name)}`);
@@ -177,6 +192,11 @@ const pages = {
       heading('Skills', h('a', { class: 'button', href: '#/skills/+' }, 'New skill')),
       h('p', { class: 'faint' }, 'Instructions agents open when a task needs them. They write their own too, after you approve each one.'),
       list(all.map((s) => h('a', { href: `#/skills/${seg(s.name)}` }, h('strong', null, s.name), s.builtin && h('span', { class: 'faint' }, 'built in'), h('small', null, s.description)))),
+      h('h2', null, 'Find more skills'),
+      h('p', { class: 'faint' }, 'Other people wrote these. Agents follow them, so read one before you install it.'),
+      finder('For example: seo audit', (q) => api('GET', `/find/skills?q=${seg(q)}`), (s) => h('div', { class: 'split' },
+        h('div', null, h('strong', null, s.name), h('small', null, h('a', { href: s.link, target: '_blank', rel: 'noreferrer' }, s.id.split('/').slice(0, 2).join('/')), `, installed ${s.installs.toLocaleString()} times`)),
+        action('Install', async () => { const r = await api('POST', '/find/skills', { id: s.id }); go(`#/skills/${seg(r.name)}`); }, { ok: 'Skill installed', sure: `Install ${s.name}? Your agents will follow its instructions.` }))),
     ];
     const fresh = name === '+', s = fresh ? { name: '', description: '', body: '', files: [] } : all.find((x) => x.name === name);
     if (!s) return missing('skill', '#/skills');
@@ -214,10 +234,16 @@ const pages = {
       heading('MCP servers', h('a', { class: 'button', href: '#/mcp/+' }, 'Add server')),
       h('p', { class: 'faint' }, 'Outside services agents can use, like GitHub or a calendar.'),
       list(Object.entries(all).map(([n, c]) => h('a', { href: `#/mcp/${seg(n)}` }, h('strong', null, n), h('small', null, c.url || [c.command, ...(c.args || [])].join(' ')))), 'No servers yet. Add one with its address, or a command to run on the machine.'),
+      h('h2', null, 'Find a server'),
+      h('p', { class: 'faint' }, 'From the public MCP registry. Prefer the one the service publishes itself.'),
+      finder('For example: notion', (q) => api('GET', `/find/mcp?q=${seg(q)}`), (o) => h('div', { class: 'split' },
+        h('div', null, h('strong', null, o.name), o.description, h('small', null, o.config ? [o.needs.length ? `Needs: ${o.needs.map(([k, w]) => w || k).join('; ')}. ` : '', o.note] : `Can’t be used: ${o.note}.`)),
+        o.config && h('button', { type: 'button', onclick: () => { chosen = o; go('#/mcp/+'); } }, 'Choose'))),
     ];
-    const fresh = name === '+', c = fresh ? { url: '', approve: 'writes' } : all[name];
+    const fresh = name === '+', from = fresh && chosen, c = from ? from.config : fresh ? { url: '', approve: 'writes' } : all[name];
+    chosen = null;
     if (!c) return missing('server', '#/mcp');
-    const id = h('input', { autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', placeholder: 'github' });
+    const id = h('input', { value: from ? from.id : '', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false', placeholder: 'github' });
     const url = h('input', { type: 'url', value: c.url || '', placeholder: 'https://example.com/mcp' }), auth = h('input', { value: c.auth || '', placeholder: 'secret://github', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' });
     const cmd = h('input', { value: c.command || '', placeholder: 'npx' }), args = h('textarea', { class: 'short', value: (c.args || []).join('\n') });
     const env = h('textarea', { class: 'short', value: Object.entries(c.env || {}).map(([k, v]) => `${k}=${v}`).join('\n') });
@@ -231,6 +257,7 @@ const pages = {
     const lines = (t) => t.value.split('\n').map((l) => l.trim()).filter(Boolean);
     return [
       back('#/mcp', 'All servers'), h('h1', null, fresh ? 'Add a server' : name),
+      from && from.needs.length > 0 && [h('p', null, 'Before it can connect, save these under Keys, and allow each for this server’s name:'), list(from.needs.map(([k, w]) => h('div', null, h('strong', null, k), h('small', null, w))))],
       fresh && field('Name', id, 'Letters, digits and _.'), field('Type', kind), remote, local, field('Approval', ask),
       h('div', { class: 'row save' },
         action(fresh ? 'Add server' : 'Save changes', async () => {

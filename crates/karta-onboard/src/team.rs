@@ -137,8 +137,9 @@ pub async fn generate(
         "You design small teams of AI agents for one person. Each member is a separate Telegram bot the owner can message directly. \
          Rules: exactly one lead who receives general requests and delegates; 2-5 members unless the owner asks otherwise; \
          give each a distinct, short, memorable lowercase name (not generic like 'agent1'); pick model_role 'main' for builders/planners, \
-         'small' for watchers/summarizers, 'vision' only for members that inspect screenshots or images; only grant tools a member needs, \
-         but members that make things need write_file, edit_file, read_file, list_dir and shell. \
+         'small' for watchers/summarizers, 'vision' only for members that inspect screenshots or images; everyone already has \
+         web search, files, the command line, skills and MCP servers, so in `tools` list what a member needs besides those \
+         (browser_* to click through websites, look_at_image for pictures). \
          Available tools: {}. Model roles: {}. Respond by calling propose_team.",
         tool_names.join(", "),
         model_roles.join(", ")
@@ -242,7 +243,8 @@ pub fn write_member(m: &MemberSpec, workspace: &Path) -> anyhow::Result<()> {
         role: m.role.clone(),
         lead: m.lead,
         model: m.model_role.clone(),
-        tools: if m.tools.is_empty() { vec!["*".into()] } else { m.tools.clone() },
+        tools: m.tools.clone(),
+        basic_tools: true,
         telegram_bot: Some(format!("secret://telegram/{}", m.name)),
         max_steps: 24,
         delegates_to: m.delegates_to.clone(),
