@@ -75,8 +75,13 @@ pub struct FileVault {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
     SystemdCredential(PathBuf),
+    /// Decrypted on demand with `systemd-creds decrypt` (CLI run as root).
+    SealedFile(PathBuf),
     File(PathBuf),
 }
+
+/// Where `karta onboard` seals the vault key.
+pub const SEALED_KEY_PATH: &str = "/etc/karta/vault-key.cred";
 
 /// Find the vault key. Only `karta init` should pass `create = true`.
 pub fn load_key(home: &Path, create: bool) -> anyhow::Result<(Zeroizing<Vec<u8>>, KeySource)> {
@@ -93,6 +98,25 @@ pub fn load_key(home: &Path, create: bool) -> anyhow::Result<(Zeroizing<Vec<u8>>
         let k = Zeroizing::new(std::fs::read(&p)?);
         check_key(&k)?;
         return Ok((k, KeySource::File(p)));
+    }
+    let sealed = PathBuf::from(SEALED_KEY_PATH);
+    if sealed.is_file() {
+        if !running_as_root() {
+            bail!(
+                "the vault key is sealed in {SEALED_KEY_PATH}; for setup commands use \
+                 sudo (`sudo karta secret add`, `sudo karta onboard …`); to talk to an agent, use Telegram"
+            );
+        }
+        let out = std::process::Command::new("systemd-creds")
+            .args(["decrypt", &format!("--name={CREDENTIAL_NAME}"), SEALED_KEY_PATH, "-"])
+            .output()
+            .context("running systemd-creds decrypt")?;
+        if !out.status.success() {
+            bail!("systemd-creds decrypt failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        let k = Zeroizing::new(out.stdout);
+        check_key(&k)?;
+        return Ok((k, KeySource::SealedFile(sealed)));
     }
     if !create {
         bail!(
@@ -115,15 +139,27 @@ fn check_key(k: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Atomically write `bytes` to `path` with mode 0600.
+/// True when the effective user is root (Linux: owner of /proc/self).
+pub fn running_as_root() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Atomically write `bytes` to `path` with mode 0600. When running as root
+/// (e.g. `sudo karta secret add`), the file is handed back to the owner of the
+/// directory so the service user can still read it.
 pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let unique = format!(
         "tmp.{}.{}",
         std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
+        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
     );
     let tmp = path.with_extension(unique);
     {
@@ -135,11 +171,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts
-            .open(&tmp)
-            .with_context(|| format!("writing {}", tmp.display()))?;
+        let mut f = opts.open(&tmp).with_context(|| format!("writing {}", tmp.display()))?;
         f.write_all(bytes)?;
         f.sync_all()?;
+    }
+    #[cfg(unix)]
+    if running_as_root()
+        && let Some(dir) = path.parent()
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(dir)?;
+        std::os::unix::fs::chown(&tmp, Some(m.uid()), Some(m.gid()))?;
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
@@ -150,9 +192,7 @@ fn now() -> String {
 }
 
 fn stamp(path: &Path) -> Stamp {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|m| Some((m.modified().ok()?, m.len())))
+    std::fs::metadata(path).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
 }
 
 impl FileVault {
@@ -162,11 +202,7 @@ impl FileVault {
         let path = path.into();
         let cipher = XChaCha20Poly1305::new(Key::from_slice(key));
         let (data, st) = read_file(&path, &cipher)?;
-        Ok(Self {
-            path,
-            cipher,
-            state: Mutex::new(Loaded { data, stamp: st }),
-        })
+        Ok(Self { path, cipher, state: Mutex::new(Loaded { data, stamp: st }) })
     }
 
     /// Open using the standard key lookup under `home`.
@@ -202,11 +238,15 @@ impl FileVault {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.lock_path())?;
+        let lock = File::options().create(true).truncate(false).write(true).open(self.lock_path())?;
+        #[cfg(unix)]
+        if running_as_root()
+            && let Some(dir) = self.path.parent()
+        {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::metadata(dir)?;
+            std::os::unix::fs::chown(self.lock_path(), Some(m.uid()), Some(m.gid()))?;
+        }
         lock.lock().context("locking vault")?;
         let (data, _) = read_file(&self.path, &self.cipher)?;
         st.data = data;
@@ -264,9 +304,7 @@ fn read_file(path: &Path, cipher: &XChaCha20Poly1305) -> anyhow::Result<(Data, S
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
 #[async_trait]
@@ -278,44 +316,24 @@ impl SecretStore for FileVault {
             bail!("secret://{name} is not in the vault (use request_secret)");
         };
         if !e.scopes.iter().any(|s| s == "*" || s == scope) {
-            bail!(
-                "secret://{name} is not allowed for `{scope}` (allowed: {})",
-                e.scopes.join(", ")
-            );
+            bail!("secret://{name} is not allowed for `{scope}` (allowed: {})", e.scopes.join(", "));
         }
         let v = SecretString::from(e.value.clone());
         self.touch_usage(name);
         Ok(v)
     }
 
-    async fn put(
-        &self,
-        name: &str,
-        value: SecretString,
-        scopes: Vec<String>,
-    ) -> anyhow::Result<()> {
+    async fn put(&self, name: &str, value: SecretString, scopes: Vec<String>) -> anyhow::Result<()> {
         if !valid_name(name) {
             bail!("invalid secret name `{name}` (letters, digits, - _ . / only)");
         }
-        let scopes = if scopes.is_empty() {
-            vec!["*".to_string()]
-        } else {
-            scopes
-        };
+        let scopes = if scopes.is_empty() { vec!["*".to_string()] } else { scopes };
         let mut st = self.state.lock().await;
         self.mutate(&mut st, |data| {
-            let created_at = data
-                .entries
-                .get(name)
-                .map(|e| e.created_at.clone())
-                .unwrap_or_else(now);
+            let created_at = data.entries.get(name).map(|e| e.created_at.clone()).unwrap_or_else(now);
             if let Some(mut old) = data.entries.insert(
                 name.to_string(),
-                Entry {
-                    value: value.expose_secret().to_string(),
-                    scopes,
-                    created_at,
-                },
+                Entry { value: value.expose_secret().to_string(), scopes, created_at },
             ) {
                 old.value.zeroize();
             }
@@ -348,23 +366,13 @@ impl SecretStore for FileVault {
                 return Ok(false);
             }
         }
-        self.mutate(&mut st, |data| {
-            Ok(data
-                .entries
-                .remove(name)
-                .map(|mut e| e.value.zeroize())
-                .is_some())
-        })
+        self.mutate(&mut st, |data| Ok(data.entries.remove(name).map(|mut e| e.value.zeroize()).is_some()))
     }
 
     async fn values_for_redaction(&self) -> Vec<SecretString> {
         let mut st = self.state.lock().await;
         let _ = self.refresh(&mut st);
-        st.data
-            .entries
-            .values()
-            .map(|e| SecretString::from(e.value.clone()))
-            .collect()
+        st.data.entries.values().map(|e| SecretString::from(e.value.clone())).collect()
     }
 }
 
@@ -378,11 +386,7 @@ mod tests {
         let (vault, src) = FileVault::open_in(dir.path(), true).unwrap();
         assert!(matches!(src, KeySource::File(_)));
         vault
-            .put(
-                "github",
-                SecretString::from("ghp_supersecret".to_string()),
-                vec!["shell".into()],
-            )
+            .put("github", SecretString::from("ghp_supersecret".to_string()), vec!["shell".into()])
             .await
             .unwrap();
 
@@ -390,14 +394,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&raw).contains("ghp_supersecret"));
 
         let (vault, _) = FileVault::open_in(dir.path(), false).unwrap();
-        assert_eq!(
-            vault
-                .resolve("github", "shell")
-                .await
-                .unwrap()
-                .expose_secret(),
-            "ghp_supersecret"
-        );
+        assert_eq!(vault.resolve("github", "shell").await.unwrap().expose_secret(), "ghp_supersecret");
         assert!(vault.resolve("github", "other-mcp").await.is_err());
         assert!(vault.resolve("missing", "shell").await.is_err());
 
@@ -415,34 +412,15 @@ mod tests {
         let key = [7u8; 32];
         let path = dir.path().join("vault.enc");
         let a = FileVault::open(&path, &key).unwrap(); // e.g. the daemon
-        a.put("one", SecretString::from("value-one".to_string()), vec![])
-            .await
-            .unwrap();
+        a.put("one", SecretString::from("value-one".to_string()), vec![]).await.unwrap();
         let b = FileVault::open(&path, &key).unwrap(); // e.g. `karta secret add`
-        b.put("two", SecretString::from("value-two".to_string()), vec![])
-            .await
-            .unwrap();
+        b.put("two", SecretString::from("value-two".to_string()), vec![]).await.unwrap();
 
         // A sees B's secret without reopening, and A's own write keeps it.
-        assert_eq!(
-            a.resolve("two", "x").await.unwrap().expose_secret(),
-            "value-two"
-        );
-        a.put(
-            "three",
-            SecretString::from("value-three".to_string()),
-            vec![],
-        )
-        .await
-        .unwrap();
+        assert_eq!(a.resolve("two", "x").await.unwrap().expose_secret(), "value-two");
+        a.put("three", SecretString::from("value-three".to_string()), vec![]).await.unwrap();
         let c = FileVault::open(&path, &key).unwrap();
-        let names: Vec<String> = c
-            .list()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|m| m.name)
-            .collect();
+        let names: Vec<String> = c.list().await.unwrap().into_iter().map(|m| m.name).collect();
         assert_eq!(names, vec!["one", "three", "two"]);
     }
 
@@ -457,9 +435,7 @@ mod tests {
     async fn wrong_key_fails_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let v = FileVault::open(dir.path().join("v.enc"), &[1u8; 32]).unwrap();
-        v.put("a", SecretString::from("value123".to_string()), vec![])
-            .await
-            .unwrap();
+        v.put("a", SecretString::from("value123".to_string()), vec![]).await.unwrap();
         assert!(FileVault::open(dir.path().join("v.enc"), &[2u8; 32]).is_err());
     }
 
@@ -469,10 +445,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         load_key(dir.path(), true).unwrap();
-        let mode = std::fs::metadata(dir.path().join("vault.key"))
-            .unwrap()
-            .permissions()
-            .mode();
+        let mode = std::fs::metadata(dir.path().join("vault.key")).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
     }
 

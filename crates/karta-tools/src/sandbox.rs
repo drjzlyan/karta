@@ -1,17 +1,22 @@
-//! Process sandboxing for the shell tool.
+//! Process sandboxing for everything the model runs.
 //!
-//! - Linux with `bwrap` on PATH: [`Bubblewrap`]. Commands run in fresh
-//!   namespaces with a read-only system, the workspace as the only writable
-//!   directory, and a private `/tmp`. `~/.karta` (vault, config) is not
+//! - Linux with a working `bwrap`: [`Bubblewrap`]. Commands run in fresh
+//!   namespaces with no capabilities, a read-only system, the workspace as the
+//!   only writable directory, a private `/tmp`, and a seccomp filter that blocks
+//!   kernel interfaces no build tool needs. `~/.karta` (vault, config) is not
 //!   mounted, so commands can't see it. Network is shared so dev servers and
-//!   package installs work.
+//!   package installs work; that means commands can also reach services on
+//!   localhost.
 //! - Anywhere else: [`Unconfined`]. It only sets the working directory, so
-//!   the shell tool marks every command as needing approval.
-//!
-//! TODO (Phase 6 hardening): add a Landlock + seccomp profile on top of bwrap.
+//!   callers must ask for approval before every command.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
 
+use anyhow::{Context, bail};
 use tokio::process::Command;
 
 pub trait Sandbox: Send + Sync {
@@ -20,6 +25,39 @@ pub trait Sandbox: Send + Sync {
     fn isolated(&self) -> bool;
     /// Build a command that runs `script` with `/bin/sh -c` inside the sandbox.
     fn command(&self, script: &str, workspace: &Path, cwd: &Path) -> Command;
+}
+
+/// Give a sandboxed command a clean environment: nothing from the daemon leaks in.
+pub fn clean_env(cmd: &mut Command, home: &Path, env: &BTreeMap<String, String>) {
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into()))
+        .env("HOME", home)
+        .env("LANG", "C.UTF-8")
+        .env("TERM", "dumb")
+        .envs(env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+}
+
+/// Run `script` to completion inside the sandbox.
+pub async fn run(
+    sandbox: &dyn Sandbox,
+    script: &str,
+    workspace: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> anyhow::Result<std::process::Output> {
+    let ws = workspace.canonicalize()?;
+    let mut cmd = sandbox.command(script, &ws, cwd);
+    clean_env(&mut cmd, &ws, env);
+    let child = cmd.spawn().with_context(|| format!("spawning via {}", sandbox.name()))?;
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(r) => Ok(r?),
+        Err(_) => bail!("command timed out after {}s (it was killed)", timeout.as_secs()),
+    }
 }
 
 pub struct Unconfined;
@@ -38,69 +76,93 @@ impl Sandbox for Unconfined {
     }
 }
 
+#[derive(Debug, Clone, Default)]
 pub struct Bubblewrap {
-    pub bwrap: std::path::PathBuf,
+    pub bwrap: PathBuf,
+    /// Extra read-only directories (e.g. skills, so their scripts can run).
+    pub read_only: Vec<PathBuf>,
+    /// Compiled seccomp filter, passed to bwrap on a file descriptor.
+    pub seccomp: Option<PathBuf>,
+    /// `--disable-userns` (bwrap 0.8+): no nested user namespaces.
+    pub disable_userns: bool,
 }
 
 impl Bubblewrap {
     /// The bwrap arguments, separate so they can be tested on any OS.
-    pub fn args(workspace: &Path, cwd: &Path) -> Vec<String> {
+    pub fn args(&self, workspace: &Path, cwd: &Path) -> Vec<String> {
+        let mut a: Vec<String> =
+            ["--die-with-parent", "--new-session", "--unshare-all", "--share-net", "--cap-drop", "ALL"]
+                .map(String::from)
+                .to_vec();
+        if self.disable_userns {
+            a.extend(["--unshare-user".into(), "--disable-userns".into()]);
+        }
+        a.extend(["--ro-bind", "/usr", "/usr"].map(String::from));
+        for p in [
+            "/lib",
+            "/lib64",
+            "/bin",
+            "/sbin",
+            "/opt",
+            "/etc/alternatives",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+            "/etc/pki",
+            "/etc/fonts",
+            "/etc/ld.so.cache",
+            "/etc/localtime",
+            "/etc/nsswitch.conf",
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/passwd",
+            "/etc/group",
+        ] {
+            a.extend(["--ro-bind-try".into(), p.into(), p.into()]);
+        }
+        a.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(String::from));
+        for d in &self.read_only {
+            let d = d.display().to_string();
+            a.extend(["--ro-bind-try".into(), d.clone(), d]);
+        }
         let ws = workspace.display().to_string();
-        let mut a: Vec<String> = [
-            "--die-with-parent",
-            "--new-session",
-            "--unshare-all",
-            "--share-net",
-            "--ro-bind",
-            "/usr",
-            "/usr",
-            "--ro-bind-try",
-            "/lib",
-            "/lib",
-            "--ro-bind-try",
-            "/lib64",
-            "/lib64",
-            "--ro-bind-try",
-            "/bin",
-            "/bin",
-            "--ro-bind-try",
-            "/sbin",
-            "/sbin",
-            "--ro-bind-try",
-            "/etc/alternatives",
-            "/etc/alternatives",
-            "--ro-bind-try",
-            "/etc/ssl",
-            "/etc/ssl",
-            "--ro-bind-try",
-            "/etc/ca-certificates",
-            "/etc/ca-certificates",
-            "--ro-bind-try",
-            "/etc/resolv.conf",
-            "/etc/resolv.conf",
-            "--ro-bind-try",
-            "/etc/hosts",
-            "/etc/hosts",
-            "--ro-bind-try",
-            "/etc/passwd",
-            "/etc/passwd",
-            "--ro-bind-try",
-            "/etc/group",
-            "/etc/group",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
         a.extend(["--bind".into(), ws.clone(), ws.clone()]);
         a.extend(["--setenv".into(), "HOME".into(), ws]);
         a.extend(["--chdir".into(), cwd.display().to_string()]);
         a
+    }
+
+    /// Program and arguments that run `argv` inside the sandbox.
+    fn argv(&self, workspace: &Path, cwd: &Path, argv: &[&str]) -> (PathBuf, Vec<String>) {
+        let mut inner = self.args(workspace, cwd);
+        let Some(filter) = &self.seccomp else {
+            inner.push("--".into());
+            inner.extend(argv.iter().map(|s| s.to_string()));
+            return (self.bwrap.clone(), inner);
+        };
+        // bwrap reads the filter from an inherited fd; a tiny shell opens it.
+        let mut full: Vec<String> = vec![
+            "-c".into(),
+            r#"exec 9<"$0" && exec "$@""#.into(),
+            filter.display().to_string(),
+            self.bwrap.display().to_string(),
+            "--seccomp".into(),
+            "9".into(),
+        ];
+        full.append(&mut inner);
+        full.push("--".into());
+        full.extend(argv.iter().map(|s| s.to_string()));
+        ("/bin/sh".into(), full)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn probe(&self) -> anyhow::Result<()> {
+        let dir = std::env::temp_dir();
+        let (prog, args) = self.argv(&dir, &dir, &["/bin/true"]);
+        let out = std::process::Command::new(prog).args(args).output()?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(())
     }
 }
 
@@ -112,55 +174,66 @@ impl Sandbox for Bubblewrap {
         true
     }
     fn command(&self, script: &str, workspace: &Path, cwd: &Path) -> Command {
-        let mut c = Command::new(&self.bwrap);
-        c.args(Self::args(workspace, cwd))
-            .arg("--")
-            .arg("/bin/sh")
-            .arg("-c")
-            .arg(script);
+        let (prog, args) = self.argv(workspace, cwd, &["/bin/sh", "-c", script]);
+        let mut c = Command::new(prog);
+        c.args(args);
         c
     }
 }
 
-/// Use bubblewrap on Linux when it's installed; otherwise fall back to [`Unconfined`].
+/// Use bubblewrap on Linux when it works; otherwise fall back to [`Unconfined`].
 ///
 /// bwrap being on PATH isn't enough: Ubuntu's AppArmor rules for user
 /// namespaces, or systemd hardening, can stop it from working. So it is run
-/// once with the real arguments, and Karta only uses it if that run succeeds.
-pub fn detect_sandbox() -> std::sync::Arc<dyn Sandbox> {
+/// once with the real arguments, dropping optional hardening that this
+/// version or kernel doesn't support.
+///
+/// `state_dir` is where the compiled seccomp filter is written.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf]) -> Arc<dyn Sandbox> {
     #[cfg(target_os = "linux")]
     if let Some(bwrap) = which("bwrap") {
-        match probe_bwrap(&bwrap) {
-            Ok(()) => return std::sync::Arc::new(Bubblewrap { bwrap }),
-            Err(e) => tracing::warn!(
-                "bubblewrap found but not usable ({e}); shell commands will need approval"
-            ),
+        let seccomp = match crate::seccomp::write_filter(&state_dir.join("seccomp.bpf")) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::warn!("no seccomp filter: {e:#}");
+                None
+            }
+        };
+        let full = Bubblewrap { bwrap, read_only: read_only.to_vec(), seccomp, disable_userns: true };
+        let candidates = [
+            full.clone(),
+            Bubblewrap { disable_userns: false, ..full.clone() },
+            Bubblewrap { disable_userns: false, seccomp: None, ..full },
+        ];
+        let mut last = String::new();
+        for c in candidates {
+            match c.probe() {
+                Ok(()) => {
+                    if c.seccomp.is_none() {
+                        tracing::warn!("sandbox runs without a seccomp filter: {last}");
+                    }
+                    return Arc::new(c);
+                }
+                Err(e) => last = e.to_string(),
+            }
         }
+        tracing::warn!("bubblewrap found but not usable ({last}); shell commands will need approval");
     }
-    std::sync::Arc::new(Unconfined)
+    Arc::new(Unconfined)
 }
 
-#[cfg(target_os = "linux")]
-fn probe_bwrap(bwrap: &Path) -> anyhow::Result<()> {
-    let dir = std::env::temp_dir();
-    let out = std::process::Command::new(bwrap)
-        .args(Bubblewrap::args(&dir, &dir))
-        .args(["--", "/bin/true"])
-        .output()?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim())
-    }
+pub fn which(bin: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn which(bin: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH")?
-        .to_str()?
-        .split(':')
-        .map(|d| Path::new(d).join(bin))
-        .find(|p| p.is_file())
+/// Chrome or Chromium, preferring builds that work inside the service (a snap doesn't).
+pub fn find_browser() -> Option<PathBuf> {
+    let mac = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"]
+        .iter()
+        .find_map(|b| which(b))
+        .or_else(|| mac.is_file().then_some(mac))
 }
 
 #[cfg(test)]
@@ -168,12 +241,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bwrap_args_bind_only_workspace_rw() {
-        let a = Bubblewrap::args(Path::new("/w"), Path::new("/w/p"));
-        let joined = a.join(" ");
-        assert!(joined.contains("--bind /w /w"));
-        assert!(joined.contains("--chdir /w/p"));
-        assert!(joined.contains("--unshare-all"));
-        assert!(!joined.contains(".karta"));
+    fn bwrap_binds_only_the_workspace_writable() {
+        let b = Bubblewrap {
+            bwrap: "/usr/bin/bwrap".into(),
+            read_only: vec!["/w/skills".into()],
+            seccomp: Some("/s/f.bpf".into()),
+            disable_userns: true,
+        };
+        let a = b.args(Path::new("/w/projects"), Path::new("/w/projects/p")).join(" ");
+        assert_eq!(a.matches("--bind ").count(), 1);
+        assert!(a.contains("--bind /w/projects /w/projects"));
+        assert!(a.contains("--ro-bind-try /w/skills /w/skills"));
+        assert!(a.contains("--chdir /w/projects/p") && a.contains("--unshare-all"));
+        let (prog, argv) = b.argv(Path::new("/w"), Path::new("/w"), &["/bin/true"]);
+        assert_eq!(prog, Path::new("/bin/sh"));
+        assert_eq!(argv[2], "/s/f.bpf");
+        assert_eq!(argv.last().unwrap(), "/bin/true");
+    }
+
+    /// Runs only where bubblewrap works (the Linux CI container, your server).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn sandbox_hides_everything_but_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ws, home) = (dir.path().join("ws"), dir.path().join("home"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("vault.key"), "k").unwrap();
+        let sb = detect_sandbox(&home, &[]);
+        if !sb.isolated() {
+            assert!(std::env::var_os("KARTA_REQUIRE_SANDBOX").is_none(), "bubblewrap must work here");
+            return;
+        }
+        let sh = async |script: String| {
+            let o = run(
+                sb.as_ref(),
+                &script,
+                &ws,
+                &ws.canonicalize().unwrap(),
+                &BTreeMap::new(),
+                Duration::from_secs(20),
+            )
+            .await
+            .unwrap();
+            (
+                o.status.success(),
+                format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+            )
+        };
+        assert!(sh("echo hi > f && cat f".into()).await.0);
+        assert!(ws.join("f").is_file());
+        assert!(!sh(format!("cat {}/vault.key", home.display())).await.0);
+        assert!(!sh("touch /usr/x".into()).await.0);
+        assert!(!sh("ls /root /home/* ".into()).await.0);
+        // seccomp: kernel keyring is refused, ordinary process creation isn't.
+        let (ok, out) = sh("grep Seccomp: /proc/self/status; (echo child) | cat".into()).await;
+        assert!(ok && out.contains("child"), "{out}");
+        assert!(out.contains("Seccomp:\t2"), "{out}");
     }
 }

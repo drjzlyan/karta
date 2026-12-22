@@ -1,0 +1,252 @@
+//! `karta onboard`: one wizard for everything, and `karta doctor`.
+//!
+//! Every step follows the same pattern: detect → show what was found → fix it
+//! (asking first) or explain exactly what to do → check again. Steps can be run
+//! on their own (`karta onboard tailscale`), and `--dry-run` prints system
+//! commands (sudo, tailscale, systemctl) instead of running them.
+
+pub mod doctor;
+pub mod steps;
+pub mod team;
+pub mod ui;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use karta_core::SecretStore;
+use karta_core::config::{KartaConfig, KartaPaths};
+use karta_core::secret::parse_handle;
+use karta_providers::OpenAiCompat;
+use karta_tailscale::{DryRunner, Output, Runner, SystemRunner, Tailscale};
+use karta_vault::FileVault;
+
+/// Wizard steps, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    System,
+    Workspace,
+    Synthetic,
+    Models,
+    Team,
+    Tailscale,
+    Telegram,
+    Link,
+    Verify,
+    Service,
+}
+
+impl Step {
+    pub const ALL: [Step; 10] = [
+        Step::System,
+        Step::Workspace,
+        Step::Synthetic,
+        Step::Models,
+        Step::Team,
+        Step::Tailscale,
+        Step::Telegram,
+        Step::Link,
+        Step::Verify,
+        Step::Service,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Step::System => "system",
+            Step::Workspace => "workspace",
+            Step::Synthetic => "synthetic",
+            Step::Models => "models",
+            Step::Team => "team",
+            Step::Tailscale => "tailscale",
+            Step::Telegram => "telegram",
+            Step::Link => "link",
+            Step::Verify => "verify",
+            Step::Service => "service",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Step::System => "System checks",
+            Step::Workspace => "Home, vault and workspace",
+            Step::Synthetic => "Synthetic API key",
+            Step::Models => "Choose models",
+            Step::Team => "Your agent or team",
+            Step::Tailscale => "Tailscale",
+            Step::Telegram => "Telegram bots",
+            Step::Link => "Link your phone",
+            Step::Verify => "End-to-end test",
+            Step::Service => "Always-on service",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Step> {
+        Step::ALL.into_iter().find(|st| st.name() == s)
+    }
+}
+
+pub struct Onboard {
+    pub paths: KartaPaths,
+    pub cfg: KartaConfig,
+    pub dry_run: bool,
+    pub runner: Arc<dyn Runner>,
+}
+
+impl Onboard {
+    pub fn new(paths: KartaPaths, dry_run: bool) -> anyhow::Result<Self> {
+        let cfg = if paths.config_file().exists() {
+            KartaConfig::load(&paths.config_file())?
+        } else {
+            KartaConfig::default()
+        };
+        let runner: Arc<dyn Runner> = if dry_run { Arc::new(DryRunner) } else { Arc::new(SystemRunner) };
+        Ok(Self { paths, cfg, dry_run, runner })
+    }
+
+    pub fn save(&self) -> anyhow::Result<()> {
+        self.cfg.save(&self.paths.config_file())
+    }
+
+    /// Run a system command (printed instead in dry-run mode); fails if it does.
+    pub async fn sys(&self, program: &str, args: &[&str], timeout: Duration) -> anyhow::Result<Output> {
+        let out = self.sys_try(program, args, timeout).await?;
+        if !out.success {
+            anyhow::bail!("`{program} {}` failed: {}", args.join(" "), out.stderr.trim());
+        }
+        Ok(out)
+    }
+
+    /// Like [`Self::sys`], but the caller handles a non-zero exit.
+    pub async fn sys_try(&self, program: &str, args: &[&str], timeout: Duration) -> anyhow::Result<Output> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        self.runner.run(program, &args, timeout).await
+    }
+
+    /// Read-only commands always run for real, even in dry-run mode.
+    pub async fn probe(&self, program: &str, args: &[&str]) -> Option<Output> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        SystemRunner.run(program, &args, Duration::from_secs(15)).await.ok()
+    }
+
+    /// Tailscale wrapper for read-only queries (always real).
+    pub fn ts_read(&self) -> Tailscale<Arc<dyn Runner>> {
+        Tailscale::with_runner(Arc::new(SystemRunner) as Arc<dyn Runner>)
+    }
+
+    /// Tailscale wrapper for changes (dry-run aware).
+    pub fn ts_write(&self, sudo: bool) -> Tailscale<Arc<dyn Runner>> {
+        let mut t = Tailscale::with_runner(self.runner.clone());
+        t.sudo = sudo;
+        t
+    }
+
+    pub fn vault(&self) -> anyhow::Result<FileVault> {
+        Ok(FileVault::open_in(&self.paths.home, false)?.0)
+    }
+
+    /// A provider using the stored Synthetic key.
+    pub async fn provider(&self) -> anyhow::Result<OpenAiCompat> {
+        let vault = self.vault()?;
+        let name = parse_handle(&self.cfg.provider.api_key).unwrap_or("synthetic");
+        let key = vault
+            .resolve(name, "provider")
+            .await
+            .context("no Synthetic key yet (run `karta onboard synthetic`)")?;
+        Ok(OpenAiCompat::new(
+            self.cfg.provider.kind.clone(),
+            self.cfg.provider.base_url.clone(),
+            key,
+            self.cfg.provider.requests_per_minute,
+        ))
+    }
+
+    pub fn whoami(&self) -> String {
+        std::env::var("SUDO_USER").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "karta".into())
+    }
+}
+
+/// After running with sudo, give files made by root back to the user, or the
+/// service (which runs as that user) could not change them. `projects/` is left
+/// alone: nothing here writes there as root except the setup test page.
+pub fn hand_back(paths: &KartaPaths) {
+    let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n != 0);
+    let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) else { return };
+    let mut roots = vec![paths.home.clone()];
+    if let Ok(cfg) = KartaConfig::load(&paths.config_file()) {
+        let ws = cfg.workspace_dir();
+        give(&ws, uid, gid);
+        give(&ws.join("projects"), uid, gid);
+        give(&ws.join("mcp.toml"), uid, gid);
+        roots.extend(
+            ["agents", "retired-agents", "skills", "memory", "projects/karta-hello"].map(|d| ws.join(d)),
+        );
+    }
+    while let Some(p) = roots.pop() {
+        give(&p, uid, gid);
+        let Ok(dir) = std::fs::read_dir(&p) else { continue };
+        for e in dir.flatten() {
+            // `file_type` doesn't follow links, so this stays inside.
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                roots.push(e.path());
+            } else {
+                give(&e.path(), uid, gid);
+            }
+        }
+    }
+}
+
+/// Change the owner of one root-owned file. Links are not followed, and a file
+/// with a second name elsewhere is left alone.
+fn give(p: &std::path::Path, uid: u32, gid: u32) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(m) = std::fs::symlink_metadata(p) else { return };
+    if m.uid() == 0
+        && (m.is_dir() || m.nlink() == 1)
+        && let Err(e) = std::os::unix::fs::lchown(p, Some(uid), Some(gid))
+    {
+        ui::warn(&format!("could not hand {} back to you: {e}", p.display()));
+    }
+}
+
+/// Run the wizard: every step, or just the named ones.
+pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::Result<()> {
+    let mut ob = Onboard::new(paths, dry_run)?;
+    let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
+    println!(
+        "Karta onboarding{}. You can stop at any time and re-run a single step later with `karta onboard <step>`.",
+        if dry_run {
+            " (dry run: system commands are printed, not run; your answers are still saved to config and vault)"
+        } else {
+            ""
+        }
+    );
+    let total = steps.len();
+    for (i, step) in steps.into_iter().enumerate() {
+        ui::heading(i + 1, total, step.title());
+        let r = match step {
+            Step::System => steps::system::run(&mut ob).await,
+            Step::Workspace => steps::workspace::run(&mut ob).await,
+            Step::Synthetic => steps::synthetic::run(&mut ob).await,
+            Step::Models => steps::models::run(&mut ob).await,
+            Step::Team => steps::team::run(&mut ob).await,
+            Step::Tailscale => steps::tailscale::run(&mut ob).await,
+            Step::Telegram => steps::telegram::run(&mut ob).await,
+            Step::Link => steps::link::run(&mut ob).await,
+            Step::Verify => steps::verify::run(&mut ob).await,
+            Step::Service => steps::service::run(&mut ob).await,
+        };
+        hand_back(&ob.paths);
+        if let Err(e) = r {
+            ui::warn(&format!("{} step failed: {e:#}", step.name()));
+            if !ui::confirm("Continue with the next step?", true)? {
+                anyhow::bail!(
+                    "stopped at step `{}`; re-run with `karta onboard {}`",
+                    step.name(),
+                    step.name()
+                );
+            }
+        }
+    }
+    println!("\nDone. Run `karta doctor` any time to re-check the setup.");
+    Ok(())
+}

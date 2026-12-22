@@ -24,13 +24,8 @@ pub struct KartaPaths {
 impl KartaPaths {
     /// `$KARTA_HOME`, else `~/.karta`.
     pub fn discover() -> Self {
-        let home = std::env::var_os("KARTA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                dirs::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".karta")
-            });
+        let home =
+            std::env::var_os("KARTA_HOME").map(PathBuf::from).unwrap_or_else(|| home_dir().join(".karta"));
         Self { home }
     }
     pub fn at(home: impl Into<PathBuf>) -> Self {
@@ -111,24 +106,109 @@ impl Default for ModelsConfig {
 impl ModelsConfig {
     /// Resolve a role name to a model id; anything not a role is used as-is.
     pub fn resolve(&self, role_or_id: &str) -> String {
-        self.roles
-            .get(role_or_id)
-            .cloned()
-            .unwrap_or_else(|| role_or_id.to_string())
+        self.roles.get(role_or_id).cloned().unwrap_or_else(|| role_or_id.to_string())
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// The gateway serves previews, generated files and the key-entry page. It
+/// listens on localhost only; `tailscale serve` publishes it on the tailnet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayConfig {
+    /// Local address the gateway binds (never a public interface).
+    #[serde(default = "default_listen")]
+    pub listen: String,
+    /// Tailnet HTTPS port that `tailscale serve` maps to `listen`.
+    #[serde(default = "default_public_port")]
+    pub public_port: u16,
+    /// MagicDNS name of this machine (set by `karta onboard`).
+    #[serde(default)]
+    pub public_host: Option<String>,
+    /// Tailscale logins allowed to use the gateway (`user@example.com`).
+    #[serde(default)]
+    pub allowed_logins: Vec<String>,
+    /// Require the `Tailscale-User-Login` header. Only disable for local dev.
+    #[serde(default = "default_true")]
+    pub require_tailscale_identity: bool,
+    /// Tailnet ports handed out to dev-server previews.
+    #[serde(default = "default_preview_ports")]
+    pub preview_ports: (u16, u16),
+}
+
+fn default_listen() -> String {
+    "127.0.0.1:18080".into()
+}
+fn default_public_port() -> u16 {
+    8080
+}
+fn default_true() -> bool {
+    true
+}
+fn default_preview_ports() -> (u16, u16) {
+    (8081, 8099)
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            public_port: default_public_port(),
+            public_host: None,
+            allowed_logins: Vec::new(),
+            require_tailscale_identity: true,
+            preview_ports: default_preview_ports(),
+        }
+    }
+}
+
+impl GatewayConfig {
+    /// Base URL people open: the tailnet URL once onboarded, else the local one.
+    pub fn public_base(&self) -> String {
+        match &self.public_host {
+            Some(h) if !h.is_empty() => format!("https://{h}:{}", self.public_port),
+            _ => format!("http://{}", self.listen),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelegramConfig {
     /// Telegram user ids allowed to talk to the bots. Filled by pairing.
     #[serde(default)]
     pub owners: Vec<u64>,
     #[serde(default = "default_approval_timeout")]
     pub approval_timeout_secs: u64,
+    /// A self-hosted Bot API server instead of api.telegram.org.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+}
+
+impl Default for TelegramConfig {
+    fn default() -> Self {
+        Self { owners: Vec::new(), approval_timeout_secs: default_approval_timeout(), api_url: None }
+    }
 }
 
 fn default_approval_timeout() -> u64 {
     600
+}
+
+/// What Karta does on its own.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationConfig {
+    /// Local time (HH:MM) of the nightly memory consolidation; empty = off.
+    pub sleep_at: String,
+    /// Every this many minutes, agents with a `HEARTBEAT.md` go through it.
+    /// 0 = off (each run uses model calls).
+    pub heartbeat_minutes: u64,
+    /// How often to run the doctor checks and report new problems; 0 = off.
+    pub doctor_hours: u64,
+}
+
+impl Default for AutomationConfig {
+    fn default() -> Self {
+        Self { sleep_at: "03:30".into(), heartbeat_minutes: 0, doctor_hours: 6 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +221,10 @@ pub struct KartaConfig {
     pub models: ModelsConfig,
     #[serde(default)]
     pub telegram: TelegramConfig,
+    #[serde(default)]
+    pub gateway: GatewayConfig,
+    #[serde(default)]
+    pub automation: AutomationConfig,
 }
 
 fn default_workspace() -> String {
@@ -154,14 +238,15 @@ impl Default for KartaConfig {
             provider: ProviderConfig::default(),
             models: ModelsConfig::default(),
             telegram: TelegramConfig::default(),
+            gateway: GatewayConfig::default(),
+            automation: AutomationConfig::default(),
         }
     }
 }
 
 impl KartaConfig {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let raw =
-            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
     }
 
@@ -202,6 +287,12 @@ pub struct AgentFile {
     pub telegram_bot: Option<String>,
     #[serde(default = "default_max_steps")]
     pub max_steps: usize,
+    /// Teammates this agent may hand work to with the `delegate` tool.
+    #[serde(default)]
+    pub delegates_to: Vec<String>,
+    /// Only these skills are shown to the agent (empty = all).
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 fn default_agent_model() -> String {
@@ -220,6 +311,14 @@ pub struct AgentDef {
     pub file: AgentFile,
     pub soul: String,
     pub dir: PathBuf,
+}
+
+impl AgentDef {
+    /// Persist a changed `agent.toml`.
+    pub fn save(&self) -> anyhow::Result<()> {
+        std::fs::write(self.dir.join("agent.toml"), toml::to_string_pretty(&self.file)?)?;
+        Ok(())
+    }
 }
 
 /// Load every `agents/*/agent.toml`, sorted by name.
@@ -244,10 +343,30 @@ pub fn load_agents(agents_dir: &Path) -> anyhow::Result<Vec<AgentDef>> {
     Ok(out)
 }
 
+/// The user's home. Under `sudo` this is the invoking user's home, not root's,
+/// so `sudo karta ...` works on the same config and vault.
+pub fn home_dir() -> PathBuf {
+    if let Ok(user) = std::env::var("SUDO_USER")
+        && user != "root"
+        && let Ok(passwd) = std::fs::read_to_string("/etc/passwd")
+        && let Some(home) = passwd_home(&passwd, &user)
+    {
+        return home;
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn passwd_home(passwd: &str, user: &str) -> Option<PathBuf> {
+    passwd.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 6 && f[0] == user).then(|| PathBuf::from(f[5]))
+    })
+}
+
 pub fn expand_tilde(p: &str) -> PathBuf {
     match p.strip_prefix("~/") {
-        Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
-        None if p == "~" => dirs::home_dir().unwrap_or_default(),
+        Some(rest) => home_dir().join(rest),
+        None if p == "~" => home_dir(),
         None => PathBuf::from(p),
     }
 }
@@ -264,11 +383,15 @@ mod tests {
         cfg.save(&path).unwrap();
         let back = KartaConfig::load(&path).unwrap();
         assert_eq!(back.models.resolve("main"), "syn:large:text");
-        assert_eq!(
-            back.models.resolve("hf:zai-org/GLM-5.3"),
-            "hf:zai-org/GLM-5.3"
-        );
+        assert_eq!(back.models.resolve("hf:zai-org/GLM-5.3"), "hf:zai-org/GLM-5.3");
         assert_eq!(back.provider.api_key, "secret://synthetic");
+    }
+
+    #[test]
+    fn finds_sudo_users_home() {
+        let p = "root:x:0:0:root:/root:/bin/bash\nkim:x:1000:1000:Kim,,,:/home/kim:/bin/bash\n";
+        assert_eq!(passwd_home(p, "kim"), Some(PathBuf::from("/home/kim")));
+        assert_eq!(passwd_home(p, "nobody"), None);
     }
 
     #[test]
@@ -276,11 +399,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = dir.path().join("forge");
         std::fs::create_dir_all(&a).unwrap();
-        std::fs::write(
-            a.join("agent.toml"),
-            "name = \"forge\"\nrole = \"builder\"\n",
-        )
-        .unwrap();
+        std::fs::write(a.join("agent.toml"), "name = \"forge\"\nrole = \"builder\"\n").unwrap();
         std::fs::write(a.join("SOUL.md"), "You build things.").unwrap();
         let agents = load_agents(dir.path()).unwrap();
         assert_eq!(agents.len(), 1);

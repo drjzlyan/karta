@@ -31,10 +31,7 @@ pub struct Owners {
 }
 
 fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl Owners {
@@ -46,11 +43,7 @@ impl Owners {
             .and_then(|s| serde_json::from_str::<OwnersFile>(&s).ok())
             .map(|f| f.owners)
             .unwrap_or_default();
-        Self {
-            state_dir,
-            static_owners: config_owners.iter().copied().collect(),
-            paired: Mutex::new(paired),
-        }
+        Self { state_dir, static_owners: config_owners.iter().copied().collect(), paired: Mutex::new(paired) }
     }
 
     pub async fn is_owner(&self, user: u64) -> bool {
@@ -68,14 +61,8 @@ impl Owners {
         std::fs::create_dir_all(state_dir)?;
         // 6 digits from a random (v4) uuid.
         let n = uuid::Uuid::new_v4().as_u128() % 1_000_000;
-        let code = PairingCode {
-            code: format!("{n:06}"),
-            expires_at: now() + PAIRING_TTL_SECS,
-        };
-        write_private(
-            &state_dir.join("pairing.json"),
-            serde_json::to_string(&code)?.as_bytes(),
-        )?;
+        let code = PairingCode { code: format!("{n:06}"), expires_at: now() + PAIRING_TTL_SECS };
+        write_private(&state_dir.join("pairing.json"), serde_json::to_string(&code)?.as_bytes())?;
         Ok(code)
     }
 
@@ -99,9 +86,7 @@ impl Owners {
         std::fs::create_dir_all(&self.state_dir)?;
         std::fs::write(
             self.state_dir.join("owners.json"),
-            serde_json::to_string_pretty(&OwnersFile {
-                owners: paired.clone(),
-            })?,
+            serde_json::to_string_pretty(&OwnersFile { owners: paired.clone() })?,
         )?;
         Ok(true)
     }

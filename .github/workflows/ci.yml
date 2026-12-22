@@ -1,0 +1,42 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # Fail instead of skipping when the sandbox or browser is missing.
+      KARTA_REQUIRE_SANDBOX: 1
+      KARTA_REQUIRE_BROWSER: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Allow bubblewrap the way `karta onboard` does
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap
+          sudo install -m 644 crates/karta-onboard/src/steps/karta-bwrap.apparmor /etc/apparmor.d/karta-bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/karta-bwrap
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      - run: cargo test --locked --workspace --no-fail-fast

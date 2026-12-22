@@ -1,0 +1,532 @@
+//! The real `karta run` process, talking to a fake Telegram and a fake model.
+
+use std::collections::VecDeque;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+
+const OWNER: i64 = 4242;
+const KEY: &str = "sk-live-do-not-leak";
+
+#[derive(Default)]
+struct World {
+    updates: VecDeque<Value>,
+    next: i64,
+    /// (bot token, text, inline keyboard)
+    sent: Vec<(String, String, Value)>,
+    llm: Vec<Value>,
+}
+type Shared = Arc<Mutex<World>>;
+
+async fn telegram(
+    State(w): State<Shared>,
+    Path((bot, method)): Path<(String, String)>,
+    body: Bytes,
+) -> Json<Value> {
+    let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let token = bot.trim_start_matches("bot").to_string();
+    let result = match method.to_lowercase().as_str() {
+        "getme" => {
+            json!({"id": 1, "is_bot": true, "first_name": "K", "username": "k_bot", "can_join_groups": true,
+            "can_read_all_group_messages": false, "supports_inline_queries": false, "can_connect_to_business": false, "has_main_web_app": false})
+        }
+        "getupdates" => {
+            let offset = v["offset"].as_i64().unwrap_or(0);
+            for _ in 0..10 {
+                let batch: Vec<Value> = {
+                    let mut w = w.lock().unwrap();
+                    w.updates.retain(|u| u["update_id"].as_i64().unwrap() >= offset);
+                    // Everything goes to the lead bot.
+                    if token.starts_with("1:") { w.updates.iter().cloned().collect() } else { vec![] }
+                };
+                if !batch.is_empty() {
+                    return Json(json!({"ok": true, "result": batch}));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            json!([])
+        }
+        "sendmessage" => {
+            let text = v["text"].as_str().unwrap_or_default().to_string();
+            w.lock().unwrap().sent.push((token, text.clone(), v["reply_markup"]["inline_keyboard"].clone()));
+            json!({"message_id": 7, "date": 0, "chat": {"id": OWNER, "type": "private", "first_name": "O"}, "text": text})
+        }
+        _ => json!(true),
+    };
+    Json(json!({"ok": true, "result": result}))
+}
+
+async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
+    w.lock().unwrap().llm.push(req.clone());
+    let msgs = req["messages"].as_array().unwrap();
+    let last = msgs.last().unwrap();
+    let text = last["content"].as_str().unwrap_or_default();
+    let call = |name: &str, args: Value| json!({"content": null, "tool_calls": [{"id": "c1", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]});
+    let say = |t: String| json!({"content": t});
+    let msg = if req["tools"][0]["function"]["name"] == "propose_team" {
+        let member = |name: &str, role: &str, lead: bool, to: Value| {
+            json!({"name": name, "role": role, "lead": lead, "model_role": "main", "tools": ["read_file"],
+                "soul": "You help.", "delegates_to": to})
+        };
+        let members =
+            [member("vega", "lead", true, json!(["scout"])), member("scout", "research", false, json!([]))];
+        call("propose_team", json!({"team_name": "shop", "members": members}))
+    } else if req["tools"][0]["function"]["name"] == "get_weather" {
+        call("get_weather", json!({"city": "Pune"}))
+    } else if last["role"] == "tool" {
+        say(format!("tool said: {text}"))
+    } else if text.contains("write it") {
+        call("write_file", json!({"path": "hello.txt", "content": "hi"}))
+    } else if text.contains("danger") {
+        call("shell", json!({"command": "rm -rf build && echo removed"}))
+    } else if text.contains("need a key") {
+        call("request_secret", json!({"name": "stripe", "reason": "revenue report"}))
+    } else if text.contains("ask scout") {
+        call("delegate", json!({"to": "scout", "task": "look around"}))
+    } else if text.contains("how many") {
+        say(format!("{} user messages", msgs.iter().filter(|m| m["role"] == "user").count()))
+    } else {
+        say(format!("echo: {text}"))
+    };
+    Json(json!({"choices": [{"message": msg}], "usage": {"prompt_tokens": 5, "completion_tokens": 5}}))
+}
+
+struct Env {
+    w: Shared,
+    dir: tempfile::TempDir,
+    gateway: u16,
+    api: String,
+}
+
+impl Env {
+    /// Fake services and empty folders; nothing set up yet.
+    async fn bare() -> Self {
+        let w = Shared::default();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(llm))
+            .route("/v1/models", get(async || Json(json!({"data": [{"id": "hf:a/b"}]}))))
+            .route("/v1/embeddings", post(async || axum::http::StatusCode::BAD_REQUEST))
+            .route(
+                "/v2/quotas",
+                get(async || {
+                    Json(json!({"subscription": {"limit": 135, "requests": 3, "renewsAt": "soon"}}))
+                }),
+            )
+            .route("/{bot}/{method}", any(telegram))
+            .with_state(w.clone());
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await });
+        let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+
+        let dir = tempfile::tempdir().unwrap();
+        Env { w, dir, gateway, api }
+    }
+
+    fn write_config(&self, extra: &str) {
+        let (ws, api, gateway) = (self.dir.path().join("ws"), &self.api, self.gateway);
+        std::fs::create_dir_all(self.home()).unwrap();
+        let text = format!(
+            "workspace = \"{}\"\n[provider]\nkind = \"openai-compatible\"\nbase_url = \"{api}/v1\"\n[telegram]\napi_url = \"{api}\"\n\
+             [gateway]\nlisten = \"127.0.0.1:{gateway}\"\n{extra}",
+            ws.display()
+        );
+        std::fs::write(self.home().join("config.toml"), text).unwrap();
+    }
+
+    async fn new() -> Self {
+        let e = Self::bare().await;
+        let ws = e.dir.path().join("ws");
+        e.cli(&["init", "--workspace", ws.to_str().unwrap()], "").await;
+        for (name, value) in
+            [("synthetic", "sk-model"), ("telegram/main", "1:lead"), ("telegram/scout", "2:scout")]
+        {
+            e.cli(&["secret", "add", name], value).await;
+        }
+        e.write_config("allowed_logins = [\"me@example.com\"]\n[automation]\ndoctor_hours = 0\n");
+        let agents = ws.join("agents");
+        std::fs::write(agents.join("main/agent.toml"), "name = \"main\"\nrole = \"lead\"\nlead = true\ntelegram_bot = \"secret://telegram/main\"\ndelegates_to = [\"scout\"]\n").unwrap();
+        std::fs::create_dir_all(agents.join("scout")).unwrap();
+        std::fs::write(agents.join("scout/agent.toml"), "name = \"scout\"\nrole = \"looks around\"\ntools = [\"read_file\"]\ntelegram_bot = \"secret://telegram/scout\"\n").unwrap();
+        e
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.dir.path().join("home")
+    }
+
+    fn karta(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_karta"));
+        c.env("KARTA_HOME", self.home()).env("RUST_LOG", "info").kill_on_drop(true);
+        c
+    }
+
+    async fn cli(&self, args: &[&str], stdin: &str) -> String {
+        use tokio::io::AsyncWriteExt;
+        let mut c = self
+            .karta()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(stdin.as_bytes()).await.unwrap();
+        let o = c.wait_with_output().await.unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn start(&self) -> Child {
+        let log =
+            std::fs::File::options().create(true).append(true).open(self.dir.path().join("log")).unwrap();
+        self.karta().arg("run").stderr(log).stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+
+    fn push(&self, mut update: Value) {
+        let mut w = self.w.lock().unwrap();
+        w.next += 1;
+        update["update_id"] = json!(w.next);
+        w.updates.push_back(update);
+    }
+
+    fn say(&self, from: i64, text: &str) {
+        self.push(json!({"message": {"message_id": 1, "date": 0, "text": text,
+            "chat": {"id": from, "type": "private", "first_name": "O"}, "from": {"id": from, "is_bot": false, "first_name": "O"}}}));
+    }
+
+    fn press(&self, data: &str) {
+        self.push(json!({"callback_query": {"id": "q", "chat_instance": "x", "data": data, "from": {"id": OWNER, "is_bot": false, "first_name": "O"},
+            "message": {"message_id": 7, "date": 1, "chat": {"id": OWNER, "type": "private", "first_name": "O"}, "text": "t"}}}));
+    }
+
+    /// Wait for a message containing `want`, and take it.
+    async fn expect(&self, want: &str) -> (String, String, Value) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            {
+                let mut w = self.w.lock().unwrap();
+                if let Some(i) = w.sent.iter().position(|(_, t, _)| t.contains(want)) {
+                    return w.sent.remove(i);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        panic!("no message with {want:?}. Sent: {:#?}\nLog:\n{}", self.w.lock().unwrap().sent, self.log());
+    }
+}
+
+async fn stop(mut c: Child) {
+    let pid = c.id().unwrap().to_string();
+    Command::new("kill").args(["-TERM", &pid]).status().await.unwrap();
+    let status =
+        tokio::time::timeout(Duration::from_secs(15), c.wait()).await.expect("stops on SIGTERM").unwrap();
+    assert!(status.success(), "clean exit");
+}
+
+#[tokio::test]
+async fn a_day_in_the_life() {
+    let e = Env::new().await;
+    let code = e.cli(&["pair"], "").await;
+    let code = code.split_whitespace().nth(2).unwrap().to_string();
+    // A task that came due while Karta was off.
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    std::fs::write(
+        e.home().join("state/schedule.json"),
+        json!([{"id": "t1", "agent": "scout", "chat": "local", "prompt": "water plants", "next": "2020-01-01T00:00:00+00:00"}]).to_string(),
+    )
+    .unwrap();
+
+    // Strangers are ignored; the pairing code makes the owner.
+    let karta = e.start();
+    e.say(666, "hello?");
+    e.say(OWNER, &format!("/start {code}"));
+    e.expect("Paired").await;
+    e.say(OWNER, "good morning");
+    e.expect("echo: good morning").await;
+    assert!(!e.w.lock().unwrap().llm.iter().any(|r| r.to_string().contains("hello?")));
+
+    // A task with a tool, in the workspace.
+    e.say(OWNER, "write it");
+    e.expect("tool said: wrote").await;
+    assert_eq!(std::fs::read_to_string(e.dir.path().join("ws/projects/hello.txt")).unwrap(), "hi");
+
+    // A risky command waits for the button. Denied, then approved.
+    for (answer, want) in [("0", "not allowed"), ("1", "removed")] {
+        e.say(OWNER, "do the danger thing");
+        let (_, text, kb) = e.expect("wants to run shell").await;
+        assert!(text.contains("rm -rf build"));
+        let data = kb[0][0]["callback_data"].as_str().unwrap();
+        e.press(&format!("{}{answer}", &data[..data.len() - 1]));
+        e.expect(want).await;
+    }
+
+    // A key: typed on the page, never seen by the model or the chat.
+    e.say(OWNER, "you need a key");
+    let (_, text, _) = e.expect("needs stripe").await;
+    let url = text.split_whitespace().find(|w| w.starts_with("http")).unwrap().to_string();
+    let http = reqwest::Client::new();
+    let post = |login: &'static str| {
+        http.post(&url)
+            .header("Tailscale-User-Login", login)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("value={KEY}&scopes=shell"))
+            .send()
+    };
+    assert_eq!(post("stranger@example.com").await.unwrap().status(), 403);
+    assert_eq!(post("me@example.com").await.unwrap().status(), 200);
+    assert_eq!(post("me@example.com").await.unwrap().status(), 410, "works once");
+    e.expect("secret://stripe saved").await;
+    e.say(OWNER, &format!("by the way it is {KEY}"));
+    e.expect("by the way").await;
+    let everything = {
+        let w = e.w.lock().unwrap();
+        format!("{:?}{:?}{}", w.llm, w.sent, e.log())
+    };
+    assert!(!everything.contains(KEY));
+    let vault = std::fs::read(e.home().join("vault.enc")).unwrap();
+    assert!(!String::from_utf8_lossy(&vault).contains(KEY));
+
+    // Teammates and commands.
+    e.say(OWNER, "ask scout");
+    e.expect("scout replied").await;
+    for (cmd, want) in [
+        ("/team", "• scout"),
+        ("/status", "3 of 135"),
+        ("/secrets", "stripe (for shell)"),
+        ("/skills", "browser"),
+        ("/help", "/stop"),
+        ("/stop", "Nothing is running"),
+    ] {
+        e.say(OWNER, cmd);
+        e.expect(want).await;
+    }
+    stop(karta).await;
+
+    // After a restart: the conversation continues, the missed task runs (via scout's own bot).
+    let karta = e.start();
+    e.say(OWNER, "how many");
+    let (_, text, _) = e.expect("user messages").await;
+    let n: u32 = text.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(n > 5, "{text}");
+    e.say(OWNER, "/reset");
+    e.expect("Conversation cleared").await;
+    e.say(OWNER, "how many");
+    e.expect("1 user messages").await;
+    stop(karta).await;
+
+    let audit = std::fs::read_to_string(e.home().join("state/audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"allowed\":false")
+            && audit.contains("\"allowed\":true")
+            && audit.contains("rm -rf build")
+    );
+    assert!(std::fs::read_to_string(e.home().join("state/turns.jsonl")).unwrap().lines().count() > 5);
+}
+
+#[tokio::test]
+async fn missed_scheduled_tasks_reach_the_owner() {
+    let e = Env::new().await;
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    std::fs::write(
+        e.home().join("config.toml"),
+        cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]")),
+    )
+    .unwrap();
+    std::fs::write(
+        e.home().join("state/schedule.json"),
+        json!([{"id": "t1", "agent": "scout", "chat": "local", "prompt": "water plants", "next": "2020-01-01T00:00:00+00:00"}]).to_string(),
+    )
+    .unwrap();
+    let karta = e.start();
+    let (bot, _, _) = e.expect("water plants").await;
+    assert_eq!(bot, "2:scout", "from the member's own bot");
+    stop(karta).await;
+    assert_eq!(std::fs::read_to_string(e.home().join("state/schedule.json")).unwrap().trim(), "[]");
+}
+
+const FAKE_SUDO: &str = r#"#!/bin/sh
+case "$1" in -n|-v) exit 0;; esac
+echo "$@" >> "$STUBS/sudo.log"
+case "$1" in tailscale|systemctl) exec "$@";; esac
+"#;
+const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
+case "$1" in
+  is-active) test -f "$STUBS/active";;
+  start|restart) touch "$STUBS/active";;
+  stop) rm -f "$STUBS/active";;
+esac
+"#;
+/// Port 8080 already serves something else, as on a machine set up by hand.
+const FAKE_TAILSCALE: &str = r#"#!/bin/sh
+host=box.tail1234.ts.net
+case "$*" in
+  version) echo 1.90.6;;
+  "status --json") echo '{"BackendState":"Running","Self":{"DNSName":"box.tail1234.ts.net."},"CurrentTailnet":{"MagicDNSEnabled":true},"CertDomains":["box.tail1234.ts.net"]}';;
+  "serve status --json")
+    target=$(cat "$STUBS/target" 2>/dev/null || echo http://127.0.0.1:8080)
+    echo "{\"TCP\":{\"8080\":{\"HTTPS\":true}},\"Web\":{\"$host:8080\":{\"Handlers\":{\"/\":{\"Proxy\":\"$target\"}}}}}";;
+  "serve --bg --https=8080 "*) echo "$4" > "$STUBS/target";;
+  "set --operator="*) ;;
+  *) echo "unexpected: $*" >&2; exit 1;;
+esac
+"#;
+
+/// Without colors and cursor movements.
+fn plain(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(if c == '\r' { '\n' } else { c });
+        } else if chars.next() == Some('[') {
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The question the wizard is waiting on, if any.
+fn open_question(screen: &str) -> Option<String> {
+    let last = screen.lines().map(str::trim).rfind(|l| l.starts_with("? ") || l.starts_with('✔'))?;
+    last.strip_prefix("? ").map(String::from)
+}
+
+#[tokio::test]
+async fn onboarding_from_nothing_to_a_working_team() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::bare().await;
+    e.write_config("");
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL), ("tailscale", FAKE_TAILSCALE)] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.arg("onboard").env("KARTA_HOME", e.home()).env("PATH", &path).env("STUBS", &bin).env("TERM", "xterm");
+    let term = rexpect::process::PtyProcess::new(cmd).unwrap();
+    let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = output.clone();
+    std::thread::spawn(move || {
+        let mut b = [0; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
+            sink.lock().unwrap().extend_from_slice(&b[..n]);
+        }
+    });
+    let mut press = move |keys: &str| std::io::Write::write_all(&mut keyboard, keys.as_bytes()).unwrap();
+
+    const DOWN: &str = "\x1b[B";
+    // Question → keys. Everything else gets Enter, the default.
+    let answers = [
+        ("Synthetic API key", "sk-model"),
+        ("One agent, or a team?", DOWN),
+        ("What will this team do", "run my shop"),
+        ("port 8080 is already used", DOWN),
+        ("Token for Vega", "1:lead"),
+        ("Token for Scout", "2:scout"),
+        ("Seal the vault key", "n"),
+        ("Install Google Chrome", "n"),
+    ];
+    let http = reqwest::Client::new();
+    let post = async |url: &str, body: &'static str| {
+        let path = url.split_once(".ts.net").unwrap().1.split_once('/').unwrap().1.to_string();
+        let r = http
+            .post(format!("http://127.0.0.1:{}/{path}", e.gateway))
+            .header("Tailscale-User-Login", "me@example.com")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body);
+        assert_eq!(r.send().await.unwrap().status(), 200, "{url}");
+    };
+    let (mut all, mut answered) = (String::new(), 0);
+    let (mut paired, mut linked) = (false, false);
+    let start = Instant::now();
+    while !plain(&all).contains("Done. Run `karta doctor`") {
+        assert!(start.elapsed() < Duration::from_secs(90), "stuck. Screen:\n{}", plain(&all));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        if now != all {
+            all = now; // still printing
+            continue;
+        }
+        let screen = plain(&all);
+        assert!(!screen.contains("step failed"), "{screen}");
+        // What the owner does on the phone.
+        let after = |mark: &str| {
+            screen.split(mark).nth(1).map(|r| r.split_whitespace().next().unwrap_or_default().to_string())
+        };
+        if !paired && let Some(code) = after("t.me/k_bot?start=") {
+            paired = true;
+            e.say(OWNER, &format!("/start {code}"));
+        }
+        if !linked && let Some(rest) = after("https://box.tail1234.ts.net:8080/link/") {
+            linked = true;
+            post(&format!("https://box.tail1234.ts.net:8080/link/{rest}"), "").await;
+        }
+        let taps: Vec<_> = {
+            let mut w = e.w.lock().unwrap();
+            w.sent.extract_if(.., |(_, t, _)| t.contains("tap")).collect()
+        };
+        for (_, text, kb) in taps {
+            match kb[0][0]["url"].as_str() {
+                Some(url) => post(url, "value=anything").await,
+                None => e.press(kb[0][0]["callback_data"].as_str().unwrap_or_else(|| panic!("{text}"))),
+            }
+        }
+        if let Some(q) = open_question(&plain(&all[answered..])) {
+            let keys = answers.iter().find(|(k, _)| q.contains(k)).map(|(_, a)| *a).unwrap_or_default();
+            answered = all.len();
+            press(keys);
+            // A confirm question takes its answer from the single key.
+            if keys != "n" {
+                press("\r");
+            }
+        }
+    }
+    let screen = plain(&all);
+    for want in [
+        "key works",
+        "main = syn:large:text: tool call ✓",
+        "wrote 2 agent(s)",
+        "port 8080 now points at Karta",
+        "buttons work",
+        "linked me@example.com",
+        "key page works end to end",
+    ] {
+        assert!(screen.contains(want), "no {want:?} in:\n{screen}");
+    }
+    assert!(!screen.contains("sk-model") && !screen.contains("1:lead"), "typed secrets are not echoed");
+    if cfg!(target_os = "linux") {
+        assert!(screen.contains("karta is running and will start on boot"), "{screen}");
+        let sudo = std::fs::read_to_string(bin.join("sudo.log")).unwrap();
+        assert!(
+            sudo.contains("tailscale set --operator=") && sudo.contains("systemctl restart karta"),
+            "{sudo}"
+        );
+    }
+
+    // The result works.
+    let karta = e.start();
+    e.say(OWNER, "ask scout");
+    e.expect("scout replied").await;
+    stop(karta).await;
+}

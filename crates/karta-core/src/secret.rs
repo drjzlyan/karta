@@ -27,8 +27,7 @@ impl SecretMeta {
 pub trait SecretStore: Send + Sync {
     /// Resolve a secret for use by `scope`. Errors if missing or out of scope.
     async fn resolve(&self, name: &str, scope: &str) -> anyhow::Result<SecretString>;
-    async fn put(&self, name: &str, value: SecretString, scopes: Vec<String>)
-    -> anyhow::Result<()>;
+    async fn put(&self, name: &str, value: SecretString, scopes: Vec<String>) -> anyhow::Result<()>;
     async fn list(&self) -> anyhow::Result<Vec<SecretMeta>>;
     async fn remove(&self, name: &str) -> anyhow::Result<bool>;
     /// All values currently stored, for redaction only.
@@ -66,10 +65,7 @@ mod tests {
         assert_eq!(parse_handle("secret://github"), Some("github"));
         assert_eq!(parse_handle("secret://"), None);
         assert_eq!(parse_handle("github"), None);
-        let s = vec![
-            SecretString::from("sk-abcdef123".to_string()),
-            SecretString::from("abc".to_string()),
-        ];
+        let s = vec![SecretString::from("sk-abcdef123".to_string()), SecretString::from("abc".to_string())];
         assert_eq!(redact("token=sk-abcdef123 abc", &s), "token=[REDACTED] abc");
     }
 

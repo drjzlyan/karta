@@ -1,0 +1,79 @@
+# Push a tag like v0.2.0 to release. Tags with a dash (v0.2.0-rc.1) become
+# pre-releases and don't touch Homebrew.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: check
+    strategy:
+      matrix:
+        include:
+          # The oldest Ubuntu here decides which systems the binary runs on.
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+          - { target: x86_64-apple-darwin, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must match the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "Cargo.toml says $version"; exit 1; }
+      - run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - run: cargo build --locked --release -p karta-cli --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          cp target/${{ matrix.target }}/release/karta README.md LICENSE packaging/
+          name=karta-${{ matrix.target }}.tar.gz
+          tar -C packaging -czf "$name" karta README.md LICENSE
+          shasum -a 256 "$name" > "$name.sha256"
+      - name: The packaged program starts
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: ./packaging/karta --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: karta-*.tar.gz*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: packaging/formula.sh "${GITHUB_REF_NAME#v}" dist > dist/karta.rb
+      - name: Create the release
+        run: |
+          pre=""; case "$GITHUB_REF_NAME" in *-*) pre=--prerelease;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "Karta $GITHUB_REF_NAME" --generate-notes $pre
+      - name: Update the Homebrew tap
+        if: env.TAP_TOKEN != '' && !contains(github.ref_name, '-')
+        run: |
+          git clone --depth 1 "https://x-access-token:$TAP_TOKEN@github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap" tap
+          mkdir -p tap/Formula && cp dist/karta.rb tap/Formula/karta.rb
+          cd tap && git add Formula/karta.rb
+          git -c user.name=karta-release -c user.email=karta-release@users.noreply.github.com commit -m "karta ${GITHUB_REF_NAME#v}"
+          git push

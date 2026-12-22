@@ -1,4 +1,8 @@
 //! Telegram: one long-polling dispatcher per member bot, all in one process.
+//!
+//! A bot can only message someone who has pressed Start on it. If a member's
+//! own bot can't reach the owner, approvals and notices go through the lead
+//! bot instead (the `fallback`), so nothing is lost.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,8 +10,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use karta_core::Agent;
 use karta_core::guard::{Action, ApprovalBroker, Approver};
+use karta_core::notify::{Button, Notice, Notifier, Origin};
+use teloxide::net::Download;
 use teloxide::prelude::*;
-use teloxide::types::{ChatAction, InlineKeyboardButton, InlineKeyboardMarkup};
+use teloxide::types::{
+    ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions,
+};
 use tracing::{error, info, warn};
 
 use crate::Owners;
@@ -15,6 +23,23 @@ use crate::Owners;
 type HandlerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const TG_LIMIT: usize = 4000;
+const CAPTION_LIMIT: usize = 1000;
+
+/// A bot client for this token, on the configured Bot API server.
+pub fn make_bot(token: &str, cfg: &karta_core::config::TelegramConfig) -> Bot {
+    let bot = Bot::new(token);
+    match cfg.api_url.as_deref().and_then(|u| url::Url::parse(u).ok()) {
+        Some(u) => bot.set_api_url(u),
+        None => bot,
+    }
+}
+
+/// Answers slash commands the bot itself doesn't know (`/team`, `/model`, ...).
+#[async_trait]
+pub trait CommandHandler: Send + Sync {
+    /// `None` = not a command; the text goes to the agent.
+    async fn command(&self, origin: &Origin, name: &str, args: &str) -> Option<Notice>;
+}
 
 /// Shared state for one member bot.
 #[derive(Clone)]
@@ -22,11 +47,168 @@ pub struct BotCtx {
     pub agent: Arc<Agent>,
     pub owners: Arc<Owners>,
     pub broker: ApprovalBroker,
+    pub commands: Arc<dyn CommandHandler>,
+    /// Where files sent to the bot are saved (inside the workspace).
+    pub inbox: std::path::PathBuf,
+    turns: Turns,
 }
 
-/// Sends approval requests to every owner through a member's bot.
+/// Running turns per chat, so `/stop` can cancel them.
+type Turns = Arc<std::sync::Mutex<Vec<(ChatId, tokio::task::AbortHandle)>>>;
+
+impl BotCtx {
+    pub fn new(
+        agent: Arc<Agent>,
+        owners: Arc<Owners>,
+        broker: ApprovalBroker,
+        commands: Arc<dyn CommandHandler>,
+        inbox: std::path::PathBuf,
+    ) -> Self {
+        Self { agent, owners, broker, commands, inbox, turns: Turns::default() }
+    }
+
+    fn stop_turns(&self, chat: ChatId) -> usize {
+        let mut turns = self.turns.lock().expect("lock");
+        let mut n = 0;
+        turns.retain(|(c, h)| {
+            if *c == chat && !h.is_finished() {
+                h.abort();
+                n += 1;
+            }
+            *c != chat && !h.is_finished()
+        });
+        n
+    }
+}
+
+fn no_preview() -> LinkPreviewOptions {
+    LinkPreviewOptions {
+        is_disabled: true,
+        url: None,
+        prefer_small_media: false,
+        prefer_large_media: false,
+        show_above_text: false,
+    }
+}
+
+/// Telegram refuses URL buttons that point at localhost.
+fn telegram_accepts_url(url: &str) -> bool {
+    match url::Url::parse(url) {
+        Ok(u) => {
+            matches!(u.scheme(), "http" | "https")
+                && !matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "::1") | None)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Build the keyboard; URL buttons Telegram would reject are moved into the text.
+fn keyboard(rows: &[Vec<Button>], text: &mut String) -> Option<InlineKeyboardMarkup> {
+    let mut out: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+    for row in rows {
+        let mut r = Vec::new();
+        for b in row {
+            match b {
+                Button::Callback { label, data } => {
+                    r.push(InlineKeyboardButton::callback(label.clone(), data.clone()))
+                }
+                Button::Url { label, url } if telegram_accepts_url(url) => {
+                    if let Ok(u) = url::Url::parse(url) {
+                        r.push(InlineKeyboardButton::url(label.clone(), u));
+                    }
+                }
+                Button::Url { label, url } => text.push_str(&format!("\n{label}: {url}")),
+            }
+        }
+        if !r.is_empty() {
+            out.push(r);
+        }
+    }
+    (!out.is_empty()).then(|| InlineKeyboardMarkup::new(out))
+}
+
+/// Telegram caps messages at 4096 characters. Never hide a cut from the person
+/// approving it.
+fn shorten(s: &str, max: usize) -> String {
+    let total = s.chars().count();
+    if total <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max - 500).collect();
+    let tail: String = s.chars().skip(total - 500).collect();
+    format!("{head}\n\n⚠️ …[{} characters NOT shown here]…\n\n{tail}", total - max)
+}
+
+async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<()> {
+    let mut text = n.text.clone();
+    let kb = keyboard(&n.buttons, &mut text);
+    if let Some(photo) = &n.photo {
+        let mut caption = text.clone();
+        if caption.len() > CAPTION_LIMIT {
+            let mut cut = CAPTION_LIMIT;
+            while !caption.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            caption.truncate(cut);
+        }
+        let mut req =
+            bot.send_photo(chat, InputFile::memory(photo.clone()).file_name("preview.png")).caption(caption);
+        if let Some(kb) = kb.clone() {
+            req = req.reply_markup(kb);
+        }
+        if req.await.is_ok() {
+            return Ok(());
+        }
+        // Photo failed (size, format): fall through to a plain message.
+    }
+    let mut req = bot.send_message(chat, shorten(&text, TG_LIMIT)).link_preview_options(no_preview());
+    if let Some(kb) = kb {
+        req = req.reply_markup(kb);
+    }
+    req.await?;
+    Ok(())
+}
+
+/// Posts tool notices into the origin chat via the member's bot, falling back
+/// to the lead bot if the member's bot can't reach that chat.
+pub struct TelegramNotifier {
+    pub bot: Bot,
+    pub fallback: Option<Bot>,
+}
+
+impl TelegramNotifier {
+    /// Deliver a text of any length (used for turns nobody is waiting on).
+    pub async fn deliver(&self, origin: &Origin, text: &str) -> anyhow::Result<()> {
+        for part in split_message(text, TG_LIMIT - 40) {
+            self.notify(origin, Notice { text: part, ..Default::default() }).await?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Notifier for TelegramNotifier {
+    async fn notify(&self, origin: &Origin, n: Notice) -> anyhow::Result<()> {
+        let chat = ChatId(origin.chat.parse::<i64>()?);
+        match send_notice(&self.bot, chat, &n).await {
+            Ok(()) => Ok(()),
+            Err(e) => match &self.fallback {
+                Some(lead) => {
+                    warn!("member bot couldn't reach chat ({e}); using lead bot");
+                    let mut n = n;
+                    n.text = format!("[{}] {}", origin.agent, n.text);
+                    send_notice(lead, chat, &n).await
+                }
+                None => Err(e),
+            },
+        }
+    }
+}
+
+/// Sends approval requests to every owner through a member's bot (or the lead's).
 pub struct TelegramApprover {
     pub bot: Bot,
+    pub fallback: Option<Bot>,
     pub owners: Arc<Owners>,
 }
 
@@ -37,25 +219,33 @@ impl Approver for TelegramApprover {
         if owners.is_empty() {
             anyhow::bail!("no paired owner to ask (run `karta pair`)");
         }
-        let text = format!(
-            "🔐 {} wants to run {}:\n\n{}\n\nAllow?",
-            action.agent, action.tool, action.summary
-        );
-        let kb = InlineKeyboardMarkup::new(vec![vec![
-            InlineKeyboardButton::callback("✅ Approve", format!("ap:{id}:1")),
-            InlineKeyboardButton::callback("❌ Deny", format!("ap:{id}:0")),
-        ]]);
+        let notice = Notice {
+            text: format!(
+                "🔐 {} wants to run {}:\n\n{}\n\nAllow?",
+                action.agent,
+                action.tool,
+                shorten(&action.summary, 3_000)
+            ),
+            buttons: vec![vec![
+                Button::Callback { label: "✅ Approve".into(), data: format!("ap:{id}:1") },
+                Button::Callback { label: "❌ Deny".into(), data: format!("ap:{id}:0") },
+            ]],
+            photo: None,
+        };
         let mut sent = false;
         for o in owners {
-            match self
-                .bot
-                .send_message(ChatId(o as i64), &text)
-                .reply_markup(kb.clone())
-                .await
-            {
-                Ok(_) => sent = true,
-                Err(e) => warn!("approval message to {o} failed: {e}"),
-            }
+            let chat = ChatId(o as i64);
+            let ok = match send_notice(&self.bot, chat, &notice).await {
+                Ok(()) => true,
+                Err(e) => match &self.fallback {
+                    Some(lead) => {
+                        warn!("approval via member bot failed ({e}); using lead bot");
+                        send_notice(lead, chat, &notice).await.is_ok()
+                    }
+                    None => false,
+                },
+            };
+            sent |= ok;
         }
         if !sent {
             anyhow::bail!("could not reach any owner on Telegram");
@@ -64,7 +254,6 @@ impl Approver for TelegramApprover {
     }
 }
 
-/// Run one member bot until the process stops.
 /// Why a bot stopped.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BotExit {
@@ -98,12 +287,12 @@ pub async fn run_bot(bot: Bot, ctx: BotCtx) -> BotExit {
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(on_message))
         .branch(Update::filter_callback_query().endpoint(on_callback));
-    Dispatcher::builder(bot, handler)
-        .dependencies(dptree::deps![ctx])
-        .build()
-        .dispatch()
-        .await;
+    Dispatcher::builder(bot, handler).dependencies(dptree::deps![ctx]).build().dispatch().await;
     BotExit::Stopped
+}
+
+fn origin_for(ctx: &BotCtx, chat: ChatId) -> Origin {
+    Origin::new("telegram", ctx.agent.spec.name.clone(), chat.0.to_string())
 }
 
 async fn on_message(bot: Bot, msg: Message, ctx: BotCtx) -> HandlerResult {
@@ -113,79 +302,128 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx) -> HandlerResult {
     let uid = user.id.0;
     let text = msg.text().unwrap_or_default().trim().to_string();
 
-    if !ctx.owners.is_owner(uid).await {
-        if let Some(code) = text.strip_prefix("/start ")
-            && ctx.owners.try_pair(uid, code).await.unwrap_or(false)
-        {
-            info!(user = uid, "paired new owner");
-            bot.send_message(
-                msg.chat.id,
-                format!("Paired ✅ I'm {}. Send me a task.", ctx.agent.spec.name),
-            )
-            .await?;
-            return Ok(());
-        }
-        warn!(user = uid, "ignoring message from non-owner");
-        return Ok(());
-    }
-
-    if text.is_empty() {
-        bot.send_message(msg.chat.id, "I can only read text for now.")
-            .await?;
-        return Ok(());
-    }
-
-    let conv = format!("tg:{}", msg.chat.id.0);
-    match text.split_whitespace().next().unwrap_or("") {
-        "/start" => {
-            bot.send_message(
-                msg.chat.id,
-                format!(
-                    "Hi, I'm {} ({}). Send me a task.",
-                    ctx.agent.spec.name, ctx.agent.spec.role
-                ),
-            )
-            .await?;
-            return Ok(());
-        }
-        "/reset" => {
-            ctx.agent.reset(&conv).await;
-            bot.send_message(msg.chat.id, "Conversation cleared.")
+    // `/start <code>` pairs; it also works for an owner pressing Start on
+    // another member's bot through a deep link (`t.me/<bot>?start=<code>`).
+    if let Some(code) = text.strip_prefix("/start ") {
+        if ctx.owners.is_owner(uid).await {
+            bot.send_message(msg.chat.id, format!("Hi again, I'm {}. Send me a task.", ctx.agent.spec.name))
                 .await?;
             return Ok(());
         }
-        "/status" => {
-            let s = &ctx.agent.spec;
-            bot.send_message(
-                msg.chat.id,
-                format!(
-                    "{} — {}\nmodel: {}\ntools: {}",
-                    s.name,
-                    s.role,
-                    s.model,
-                    ctx.agent.tool_names().join(", ")
-                ),
-            )
-            .await?;
+        if ctx.owners.try_pair(uid, code).await.unwrap_or(false) {
+            info!(user = uid, "paired new owner");
+            bot.send_message(msg.chat.id, format!("Paired ✅ I'm {}. Send me a task.", ctx.agent.spec.name))
+                .await?;
             return Ok(());
         }
-        _ => {}
+    }
+    if !ctx.owners.is_owner(uid).await {
+        warn!(user = uid, "ignoring message from non-owner");
+        return Ok(());
+    }
+    let mut text = text;
+    match save_attachment(&bot, &msg, &ctx.inbox).await {
+        Ok(None) => {}
+        Ok(Some(name)) => {
+            let caption = msg.caption().unwrap_or("(no caption)");
+            text = format!("[The owner sent a file, saved in the workspace as inbox/{name}]\n{caption}");
+        }
+        Err(e) => {
+            bot.send_message(msg.chat.id, format!("I couldn't save that file: {e}")).await?;
+            return Ok(());
+        }
+    }
+    if text.is_empty() {
+        bot.send_message(msg.chat.id, "I can read text, photos and documents.").await?;
+        return Ok(());
     }
 
-    // Run the turn in the background so this bot keeps handling updates
-    // (e.g. approval button presses needed by this very turn).
-    let chat = msg.chat.id;
-    tokio::spawn(async move {
-        let typing = {
+    let origin = origin_for(&ctx, msg.chat.id);
+    if let Some(rest) = text.strip_prefix('/') {
+        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        // In groups Telegram sends `/status@my_bot`.
+        let name = name.split('@').next().unwrap_or(name);
+        let reply = match name {
+            "start" => Some(Notice {
+                text: format!("Hi, I'm {} ({}). Send me a task.", ctx.agent.spec.name, ctx.agent.spec.role),
+                ..Default::default()
+            }),
+            "stop" => {
+                let n = ctx.stop_turns(msg.chat.id);
+                let text = if n == 0 { "Nothing is running." } else { "Stopped." };
+                Some(Notice { text: text.into(), ..Default::default() })
+            }
+            "reset" => {
+                ctx.stop_turns(msg.chat.id);
+                ctx.agent.reset(&origin).await;
+                Some(Notice { text: "Conversation cleared.".into(), ..Default::default() })
+            }
+            "task" if !args.trim().is_empty() => {
+                spawn_turn(bot, ctx, origin, args.trim().to_string());
+                return Ok(());
+            }
+            _ => ctx.commands.command(&origin, name, args.trim()).await,
+        };
+        if let Some(n) = reply {
+            if let Err(e) = send_notice(&bot, msg.chat.id, &n).await {
+                error!("command reply failed: {e}");
+            }
+            return Ok(());
+        }
+    }
+    spawn_turn(bot, ctx, origin, text);
+    Ok(())
+}
+
+/// Save a photo or document into the inbox; returns its file name.
+async fn save_attachment(
+    bot: &Bot,
+    msg: &Message,
+    inbox: &std::path::Path,
+) -> anyhow::Result<Option<String>> {
+    let (id, name) = if let Some(d) = msg.document() {
+        (d.file.id.clone(), d.file_name.clone().unwrap_or_else(|| "file".into()))
+    } else if let Some(p) = msg.photo().and_then(|p| p.last()) {
+        (p.file.id.clone(), "photo.jpg".into())
+    } else {
+        return Ok(None);
+    };
+    let name = inbox_name(&name);
+    tokio::fs::create_dir_all(inbox).await?;
+    let file = bot.get_file(id).await?;
+    // The inbox is inside the agents' workspace: `create_new` won't follow a
+    // symlink someone left there.
+    let mut dst = tokio::fs::OpenOptions::new().write(true).create_new(true).open(inbox.join(&name)).await?;
+    bot.download_file(&file.path, &mut dst).await?;
+    Ok(Some(name))
+}
+
+fn inbox_name(original: &str) -> String {
+    let clean: String = original
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let clean = clean.trim_start_matches('.');
+    let tail: String = clean.chars().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("{}-{tail}", &uuid::Uuid::new_v4().simple().to_string()[..6])
+}
+
+/// Run a turn in the background so this bot keeps handling updates (e.g. the
+/// approval button press that this very turn may be waiting for).
+fn spawn_turn(bot: Bot, ctx: BotCtx, origin: Origin, text: String) {
+    let chat = ChatId(origin.chat.parse::<i64>().unwrap_or_default());
+    let turns = ctx.turns.clone();
+    let task = tokio::spawn(async move {
+        let _typing = {
             let bot = bot.clone();
-            tokio::spawn(async move {
+            AbortOnDrop(tokio::spawn(async move {
                 loop {
                     let _ = bot.send_chat_action(chat, ChatAction::Typing).await;
                     tokio::time::sleep(Duration::from_secs(4)).await;
                 }
-            })
+            }))
         };
-        let reply = match ctx.agent.handle(&conv, &text).await {
+        let reply = match ctx.agent.handle(&origin, &text).await {
             Ok(r) if r.trim().is_empty() => "(done)".to_string(),
             Ok(r) => r,
             Err(e) => {
@@ -194,25 +432,40 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx) -> HandlerResult {
                 format!("⚠️ Something went wrong: {e}")
             }
         };
-        typing.abort();
-        for part in split_message(&reply, TG_LIMIT) {
-            if let Err(e) = bot.send_message(chat, part).await {
-                error!("sending reply failed: {e}");
-            }
-        }
+        send_text(&bot, chat, &reply).await;
     });
-    Ok(())
+    let mut turns = turns.lock().expect("lock");
+    turns.retain(|(_, h)| !h.is_finished());
+    turns.push((chat, task.abort_handle()));
+}
+
+/// Stops the "typing…" indicator however the turn ends, `/stop` included.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Send a reply of any length.
+pub async fn send_text(bot: &Bot, chat: ChatId, text: &str) {
+    for part in split_message(text, TG_LIMIT) {
+        if let Err(e) = bot.send_message(chat, part).link_preview_options(no_preview()).await {
+            error!("sending reply failed: {e}");
+        }
+    }
 }
 
 async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
     let uid = q.from.id.0;
     let data = q.data.clone().unwrap_or_default();
     if !ctx.owners.is_owner(uid).await {
-        bot.answer_callback_query(q.id.clone())
-            .text("Not allowed")
-            .await?;
+        bot.answer_callback_query(q.id.clone()).text("Not allowed").await?;
         return Ok(());
     }
+    let chat = q.message.as_ref().map(|m| m.chat().id);
+
     if let Some(rest) = data.strip_prefix("ap:") {
         let mut it = rest.rsplitn(2, ':');
         let (ans, id) = (it.next().unwrap_or("0"), it.next().unwrap_or(""));
@@ -227,6 +480,30 @@ async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
         if let Some(m) = &q.message {
             let _ = bot.edit_message_reply_markup(m.chat().id, m.id()).await;
             let _ = bot.send_message(m.chat().id, note).await;
+        }
+    } else if let Some(rest) = data.strip_prefix("pv:") {
+        // Preview feedback becomes a new user turn, never a blocked tool call.
+        let mut it = rest.rsplitn(2, ':');
+        let (action, id) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+        bot.answer_callback_query(q.id.clone()).await?;
+        let Some(chat) = chat else { return Ok(()) };
+        match action {
+            "ok" => spawn_turn(
+                bot,
+                ctx.clone(),
+                origin_for(&ctx, chat),
+                format!("[Owner pressed \"Looks good\" on preview {id}.]"),
+            ),
+            "stop" => spawn_turn(
+                bot,
+                ctx.clone(),
+                origin_for(&ctx, chat),
+                format!("[Owner pressed \"Stop\" on preview {id}. Stop it with stop_preview.]"),
+            ),
+            "chg" => {
+                bot.send_message(chat, format!("What should change in {id}? Reply with your notes.")).await?;
+            }
+            _ => {}
         }
     } else {
         bot.answer_callback_query(q.id.clone()).await?;
@@ -274,5 +551,30 @@ mod tests {
         assert!(parts.iter().all(|p| p.len() <= 12), "{parts:?}");
         assert_eq!(parts.concat(), s);
         assert_eq!(split_message("hi", 10), vec!["hi"]);
+    }
+
+    #[test]
+    fn long_approvals_show_that_something_is_missing() {
+        let cmd = format!("{}; rm -rf /", "a".repeat(9_000));
+        let s = shorten(&cmd, 3_000);
+        assert!(s.contains("NOT shown") && s.ends_with("rm -rf /") && s.chars().count() < 3_200);
+    }
+
+    #[test]
+    fn inbox_names_cannot_escape() {
+        let n = inbox_name("../../etc/pass wd");
+        assert!(!n.contains('/') && !n.contains(' ') && !n.starts_with('.'), "{n}");
+    }
+
+    #[test]
+    fn localhost_urls_move_into_text() {
+        let mut text = "Preview ready".to_string();
+        let rows = vec![vec![
+            Button::Url { label: "Open".into(), url: "http://127.0.0.1:3000/".into() },
+            Button::Url { label: "Tailnet".into(), url: "https://box.tail1.ts.net:8081/".into() },
+        ]];
+        let kb = keyboard(&rows, &mut text).unwrap();
+        assert!(text.contains("Open: http://127.0.0.1:3000/"));
+        assert_eq!(kb.inline_keyboard[0].len(), 1);
     }
 }

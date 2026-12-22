@@ -129,3 +129,14 @@
 
 ## Open questions
 - None blocking.
+
+## Status
+Phases 1 to 6 are built. Where the code differs from the plan above:
+- Vectors are compared in Rust instead of `sqlite-vec`: loading that extension needs `unsafe`, which the workspace forbids, and a personal memory is small enough.
+- No local `fastembed`: when embeddings are down, recall uses words and entities, and missing vectors are filled in at night.
+- The scheduler is a small file-backed loop with `croner` instead of `tokio-cron-scheduler`, so tasks survive restarts.
+- The vault uses XChaCha20-Poly1305 directly instead of `age`.
+- Server previews always get their own tailnet port; there is no `/p/<name>/` proxy.
+- `show_preview` returns at once, and your feedback arrives as the next message.
+- The sandbox is bubblewrap plus seccomp, without Landlock. Files are covered by bubblewrap; localhost is not restricted, so Chrome is controlled over a private pipe instead of its open debugging port.
+- Not built: `update_preview`, managing keys on the gateway page (use `karta secret`), `--non-interactive` onboarding, a Telegram team room, inviting extra users, `/team redesign` in Telegram (use `karta onboard team`), more channels and providers (any OpenAI-compatible URL works).

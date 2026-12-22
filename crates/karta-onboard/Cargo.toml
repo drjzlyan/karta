@@ -1,0 +1,35 @@
+[package]
+name = "karta-onboard"
+description = "`karta onboard` (one wizard for everything) and `karta doctor`"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+karta-core.workspace = true
+karta-vault.workspace = true
+karta-providers.workspace = true
+karta-tools.workspace = true
+karta-tailscale.workspace = true
+karta-channels.workspace = true
+karta-gateway.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+secrecy.workspace = true
+teloxide.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+dialoguer.workspace = true
+qrcode.workspace = true
+axum.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

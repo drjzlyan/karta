@@ -1,0 +1,446 @@
+//! `karta run`: every bot, the gateway, and everything Karta does on its own.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use karta_channels::Owners;
+use karta_channels::telegram::{
+    BotCtx, BotExit, CommandHandler, TelegramApprover, TelegramNotifier, make_bot, run_bot,
+};
+use karta_core::config::KartaPaths;
+use karta_core::guard::{ApprovalBroker, ApprovalGuard};
+use karta_core::notify::{Button, Notice};
+use karta_core::secret::parse_handle;
+use karta_core::{Agent, Origin, SecretStore};
+use karta_onboard::doctor::{self, Level};
+use karta_scheduler::{Fire, Task};
+use secrecy::ExposeSecret;
+use tracing::{error, info, warn};
+
+use crate::runtime::Runtime;
+
+struct Member {
+    agent: Arc<Agent>,
+    notifier: Arc<TelegramNotifier>,
+}
+
+struct Daemon {
+    rt: Runtime,
+    owners: Arc<Owners>,
+    members: BTreeMap<String, Member>,
+    lead: String,
+}
+
+impl Daemon {
+    /// Tell every owner something, through the lead's bot.
+    async fn tell_owners(&self, text: &str) {
+        let Some(lead) = self.members.get(&self.lead) else { return };
+        for o in self.owners.all().await {
+            let origin = Origin::new("telegram", &self.lead, o.to_string());
+            if let Err(e) = lead.notifier.deliver(&origin, text).await {
+                warn!("could not reach an owner: {e:#}");
+            }
+        }
+    }
+
+    /// Run a turn nobody typed. `quiet`: a reply starting with this is not sent.
+    async fn own_turn(&self, origin: Origin, prompt: &str, quiet: Option<&str>) {
+        let Some(m) = self.members.get(&origin.agent) else {
+            warn!(agent = %origin.agent, "scheduled work for an agent that isn't running");
+            return;
+        };
+        let reply = match m.agent.handle(&origin, prompt).await {
+            Ok(r) => r,
+            Err(e) => format!("⚠️ A scheduled task failed: {}", m.agent.redact(&format!("{e:#}")).await),
+        };
+        if reply.trim().is_empty() || quiet.is_some_and(|q| reply.trim().starts_with(q)) {
+            return;
+        }
+        if let Err(e) = m.notifier.deliver(&origin, &reply).await {
+            error!("could not deliver a scheduled reply: {e:#}");
+        }
+    }
+
+    async fn nightly(self: Arc<Self>) {
+        let at = self.rt.config.automation.sleep_at.clone();
+        if at.is_empty() {
+            return;
+        }
+        let Some((h, m)) = at.split_once(':') else {
+            warn!("automation.sleep_at must look like 03:30");
+            return;
+        };
+        let cron = format!("{} {} * * *", m.trim(), h.trim());
+        loop {
+            let next = match karta_scheduler::next_run(&cron, chrono::Local::now()) {
+                Ok(n) => n,
+                Err(e) => return warn!("automation.sleep_at: {e:#}"),
+            };
+            // Short naps, so a suspended machine or a clock change is noticed.
+            while chrono::Local::now() < next {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            if let Some(note) = consolidate(&self.rt).await {
+                self.tell_owners(&note).await;
+            }
+        }
+    }
+
+    async fn heartbeat(self: Arc<Self>) {
+        let every = self.rt.config.automation.heartbeat_minutes;
+        if every == 0 {
+            return;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(every.max(5) * 60)).await;
+            if self.rt.provider.saving() {
+                continue;
+            }
+            let Some(owner) = self.owners.all().await.first().copied() else { continue };
+            for def in &self.rt.agents {
+                let Ok(list) = std::fs::read_to_string(def.dir.join("HEARTBEAT.md")) else { continue };
+                if list.trim().is_empty() {
+                    continue;
+                }
+                let origin = Origin::new("heartbeat", &def.file.name, owner.to_string());
+                let prompt = format!(
+                    "[Heartbeat] Go through this checklist. If nothing needs your owner's attention, answer exactly \
+                     HEARTBEAT_OK.\n\n{}",
+                    list.trim()
+                );
+                self.own_turn(origin.clone(), &prompt, Some("HEARTBEAT_OK")).await;
+                if let Some(m) = self.members.get(&def.file.name) {
+                    m.agent.reset(&origin).await;
+                }
+            }
+        }
+    }
+
+    /// Keep the last requests of the plan for the owner, and say so once.
+    async fn quota_watch(self: Arc<Self>) {
+        let mut told = false;
+        loop {
+            let quota = self.rt.provider.quotas().await.ok();
+            if let Some(left) = quota.as_ref().and_then(karta_providers::quota_left) {
+                self.rt.provider.set_saving(left < 0.25);
+                if left < 0.10 && !told {
+                    let line = quota.as_ref().and_then(karta_providers::describe_quota).unwrap_or_default();
+                    self.tell_owners(&format!(
+                        "🪫 My model plan is nearly used up: {line}. Background work is paused until then."
+                    ))
+                    .await;
+                }
+                told = left < 0.10;
+            }
+            tokio::time::sleep(Duration::from_secs(300)).await;
+        }
+    }
+
+    /// Report problems when they appear, not every time.
+    async fn checkups(self: Arc<Self>) {
+        let hours = self.rt.config.automation.doctor_hours;
+        if hours == 0 {
+            return;
+        }
+        let mut known: BTreeSet<String> = BTreeSet::new();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            let failing: Vec<doctor::Check> =
+                doctor::checks(&self.rt.paths).await.into_iter().filter(|c| c.level == Level::Fail).collect();
+            let new: Vec<String> =
+                failing.iter().filter(|c| !known.contains(&c.what)).map(doctor::Check::line).collect();
+            if !new.is_empty() {
+                self.tell_owners(&format!("🩺 My checkup found a problem:\n\n{}", new.join("\n"))).await;
+            }
+            known = failing.into_iter().map(|c| c.what).collect();
+            tokio::time::sleep(Duration::from_secs(hours * 3600)).await;
+        }
+    }
+}
+
+/// The nightly memory work for all agents. Returns a note for the owner if
+/// something should be checked.
+pub async fn consolidate(rt: &Runtime) -> Option<String> {
+    let mut notes = Vec::new();
+    for a in &rt.agents {
+        let name = &a.file.name;
+        match rt.memory.sleep(name).await {
+            Ok(r) => {
+                info!(agent = %name, learned = r.learned.len(), merged = r.merged, changed = r.changed.len(), "memory consolidated");
+                notes.extend(r.note());
+            }
+            Err(e) => error!(agent = %name, "memory consolidation failed, will continue tomorrow: {e:#}"),
+        }
+    }
+    match rt.memory.fade() {
+        Ok(n) if n > 0 => info!("{n} unused fact(s) faded"),
+        Ok(_) => {}
+        Err(e) => error!("fading memories failed: {e:#}"),
+    }
+    (!notes.is_empty()).then(|| notes.join("\n"))
+}
+
+#[async_trait]
+impl Fire for Daemon {
+    async fn fire(&self, t: Task) {
+        // Tasks made in `karta chat` have no Telegram chat: use the owner's.
+        let chat = match t.chat.parse::<i64>() {
+            Ok(_) => t.chat.clone(),
+            Err(_) => match self.owners.all().await.first() {
+                Some(o) => o.to_string(),
+                None => return warn!("scheduled task {} has nobody to report to", t.id),
+            },
+        };
+        let prompt = format!("[Scheduled task {}, which you set up earlier] {}", t.id, t.prompt);
+        self.own_turn(Origin::new("telegram", &t.agent, chat), &prompt, None).await;
+    }
+}
+
+/// Slash commands. Set after construction, because the bots need the handler
+/// and the handler needs the agents.
+#[derive(Default)]
+struct Commands(std::sync::OnceLock<Arc<Daemon>>);
+
+const HELP: &str = "/status – what I'm using\n/stop – stop the current task\n/reset – start a new conversation\n\
+    /model – show or change my model\n/previews – running previews\n/secrets – saved keys (names only)\n\
+    /skills – what I know how to do\n/schedule – my scheduled tasks\n/team – who is on the team\n\
+    /setup – link a device, check the setup";
+
+#[async_trait]
+impl CommandHandler for Commands {
+    async fn command(&self, origin: &Origin, name: &str, args: &str) -> Option<Notice> {
+        let d = self.0.get()?;
+        let agent = &d.members.get(&origin.agent)?.agent;
+        let mut buttons = Vec::new();
+        let or = |s: String, empty: &str| if s.is_empty() { empty.to_string() } else { s };
+        let text = match name {
+            "help" => HELP.to_string(),
+            "status" => {
+                let quota =
+                    d.rt.provider.quotas().await.ok().as_ref().and_then(karta_providers::describe_quota);
+                format!(
+                    "{} — {}\nmodel: {}\ntools: {}\nquota: {}",
+                    agent.spec.name,
+                    agent.spec.role,
+                    agent.model(),
+                    agent.tool_names().len(),
+                    quota.unwrap_or_else(|| "unknown".into())
+                )
+            }
+            "team" => {
+                let line = |a: &karta_core::config::AgentDef| {
+                    let off = if d.members.contains_key(&a.file.name) { "" } else { " (no bot yet)" };
+                    format!("{} {} — {}{off}", if a.file.lead { "★" } else { "•" }, a.file.name, a.file.role)
+                };
+                let list: Vec<String> = d.rt.agents.iter().map(line).collect();
+                format!("{}\n\nTo change the team, run `karta onboard team` on the machine.", list.join("\n"))
+            }
+            "model" => {
+                let models = &d.rt.config.models;
+                if args.is_empty() {
+                    let roles: Vec<String> =
+                        models.roles.iter().map(|(r, m)| format!("• {r} = {m}")).collect();
+                    format!(
+                        "I use {}.\n\nChange it with /model <role or id>:\n{}",
+                        agent.model(),
+                        roles.join("\n")
+                    )
+                } else if !models.roles.contains_key(args) && !args.contains(':') {
+                    format!("`{args}` is neither a role nor a model id.")
+                } else {
+                    let model = models.resolve(args);
+                    let (ok, ms, why) =
+                        karta_onboard::steps::models::tool_call_test(d.rt.provider.as_ref(), &model).await;
+                    if ok {
+                        agent.set_model(&model);
+                        let saved = d.rt.agents.iter().find(|a| a.file.name == origin.agent).map(|a| {
+                            let mut a = a.clone();
+                            a.file.model = args.to_string();
+                            a.save()
+                        });
+                        match saved {
+                            Some(Ok(())) => format!("Now using {model} (tool test passed in {ms} ms)."),
+                            _ => format!("Now using {model} until I restart; I couldn't save it."),
+                        }
+                    } else {
+                        format!("Kept {}. {model} failed the tool test: {why}", agent.model())
+                    }
+                }
+            }
+            "previews" => {
+                let list: Vec<String> =
+                    d.rt.gateway
+                        .previews
+                        .list()
+                        .await
+                        .iter()
+                        .map(|p| format!("• {} — {}", p.title, p.url))
+                        .collect();
+                or(list.join("\n"), "No previews are running.")
+            }
+            "secrets" => {
+                let list = d.rt.vault.list().await.unwrap_or_default();
+                let lines: Vec<String> =
+                    list.iter().map(|m| format!("• {} (for {})", m.name, m.scopes.join(", "))).collect();
+                or(lines.join("\n"), "No keys saved.")
+            }
+            "skills" => {
+                let list = d.rt.skills.for_agent(&origin.agent);
+                list.iter()
+                    .map(|s| format!("• {} — {}", s.name, s.description))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            "schedule" => {
+                let list = d.rt.scheduler.list(&origin.agent).unwrap_or_default();
+                or(
+                    list.iter().map(karta_scheduler::describe).collect::<Vec<_>>().join("\n"),
+                    "Nothing scheduled.",
+                )
+            }
+            "setup" => {
+                // Group chats have negative ids; a link must only reach the owner.
+                if origin.chat.starts_with('-') {
+                    "Send me /setup in our private chat.".to_string()
+                } else {
+                    let checks = doctor::checks(&d.rt.paths).await;
+                    let bad: Vec<String> =
+                        checks.iter().filter(|c| c.level != Level::Ok).map(doctor::Check::line).collect();
+                    if d.rt.config.gateway.public_host.is_some() {
+                        let url = d.rt.gateway.open_link_token().await;
+                        buttons.push(vec![Button::Url { label: "Link this device".into(), url }]);
+                    }
+                    let state = if bad.is_empty() { "Everything looks good.".into() } else { bad.join("\n") };
+                    format!(
+                        "{state}\n\nTo let a phone or laptop open previews and add keys, open the link on it (works once, 10 min)."
+                    )
+                }
+            }
+            _ => return None,
+        };
+        Some(Notice { text, buttons, photo: None })
+    }
+}
+
+pub async fn run(paths: KartaPaths) -> anyhow::Result<()> {
+    let rt = Runtime::load(paths).await?;
+    let owners = Arc::new(Owners::load(rt.paths.state_dir(), &rt.config.telegram.owners));
+    if owners.all().await.is_empty() {
+        warn!("no owner paired yet: run `karta pair` and send /start <code> to a bot");
+    }
+    let broker = ApprovalBroker::new();
+    let timeout = Duration::from_secs(rt.config.telegram.approval_timeout_secs);
+
+    // Resolve every member's bot first so the lead bot can be a fallback
+    // channel for members whose bot the owner hasn't started yet.
+    let mut bots = Vec::new();
+    for def in &rt.agents {
+        let Some(handle) = def.file.telegram_bot.as_deref() else {
+            warn!(agent = %def.file.name, "no telegram_bot configured; skipping");
+            continue;
+        };
+        let name = parse_handle(handle).context("telegram_bot must be a secret:// handle")?;
+        match rt.vault.resolve(name, "telegram").await {
+            Ok(t) => bots.push((def.clone(), make_bot(t.expose_secret(), &rt.config.telegram))),
+            Err(e) => warn!(agent = %def.file.name, "{e}; run `karta onboard telegram`"),
+        }
+    }
+    let lead = bots
+        .iter()
+        .find(|(d, _)| d.file.lead)
+        .or(bots.first())
+        .map(|(d, b)| (d.file.name.clone(), b.clone()));
+    let Some((lead, lead_bot)) = lead else { bail!("no agent has a usable Telegram bot token") };
+
+    let commands = Arc::new(Commands::default());
+    let inbox = rt.config.workspace_dir().join("projects").join("inbox");
+    let mut members = BTreeMap::new();
+    let mut starts = Vec::new();
+    for (def, bot) in bots {
+        let name = def.file.name.clone();
+        let fallback = (name != lead).then(|| lead_bot.clone());
+        let approver = Arc::new(TelegramApprover {
+            bot: bot.clone(),
+            fallback: fallback.clone(),
+            owners: owners.clone(),
+        });
+        let notifier = Arc::new(TelegramNotifier { bot: bot.clone(), fallback });
+        let guard = Arc::new(ApprovalGuard::new(broker.clone(), approver, timeout));
+        let agent = rt.build_agent(&def, guard, notifier.clone())?;
+        let ctx = BotCtx::new(agent.clone(), owners.clone(), broker.clone(), commands.clone(), inbox.clone());
+        members.insert(name.clone(), Member { agent, notifier });
+        starts.push((name, bot, ctx));
+    }
+    let d = Arc::new(Daemon { rt, owners, members, lead });
+    let _ = commands.0.set(d.clone());
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (name, bot, ctx) in starts {
+        tasks.spawn(async move { (name, run_bot(bot, ctx).await) });
+    }
+    info!(bots = tasks.len(), "karta is running");
+
+    // Gateway: previews, generated files, key-entry page.
+    let gw = d.rt.gateway.clone();
+    gw.previews.cleanup_stale().await;
+    let mut gateway_task = tokio::spawn(karta_gateway::serve(gw.clone()));
+    let reaper = gw.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            for id in reaper.previews.reap(Duration::from_secs(2 * 3600)).await {
+                info!(preview = %id, "stopped old preview");
+            }
+        }
+    });
+
+    // Things Karta does on its own.
+    tokio::spawn(d.rt.browsers.clone().run_reaper());
+    let s = d.clone();
+    tokio::spawn(async move {
+        // Without a paired owner there is nobody to report to; tasks wait.
+        while s.owners.all().await.is_empty() {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        s.rt.scheduler.clone().run(s.clone()).await
+    });
+    tokio::spawn(d.clone().nightly());
+    tokio::spawn(d.clone().heartbeat());
+    tokio::spawn(d.clone().checkups());
+    tokio::spawn(d.clone().quota_watch());
+    let mcp = d.rt.mcp.clone();
+    tokio::spawn(async move { mcp.warm_up().await });
+
+    // Exit non-zero if every bot dies or one stops unexpectedly, so systemd's
+    // Restart=always brings the service back. SIGINT/SIGTERM exit cleanly.
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let result = loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break Ok(()),
+            _ = sigterm.recv() => break Ok(()),
+            g = &mut gateway_task => break Err(anyhow::anyhow!("gateway stopped: {:?}", g.map(|r| r.map_err(|e| e.to_string())))),
+            joined = tasks.join_next() => match joined {
+                None => break Err(anyhow::anyhow!("all Telegram bots stopped")),
+                Some(Ok((name, BotExit::InvalidToken))) => {
+                    warn!(agent = %name, "bot disabled until its token is fixed");
+                    if tasks.is_empty() {
+                        break Err(anyhow::anyhow!("no Telegram bot could start (all tokens rejected)"));
+                    }
+                }
+                Some(Ok((name, BotExit::Stopped))) => break Err(anyhow::anyhow!("telegram bot for `{name}` stopped unexpectedly")),
+                Some(Err(e)) => break Err(anyhow::anyhow!("a bot task crashed: {e}")),
+            },
+        }
+    };
+    info!("shutting down");
+    // A tool call in progress may hold a browser; don't wait for it for long.
+    // Whatever is left is killed together with this process.
+    let tidy = async { tokio::join!(gw.previews.stop_all(), d.rt.browsers.close_all()) };
+    if tokio::time::timeout(Duration::from_secs(10), tidy).await.is_err() {
+        warn!("some previews or browsers did not close in time");
+    }
+    result
+}
