@@ -1,0 +1,31 @@
+# Checks a pull request's title and branch name. See CONTRIBUTING.md.
+name: Standards
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  standards:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      # Through the environment, never pasted into the script: anyone can choose these.
+      TITLE: ${{ github.event.pull_request.title }}
+      BRANCH: ${{ github.head_ref }}
+      TYPES: feat|fix|docs|refactor|perf|test|build|ci|chore
+    steps:
+      - name: Branch name
+        run: |
+          if [[ ! "$BRANCH" =~ ^($TYPES)/[a-z0-9]+([.-][a-z0-9]+)*$ ]]; then
+            echo "::error::Name the branch type/short-description, for example fix/telegram-timeout. Types: ${TYPES//|/, }"
+            exit 1
+          fi
+      - name: Title
+        if: always()
+        run: |
+          if [[ ! "$TITLE" =~ ^($TYPES)(\([a-z0-9-]+\))?!?:\ [^\ ].*[^.\ ]$ ]] || (( ${#TITLE} > 72 )); then
+            echo "::error::Write the title as 'type: what it does', at most 72 characters and without a final full stop, for example 'fix: retry when Telegram times out'. Types: ${TYPES//|/, }"
+            exit 1
+          fi
