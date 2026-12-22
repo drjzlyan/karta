@@ -110,4 +110,4 @@ cargo test --workspace        # KARTA_REQUIRE_SANDBOX=1 KARTA_REQUIRE_BROWSER=1:
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`crates/karta-cli/tests/e2e.rs` runs the real program, including the whole onboarding wizard, against a fake Telegram, model and Tailscale. The design is in [docs/PLAN.md](docs/PLAN.md).
+`crates/karta-cli/tests/e2e.rs` runs the real program, including the whole onboarding wizard, against a fake Telegram, model and Tailscale. The design is in [docs/PLAN.md](docs/PLAN.md). Branch, commit and release rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
