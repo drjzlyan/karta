@@ -203,7 +203,7 @@ impl Tool for ShowPreview {
     fn spec(&self) -> ToolSpec {
         let server = if self.servers {
             "kind=server: for apps that need one, start a dev server (command + port, must listen on 127.0.0.1:<port>; \
-             PORT and HOST env are set) and publish it on the tailnet. "
+             PORT and HOST env are set) and give the owner a link to it. "
         } else {
             ""
         };
@@ -427,12 +427,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(MemVault::default());
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
-        let gw = Gateway::new(
-            cfg.clone(),
-            vault.clone(),
-            PreviewManager::new(cfg, dir.path().into(), dir.path().into(), None),
-            dir.path(),
-        );
+        let gw =
+            Gateway::new(cfg.clone(), vault.clone(), PreviewManager::new(cfg, dir.path().into()), dir.path());
         let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
         owner.gw.set(gw.clone()).ok();
         let ctx = ToolCtx {
@@ -464,12 +460,8 @@ mod tests {
         std::fs::write(dir.path().join("report.txt"), "hi").unwrap();
         let vault = Arc::new(MemVault::default());
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
-        let gw = Gateway::new(
-            cfg.clone(),
-            vault.clone(),
-            PreviewManager::new(cfg, dir.path().into(), dir.path().into(), None),
-            dir.path(),
-        );
+        let gw =
+            Gateway::new(cfg.clone(), vault.clone(), PreviewManager::new(cfg, dir.path().into()), dir.path());
         let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
         let ctx = ToolCtx {
             agent: "a".into(),

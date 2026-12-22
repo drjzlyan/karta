@@ -129,9 +129,6 @@ pub struct GatewayConfig {
     /// Require the `Tailscale-User-Login` header. Only disable for local dev.
     #[serde(default = "default_true")]
     pub require_tailscale_identity: bool,
-    /// Tailnet ports handed out to dev-server previews.
-    #[serde(default = "default_preview_ports")]
-    pub preview_ports: (u16, u16),
 }
 
 fn default_listen() -> String {
@@ -143,9 +140,6 @@ fn default_public_port() -> u16 {
 fn default_true() -> bool {
     true
 }
-fn default_preview_ports() -> (u16, u16) {
-    (8081, 8099)
-}
 
 impl Default for GatewayConfig {
     fn default() -> Self {
@@ -155,7 +149,6 @@ impl Default for GatewayConfig {
             public_host: None,
             allowed_logins: Vec::new(),
             require_tailscale_identity: true,
-            preview_ports: default_preview_ports(),
         }
     }
 }

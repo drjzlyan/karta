@@ -12,7 +12,6 @@ use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
 use karta_core::team::{AgentDirectory, Delegate};
 use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
-use karta_gateway::preview::ServeControl;
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
 use karta_memory::Memory;
@@ -97,13 +96,7 @@ impl Runtime {
         std::fs::create_dir_all(&skills_dir)?;
         let state = paths.state_dir();
 
-        let serve: Option<Arc<dyn ServeControl>> = config
-            .gateway
-            .public_host
-            .as_ref()
-            .filter(|h| !h.is_empty())
-            .map(|_| Arc::new(karta_tailscale::Tailscale::system()) as Arc<dyn ServeControl>);
-        let previews = PreviewManager::new(config.gateway.clone(), state.clone(), projects.clone(), serve);
+        let previews = PreviewManager::new(config.gateway.clone(), projects.clone());
         let gateway = Gateway::new(config.gateway.clone(), vault.clone(), previews, state.clone());
 
         let sandbox = karta_tools::detect_sandbox(&state, std::slice::from_ref(&skills_dir));

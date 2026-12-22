@@ -109,7 +109,8 @@ Back up both folders. If you sealed the vault key with `systemd-creds`, it only 
 - Which commands and clicks count as risky is decided by pattern matching. It catches the usual cases, not everything.
 - Sandboxed commands can use the network and reach other services on this machine's localhost, so anything there without a password is open to them. They can't see your home folder or the vault, and they can't control the browser.
 - Without a working bubblewrap, every shell command asks first.
-- Whoever you share your tailnet with can open a running dev-server preview (ports 8081–8099) if they know the address. Files, diffs and the key page also check your login.
+- Everything goes through one port (8080), previews included, and only for logins you linked. Previewed apps share that address with the console, so the browser is told to treat them as strangers: they can't read the console's session. They also get no lasting storage, so an app forgets what it kept in `localStorage` when you reload it.
+- You see one running app at a time, at `/`. Open another preview's link to switch; `/home` lists them all.
 - Text from web pages, files and MCP servers is marked as data, but a model can still be fooled. The approvals are the real barrier.
 
 ## Development

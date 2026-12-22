@@ -1712,6 +1712,8 @@ dependencies = [
  "async-trait",
  "axum",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "karta-core",
  "karta-tailscale",
  "karta-tools",
