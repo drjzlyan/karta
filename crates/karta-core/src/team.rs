@@ -5,7 +5,7 @@
 //! locks) and can't delegate again, so delegation can't loop.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -15,8 +15,17 @@ use crate::llm::ToolSpec;
 use crate::notify::Origin;
 use crate::tool::{Tool, ToolCtx};
 
+/// Told about every handoff, so the owner can follow the team's work.
+#[async_trait]
+pub trait HandoffWatcher: Send + Sync {
+    /// `by` says `text` to a teammate: the task, or the answer to it. `origin`
+    /// is the conversation the work started in. Secrets are already removed.
+    async fn said(&self, origin: &Origin, by: &str, text: &str);
+}
+
 #[derive(Default)]
 pub struct AgentDirectory {
+    watcher: OnceLock<Arc<dyn HandoffWatcher>>,
     agents: RwLock<HashMap<String, Arc<Agent>>>,
     /// agent → teammates it may delegate to.
     allowed: RwLock<HashMap<String, Vec<String>>>,
@@ -25,6 +34,17 @@ pub struct AgentDirectory {
 impl AgentDirectory {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    pub fn watch(&self, watcher: Arc<dyn HandoffWatcher>) {
+        let _ = self.watcher.set(watcher);
+    }
+
+    /// `by` tells `to` something, as part of work that started at `origin`.
+    async fn tell(&self, origin: &Origin, by: &Agent, to: &str, text: &str) {
+        if let Some(w) = self.watcher.get() {
+            w.said(origin, &by.spec.name, &by.redact(&format!("→ {to}: {text}")).await).await;
+        }
     }
 
     pub fn insert(&self, agent: Arc<Agent>, delegates_to: Vec<String>) {
@@ -83,7 +103,16 @@ impl Tool for Delegate {
         }
         let agent = self.dir.get(to).ok_or_else(|| anyhow::anyhow!("no teammate `{to}`"))?;
         let sub = Origin::new("delegate", to, origin.chat.clone());
-        let reply = agent.handle(&sub, &format!("[Task from {}]\n{task}", ctx.agent)).await?;
+        if let Some(me) = self.dir.get(&ctx.agent) {
+            self.dir.tell(origin, &me, to, task).await;
+        }
+        let reply = agent.handle(&sub, &format!("[Task from {}]\n{task}", ctx.agent)).await;
+        let news = match &reply {
+            Ok(r) => r.clone(),
+            Err(e) => format!("⚠️ I couldn't do it: {e:#}"),
+        };
+        self.dir.tell(origin, &agent, &ctx.agent, &news).await;
+        let reply = reply?;
         Ok(format!("{to} replied:\n{reply}"))
     }
 }

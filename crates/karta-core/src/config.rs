@@ -176,6 +176,10 @@ pub struct TelegramConfig {
     /// The team's group chat, so `karta onboard group` can add agents to it later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<i64>,
+    /// Also show handoffs in the group when the work started in a private chat.
+    /// Off, because everyone in the group could read them.
+    #[serde(default)]
+    pub show_private_handoffs: bool,
 }
 
 impl Default for TelegramConfig {
@@ -185,6 +189,7 @@ impl Default for TelegramConfig {
             approval_timeout_secs: default_approval_timeout(),
             api_url: None,
             group: None,
+            show_private_handoffs: false,
         }
     }
 }

@@ -853,6 +853,19 @@ async fn in_a_group_the_lead_answers_unless_another_bot_is_meant() {
     e.say_in_group(OWNER, "@scout_bot, nine", None);
     let (bot, text, _) = e.expect("nine").await;
     assert_eq!((&bot[..1], text.as_str()), ("2", "echo: nine"));
+
+    // Handoffs show up in the group, each from the bot that is speaking.
+    e.say_in_group(OWNER, "ask scout", None);
+    let (bot, _, _) = e.expect("→ scout: look around").await;
+    assert_eq!(&bot[..1], "1");
+    let (bot, _, _) = e.expect("→ main: echo:").await;
+    assert_eq!(&bot[..1], "2");
+    e.expect("tool said").await;
+    // Not those from a private chat.
+    e.say(OWNER, "ask scout");
+    e.expect("tool said").await;
+    let sent = std::mem::take(&mut e.w.lock().unwrap().sent);
+    assert!(!sent.iter().any(|s| s.1.contains('→')), "{sent:?}");
     stop(karta).await;
 }
 
