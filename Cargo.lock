@@ -1792,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "karta-browser"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "karta-channels"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "karta-cli"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "karta-console"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "axum",
@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "karta-core"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1910,7 +1910,7 @@ dependencies = [
 
 [[package]]
 name = "karta-gateway"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1934,7 +1934,7 @@ dependencies = [
 
 [[package]]
 name = "karta-mcp"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "karta-memory"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "karta-onboard"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "karta-providers"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2018,7 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "karta-scheduler"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "karta-skills"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "karta-tailscale"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "karta-tools"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2087,7 +2087,7 @@ dependencies = [
 
 [[package]]
 name = "karta-vault"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
