@@ -34,11 +34,22 @@ pub struct Message {
     /// `data:image/png;base64,...` URLs (vision models only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<String>,
+    /// The answer exactly as the provider sent it, for providers that want it
+    /// back unchanged (signed thinking). Others ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Value>,
 }
 
 impl Message {
     fn plain(role: Role, content: impl Into<String>) -> Self {
-        Self { role, content: content.into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            images: Vec::new(),
+            native: None,
+        }
     }
     pub fn system(content: impl Into<String>) -> Self {
         Self::plain(Role::System, content)

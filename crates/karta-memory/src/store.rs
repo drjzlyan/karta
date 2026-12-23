@@ -416,6 +416,15 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
+        // Before this was recorded, everyone used this one.
+        let before = self.get_state("embedding_model")?.unwrap_or("hf:nomic-ai/nomic-embed-text-v1.5".into());
+        if before != model {
+            self.db.execute("UPDATE facts SET embedding = NULL", [])?;
+        }
+        self.set_state("embedding_model", model)
+    }
+
     pub fn set_embedding(&self, id: i64, v: &[f32]) -> anyhow::Result<()> {
         self.db.execute("UPDATE facts SET embedding=? WHERE id=?", params![to_blob(v), id])?;
         Ok(())
@@ -512,5 +521,16 @@ mod tests {
         s.clear("a", "c").unwrap();
         assert!(s.recent("a", "c", 10, 0).unwrap().is_empty());
         assert_eq!(s.search_episodes("a", "three", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_embedding_model_starts_over() {
+        let mut s = Store::open(Path::new(":memory:")).unwrap();
+        s.uses_embeddings_of("a").unwrap();
+        s.add_fact(&NewFact { text: "x".into(), embedding: Some(vec![1.0]), ..Default::default() }).unwrap();
+        s.uses_embeddings_of("a").unwrap();
+        assert!(s.missing_embeddings(9).unwrap().is_empty());
+        s.uses_embeddings_of("b").unwrap();
+        assert_eq!(s.missing_embeddings(9).unwrap().len(), 1);
     }
 }

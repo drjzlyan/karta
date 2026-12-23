@@ -25,7 +25,7 @@ use karta_mcp::{McpHub, ServerConfig};
 use karta_memory::Memory;
 use karta_onboard::doctor::{self, Level};
 use karta_onboard::steps::TOOL_NAMES;
-use karta_providers::OpenAiCompat;
+use karta_providers::Backend;
 use karta_scheduler::{Scheduler, Task};
 use karta_skills::SkillStore;
 use karta_vault::FileVault;
@@ -40,7 +40,7 @@ pub struct Console {
     pub paths: KartaPaths,
     pub gateway: Arc<Gateway>,
     pub vault: Arc<FileVault>,
-    pub provider: Arc<OpenAiCompat>,
+    pub provider: Arc<Backend>,
     pub memory: Arc<Memory>,
     pub skills: Arc<SkillStore>,
     pub mcp: Arc<McpHub>,
@@ -63,7 +63,7 @@ pub struct Parts {
     pub paths: KartaPaths,
     pub gateway: Arc<Gateway>,
     pub vault: Arc<FileVault>,
-    pub provider: Arc<OpenAiCompat>,
+    pub provider: Arc<Backend>,
     pub memory: Arc<Memory>,
     pub skills: Arc<SkillStore>,
     pub mcp: Arc<McpHub>,
@@ -359,7 +359,7 @@ struct AgentIn {
 
 fn check_agent(f: &AgentFile, cfg: &KartaConfig, others: &[AgentDef]) -> anyhow::Result<()> {
     ensure!(!f.role.trim().is_empty(), "give the agent a role");
-    let known_model = cfg.models.roles.contains_key(&f.model) || f.model.contains(':');
+    let known_model = cfg.models.roles.contains_key(&f.model) || f.model.contains([':', '-']);
     ensure!(known_model, "`{}` is neither a model role nor a model id", f.model);
     ensure!((1..=200).contains(&f.max_steps), "steps per message must be between 1 and 200");
     ensure!(f.basic_tools || !f.tools.is_empty(), "choose at least one tool");
@@ -815,6 +815,8 @@ async fn settings(State(c): Shared) -> Reply {
     let models = c.provider.list_models().await.unwrap_or_default();
     Ok(Json(json!({
         "models": cfg.models.roles, "available": models, "automation": cfg.automation,
+        "provider": cfg.provider.kind,
+        "providers": karta_providers::CHOICES.iter().map(|p| json!({"kind": p.kind, "title": p.title, "key": p.key, "page": p.key_page})).collect::<Vec<_>>(),
         "requests_per_minute": cfg.provider.requests_per_minute,
         "approval_timeout_secs": cfg.telegram.approval_timeout_secs,
         "logins": c.gateway.logins().await, "address": cfg.gateway.public_base(),
@@ -823,6 +825,8 @@ async fn settings(State(c): Shared) -> Reply {
 
 #[derive(Deserialize)]
 struct SettingsIn {
+    #[serde(default)]
+    provider: Option<String>,
     models: std::collections::BTreeMap<String, String>,
     automation: AutomationConfig,
     requests_per_minute: u32,
@@ -850,6 +854,17 @@ fn check_config(cfg: &KartaConfig) -> anyhow::Result<()> {
 async fn put_settings(State(c): Shared, Json(b): Json<SettingsIn>) -> Reply {
     let mut cfg = c.config()?;
     cfg.models.roles = b.models;
+    if let Some(to) = b.provider.filter(|p| *p != cfg.provider.kind) {
+        let to = karta_providers::choice(&to).context("no such provider")?;
+        if c.vault.resolve(to.key, "provider").await.is_err() {
+            bail_with(&format!(
+                "first save your {} key under Keys, named `{}` and allowed for `provider`",
+                to.title, to.key
+            ))?;
+        }
+        let agents = cfg.agents_dir();
+        karta_providers::switch_to(&mut cfg, to, &agents)?;
+    }
     cfg.automation = b.automation;
     cfg.provider.requests_per_minute = b.requests_per_minute;
     cfg.telegram.approval_timeout_secs = b.approval_timeout_secs;

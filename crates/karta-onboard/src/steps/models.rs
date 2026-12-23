@@ -22,15 +22,21 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     let p = ob.provider().await?;
     let mut live = p.list_models().await.unwrap_or_default();
     live.sort();
-    ui::info(&format!("{} models available on your plan", live.len()));
+    ui::info(&format!("{} models available", live.len()));
 
     for (role, what) in ROLES {
         let current = ob.cfg.models.resolve(role);
+        if *role == "embedding" && !p.embeds() {
+            ui::info("Claude has no embeddings, so memory finds things by words and connections.");
+            continue;
+        }
         let mut choices: Vec<String> = vec![format!("keep {current}")];
         if *role == "embedding" {
             choices.extend(live.iter().filter(|m| m.contains("embed")).cloned());
         } else {
-            choices.extend(ALIASES.iter().map(|s| s.to_string()));
+            if ob.cfg.provider.kind == "synthetic" {
+                choices.extend(ALIASES.iter().map(|s| s.to_string()));
+            }
             choices.extend(live.iter().filter(|m| !m.contains("embed")).cloned());
         }
         choices.push("type a model id…".into());

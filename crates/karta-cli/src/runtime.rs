@@ -15,7 +15,7 @@ use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
 use karta_memory::Memory;
-use karta_providers::OpenAiCompat;
+use karta_providers::Backend;
 use karta_scheduler::Scheduler;
 use karta_skills::SkillStore;
 use karta_tools::web::Vision;
@@ -61,7 +61,7 @@ pub struct Runtime {
     pub paths: KartaPaths,
     pub config: KartaConfig,
     pub vault: Arc<FileVault>,
-    pub provider: Arc<OpenAiCompat>,
+    pub provider: Arc<Backend>,
     pub tools: ToolRegistry,
     sandbox: Arc<dyn karta_tools::Sandbox>,
     pub agents: Vec<AgentDef>,
@@ -88,19 +88,8 @@ impl Runtime {
         let key = vault
             .resolve(key_name, "provider")
             .await
-            .context("missing provider key; run `karta onboard synthetic`")?;
-        let provider = match config.provider.kind.as_str() {
-            "synthetic" | "openai-compatible" => Arc::new(
-                OpenAiCompat::new(
-                    config.provider.kind.clone(),
-                    config.provider.base_url.clone(),
-                    key,
-                    config.provider.requests_per_minute,
-                )
-                .with_embedding_model(config.models.resolve("embedding")),
-            ),
-            other => bail!("unknown provider kind `{other}`"),
-        };
+            .context("missing provider key; run `karta onboard provider`")?;
+        let provider = Arc::new(Backend::from_config(&config, key)?);
 
         let agents = load_agents(&config.agents_dir())?;
         if agents.is_empty() {
@@ -129,11 +118,14 @@ impl Runtime {
         let memory = Memory::open(
             &ws.join("memory"),
             &state.join("memory.db"),
-            Some(provider.clone()),
+            provider.embeds().then(|| provider.clone() as Arc<dyn karta_core::llm::Embedder>),
             provider.clone(),
             vec![config.models.resolve("background"), config.models.resolve("small")],
             souls,
         )?;
+        if provider.embeds() {
+            memory.uses_embeddings_of(&config.models.resolve("embedding"))?;
+        }
         let browsers = Browsers::new(state.join("browser"));
         let scheduler = Scheduler::open(state.join("schedule.json"));
         let directory = AgentDirectory::new();

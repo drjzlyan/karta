@@ -32,7 +32,7 @@ struct Cli {
 enum Cmd {
     /// Set everything up: key, models, team, Tailscale, Telegram, service.
     Onboard {
-        /// Only these steps: system workspace synthetic models team tailscale telegram link verify service
+        /// Only these steps: system workspace provider models team tailscale telegram link verify service
         steps: Vec<String>,
         /// Print system commands instead of running them (answers are still saved).
         #[arg(long)]
@@ -87,7 +87,7 @@ enum SecretCmd {
     Add {
         name: String,
         /// Tools / servers allowed to use it (repeatable). Defaults by name:
-        /// synthetic → provider, telegram/* → telegram, otherwise any.
+        /// synthetic, openai, anthropic → provider, telegram/* → telegram, otherwise any.
         #[arg(long = "scope")]
         scopes: Vec<String>,
     },
@@ -246,7 +246,7 @@ fn describe_key(src: &KeySource) -> String {
 }
 
 fn default_scopes(name: &str) -> Vec<String> {
-    if name == "synthetic" {
+    if karta_providers::CHOICES.iter().any(|c| c.key == name) {
         vec!["provider".into()]
     } else if name.starts_with("telegram/") {
         vec!["telegram".into()]

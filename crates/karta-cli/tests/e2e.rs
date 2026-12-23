@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Path, State};
+use axum::response::IntoResponse;
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -164,6 +165,8 @@ impl Env {
                     Json(json!({"subscription": {"limit": 135, "requests": 3, "renewsAt": "soon"}}))
                 }),
             )
+            .route("/v1/messages", any(claude))
+            .route("/v1/responses", any(openai))
             .route("/{bot}/{method}", any(telegram))
             .with_state(w.clone());
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -543,7 +546,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
     const DOWN: &str = "\x1b[B";
     // Question → keys. Everything else gets Enter, the default.
     let answers = [
-        ("Synthetic API key", "sk-model"),
+        ("API key (hidden)", "sk-model"),
         ("What should your agents call you", "Kim"),
         ("How should they talk to you", "short, in English"),
         ("One agent, or a team?", DOWN),
@@ -944,6 +947,92 @@ async fn interrupted_onboarding_starts_the_service_again() {
             assert!(start.elapsed() < Duration::from_secs(10), "{how} at {when:?} left the service stopped");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+}
+
+fn events(list: &[Value]) -> axum::response::Response {
+    let text: String = list.iter().map(|e| format!("data: {e}\n\n")).collect();
+    ([("content-type", "text/event-stream")], text).into_response()
+}
+
+/// Calls a tool, then repeats what it said.
+async fn claude(headers: axum::http::HeaderMap, Json(req): Json<Value>) -> axum::response::Response {
+    if headers.get("x-api-key").is_none_or(|k| k != "sk-other") {
+        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+    }
+    let last = &req["messages"].as_array().unwrap().last().unwrap()["content"][0];
+    let (block, stop) = if last["type"] == "tool_result" {
+        (json!({"type": "text", "text": format!("tool said: {}", last["content"])}), "end_turn")
+    } else {
+        let input = json!({"path": "hello.txt", "content": "hi"});
+        (json!({"type": "tool_use", "id": "t1", "name": "write_file", "input": input}), "tool_use")
+    };
+    events(&[
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": block}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": stop}, "usage": {"output_tokens": 1}}),
+        json!({"type": "message_stop"}),
+    ])
+}
+
+async fn openai(headers: axum::http::HeaderMap, Json(req): Json<Value>) -> axum::response::Response {
+    if headers.get("authorization").is_none_or(|k| k != "Bearer sk-other") {
+        return axum::http::StatusCode::UNAUTHORIZED.into_response();
+    }
+    let last = req["input"].as_array().unwrap().last().unwrap();
+    let item = if last["type"] == "function_call_output" {
+        let text = format!("tool said: {}", last["output"]);
+        json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text}]})
+    } else {
+        let args = json!({"path": "hello.txt", "content": "hi"}).to_string();
+        json!({"type": "function_call", "call_id": "c1", "name": "write_file", "arguments": args})
+    };
+    events(&[json!({"type": "response.completed", "response": {"status": "completed", "output": [item]}})])
+}
+
+/// The owner moves from one provider to the next in the console.
+#[tokio::test]
+async fn openai_and_claude_work_too() {
+    let e = Env::new().await;
+    let file = e.home().join("config.toml");
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"))).unwrap();
+    let hello = e.dir.path().join("ws/projects/hello.txt");
+    let base = format!("http://127.0.0.1:{}/console", e.gateway);
+    let http = reqwest::Client::new();
+    for kind in ["openai", "anthropic"] {
+        let karta = e.start();
+        e.say(OWNER, "/console");
+        let (_, text, _) = e.expect("console link").await;
+        let link = text.split_once("/console#").unwrap().1.split_whitespace().next().unwrap().to_string();
+        let r = http.post(format!("{base}/sign-in")).header("Tailscale-User-Login", "me@example.com");
+        let v: Value = r.json(&json!({"link": link})).send().await.unwrap().json().await.unwrap();
+        let session = v["session"].as_str().unwrap().to_string();
+        let call = async |method: &str, path: &str, body: Value| {
+            let r = http.request(method.parse().unwrap(), format!("{base}/api{path}")).json(&body);
+            let r = r.header("Tailscale-User-Login", "me@example.com").header("x-karta-session", &session);
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap_or_default())
+        };
+        let (_, mut s) = call("GET", "/settings", json!({})).await;
+        s["provider"] = json!(kind);
+        let (status, v) = call("PUT", "/settings", s.clone()).await;
+        assert!(status == 400 && v.to_string().contains("first save your"), "{v}");
+        e.cli(&["secret", "add", kind], "sk-other").await;
+        assert_eq!(call("PUT", "/settings", s).await.0, 200);
+        stop(karta).await;
+
+        let cfg = std::fs::read_to_string(&file).unwrap();
+        let real = if kind == "openai" { "https://api.openai.com" } else { "https://api.anthropic.com" };
+        assert!(cfg.contains(&format!("secret://{kind}")) && cfg.contains(real), "{cfg}");
+        std::fs::write(&file, cfg.replace(real, &e.api)).unwrap();
+        let _ = std::fs::remove_file(&hello);
+        let karta = e.start();
+        e.say(OWNER, "go");
+        e.expect("tool said").await;
+        assert_eq!(std::fs::read_to_string(&hello).unwrap(), "hi", "{kind}");
+        stop(karta).await;
     }
 }
 

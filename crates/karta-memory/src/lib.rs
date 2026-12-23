@@ -63,6 +63,12 @@ impl Memory {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Vectors of different models can't be compared. After a change, the old
+    /// ones are dropped and made again at night.
+    pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
+        self.db().uses_embeddings_of(model)
+    }
+
     // nomic-embed-text expects these task prefixes.
     async fn embed_docs(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
         self.embed(texts.iter().map(|t| format!("search_document: {t}")).collect(), Duration::from_secs(60))

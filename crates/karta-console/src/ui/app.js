@@ -382,8 +382,17 @@ const pages = {
     const models = Object.entries(s.models).map(([r, m]) => [r, h('input', { value: m, list: r === 'embedding' ? undefined : 'known', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' })]);
     const sleep = h('input', { type: 'time', value: s.automation.sleep_at }), beat = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.heartbeat_minutes }), doc = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.doctor_hours });
     const rpm = h('input', { type: 'number', inputmode: 'numeric', min: 1, value: s.requests_per_minute }), wait = h('input', { type: 'number', inputmode: 'numeric', min: 30, value: s.approval_timeout_secs });
+    // A server of the owner's own is only in config.toml.
+    const kinds = s.providers.some((p) => p.kind === s.provider) ? s.providers : [...s.providers, { kind: s.provider, title: 'Your own server' }];
+    const provider = h('select', null, kinds.map((p) => option(p.kind, p.title, s.provider))), hint = h('p', { class: 'faint' });
+    provider.addEventListener('change', () => {
+      const p = kinds.find((k) => k.kind === provider.value), other = p.kind !== s.provider;
+      hint.textContent = other ? `Needs a key from ${p.page}, saved under Keys as “${p.key}” and allowed for “provider”. Your agents switch to ${p.title}’s usual models; you can change them after saving.` : '';
+      for (const [, i] of models) i.disabled = other;
+    });
     return [
       h('h1', null, 'Settings'), h('h2', null, 'Models'), known,
+      field('Provider', provider), hint,
       models.map(([r, i]) => field(what[r] || r, i, what[r] && `Used as “${r}”.`)),
       field('Model calls per minute, at most', rpm),
       h('h2', null, 'On its own'),
@@ -391,7 +400,7 @@ const pages = {
       field('Check its own health every … hours', doc, '0 turns this off.'),
       h('h2', null, 'Approvals'), field('Wait for your answer, in seconds', wait, 'After this, the action is refused.'),
       h('div', { class: 'row save' }, action('Save changes', async () => {
-        await api('PUT', '/settings', { models: Object.fromEntries(models.map(([r, i]) => [r, i.value.trim()])), automation: { sleep_at: sleep.value, heartbeat_minutes: Number(beat.value), doctor_hours: Number(doc.value) }, requests_per_minute: Number(rpm.value), approval_timeout_secs: Number(wait.value) });
+        await api('PUT', '/settings', { provider: provider.value, models: Object.fromEntries(models.map(([r, i]) => [r, i.value.trim()])), automation: { sleep_at: sleep.value, heartbeat_minutes: Number(beat.value), doctor_hours: Number(doc.value) }, requests_per_minute: Number(rpm.value), approval_timeout_secs: Number(wait.value) });
         go('#/settings');
       }, { kind: 'main', ok: 'Changes saved' }), h('a', { class: 'button', href: '#/settings/file' }, 'Edit config.toml')),
       h('h2', null, 'Access'), h('p', null, `Address: ${s.address}`), h('p', null, `Linked Tailscale logins: ${s.logins.join(', ') || 'none'}. Send /setup to your lead bot to link another device.`),
