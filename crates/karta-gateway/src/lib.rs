@@ -67,6 +67,8 @@ pub struct Gateway {
     secret_requests: Mutex<HashMap<String, SecretRequest>>,
     link_tokens: Mutex<HashMap<String, Instant>>,
     artifacts: Mutex<HashMap<String, Artifact>>,
+    /// How each preview was made, so it can be refreshed.
+    made: Mutex<HashMap<String, serde_json::Value>>,
     /// Tailscale login → the preview it sees at `/`.
     open_previews: Mutex<HashMap<String, String>>,
 }
@@ -103,6 +105,7 @@ impl Gateway {
             secret_requests: Mutex::new(HashMap::new()),
             link_tokens: Mutex::new(HashMap::new()),
             artifacts: Mutex::new(HashMap::new()),
+            made: Mutex::new(HashMap::new()),
             open_previews: Mutex::new(HashMap::new()),
         })
     }
@@ -185,8 +188,14 @@ impl Gateway {
 
     pub async fn add_artifact(&self, a: Artifact) -> String {
         let id = short_id();
-        self.artifacts.lock().await.insert(id.clone(), a);
+        self.put_artifact(&id, a).await;
         id
+    }
+
+    /// Serve `a` at an address that may already be in use, in place of what
+    /// was there.
+    pub async fn put_artifact(&self, id: &str, a: Artifact) {
+        self.artifacts.lock().await.insert(id.into(), a);
     }
 
     pub async fn artifact(&self, id: &str) -> Option<Artifact> {

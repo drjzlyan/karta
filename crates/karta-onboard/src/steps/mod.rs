@@ -23,7 +23,7 @@ use crate::ui;
 
 /// Every tool a team member can be given, sorted. A test in `karta-cli` checks
 /// that this matches what the runtime registers.
-pub const TOOL_NAMES: [&str; 31] = [
+pub const TOOL_NAMES: [&str; 32] = [
     "add_mcp_server",
     "browser_act",
     "browser_open",
@@ -50,6 +50,7 @@ pub const TOOL_NAMES: [&str; 31] = [
     "shell",
     "show_preview",
     "stop_preview",
+    "update_preview",
     "update_profile",
     "use_skill",
     "web_fetch",

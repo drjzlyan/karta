@@ -1,5 +1,5 @@
 //! Agent tools that work with the gateway: `request_secret`, `list_secrets`,
-//! `revoke_secret`, `show_preview`, `stop_preview`.
+//! `revoke_secret`, `show_preview`, `update_preview`, `stop_preview`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,7 +19,9 @@ pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandb
     reg.register(Arc::new(RequestSecret { gw: gw.clone() }));
     reg.register(Arc::new(ListSecrets { gw: gw.clone() }));
     reg.register(Arc::new(RevokeSecret { gw: gw.clone() }));
-    reg.register(Arc::new(ShowPreview { gw: gw.clone(), sandbox, servers: true }));
+    let show = ShowPreview { gw: gw.clone(), sandbox, servers: true };
+    reg.register(Arc::new(UpdatePreview(show.clone())));
+    reg.register(Arc::new(show));
     reg.register(Arc::new(StopPreview { gw }));
 }
 
@@ -166,6 +168,7 @@ impl Tool for RevokeSecret {
 
 // ---- previews -------------------------------------------------------------
 
+#[derive(Clone)]
 pub struct ShowPreview {
     gw: Arc<Gateway>,
     sandbox: Arc<dyn Sandbox>,
@@ -173,9 +176,10 @@ pub struct ShowPreview {
     servers: bool,
 }
 
-/// `show_preview` for agents that may not run commands: files and changes only.
-pub fn show_preview_without_servers(gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) -> Arc<dyn Tool> {
-    Arc::new(ShowPreview { gw, sandbox, servers: false })
+/// The preview tools for agents that may not run commands: files and changes only.
+pub fn previews_without_servers(gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) -> [Arc<dyn Tool>; 2] {
+    let show = ShowPreview { gw, sandbox, servers: false };
+    [Arc::new(UpdatePreview(show.clone())), Arc::new(show)]
 }
 
 fn slug(s: &str) -> String {
@@ -242,6 +246,14 @@ impl Tool for ShowPreview {
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        self.show(ctx, args, None).await
+    }
+}
+
+impl ShowPreview {
+    /// `again`: refresh the preview with this id, so its link stays the same.
+    async fn show(&self, ctx: &ToolCtx, args: Value, again: Option<&str>) -> anyhow::Result<String> {
+        let id = again.map_or_else(crate::short_id, String::from);
         let kind = s(&args, "kind")?;
         let title = s(&args, "title")?;
         let note = args.get("note").and_then(Value::as_str).unwrap_or("");
@@ -254,8 +266,7 @@ impl Tool for ShowPreview {
                 if !target.exists() {
                     bail!("{} does not exist", target.display());
                 }
-                let id =
-                    self.gw.add_artifact(Artifact::Path { path: target.clone(), title: title.into() }).await;
+                self.gw.put_artifact(&id, Artifact::Path { path: target.clone(), title: title.into() }).await;
                 let name = target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let url = if target.is_file() {
                     format!("{base}/a/{id}/{name}")
@@ -281,7 +292,7 @@ impl Tool for ShowPreview {
                 }
                 let diff =
                     render_diff(self.sandbox.as_ref(), &ctx.workspace, &target, base_ref, title).await?;
-                let id = self.gw.add_artifact(Artifact::Html { html: diff.html, title: title.into() }).await;
+                self.gw.put_artifact(&id, Artifact::Html { html: diff.html, title: title.into() }).await;
                 (id.clone(), format!("{base}/d/{id}"), None, format!("\nChanges: {}", diff.summary), false)
             }
             "server" if !self.servers => {
@@ -305,7 +316,7 @@ impl Tool for ShowPreview {
                     karta_tools::shell::risk_of(command, self.sandbox.as_ref(), false),
                 )
                 .await?;
-                let id = slug(title);
+                let id = again.map_or_else(|| slug(title), String::from);
                 let info =
                     self.gw.previews.start(&id, title, command, &target, port, self.sandbox.as_ref()).await?;
                 let photo = screenshot(&info.local_url).await;
@@ -314,13 +325,47 @@ impl Tool for ShowPreview {
             other => bail!("unknown kind `{other}` (server, diff, file)"),
         };
 
-        let text =
-            format!("👀 {title}{}{extra}", if note.is_empty() { String::new() } else { format!("\n{note}") });
+        self.gw.made.lock().await.insert(id.clone(), args.clone());
+        let note = if note.is_empty() { String::new() } else { format!("\n{note}") };
+        let text = format!("{} {title}{note}{extra}", if again.is_some() { "🔄" } else { "👀" });
         ctx.notifier
             .notify(&origin, Notice { text, buttons: feedback_buttons(&id, &url, stoppable), photo })
             .await
             .context("could not send the preview")?;
         Ok(json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"}).to_string())
+    }
+}
+
+/// `update_preview`: the same preview and link, after more work.
+pub struct UpdatePreview(ShowPreview);
+
+#[async_trait]
+impl Tool for UpdatePreview {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "update_preview".into(),
+            description: "Refresh a preview you already sent, after changing what it shows (for example after \
+                          \"Request changes\"). The link stays the same; the owner gets a new screenshot. A server is \
+                          started again, a diff is made again."
+                .into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "preview_id": {"type": "string"},
+                    "note": {"type": "string", "description": "One or two lines for the owner: what changed"}
+                },
+                "required": ["preview_id"]
+            }),
+        }
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        let id = s(&args, "preview_id")?;
+        let made = self.0.gw.made.lock().await.get(id).cloned();
+        let mut made =
+            made.with_context(|| format!("no preview `{id}` since the last restart; use show_preview"))?;
+        made["note"] = args["note"].clone();
+        self.0.show(ctx, made, Some(id)).await
     }
 }
 
@@ -480,9 +525,17 @@ mod tests {
         )
         .unwrap();
         assert!(out["url"].as_str().unwrap().ends_with("/report.txt"));
-        let n = &owner.seen.lock().await[0];
+        let n = owner.seen.lock().await[0].clone();
         assert!(n.text.contains("Report"));
         assert_eq!(n.buttons[1].len(), 2);
         assert!(tool.call(&ctx, json!({"kind": "file", "target": "../etc", "title": "x"})).await.is_err());
+
+        // Refreshing keeps the link and tells the owner what changed.
+        let update = UpdatePreview(tool);
+        let again =
+            update.call(&ctx, json!({"preview_id": out["preview_id"], "note": "new title"})).await.unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&again).unwrap()["url"], out["url"]);
+        assert!(owner.seen.lock().await[1].text.contains("🔄 Report\nnew title"));
+        assert!(update.call(&ctx, json!({"preview_id": "gone"})).await.is_err());
     }
 }

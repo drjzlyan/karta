@@ -32,6 +32,7 @@ const BASE_TOOLS: &[&str] = &[
     "save_skill",
     "request_secret",
     "show_preview",
+    "update_preview",
     "stop_preview",
     "send_message",
     "schedule_task",
@@ -187,10 +188,11 @@ impl Runtime {
         // Everyone can show their work, but starting a server runs a command.
         let given = |t: &str| def.file.tools.iter().any(|a| a == t);
         if !["*", "shell", "show_preview"].into_iter().any(given) {
-            tools.register(karta_gateway::tools::show_preview_without_servers(
-                self.gateway.clone(),
-                self.sandbox.clone(),
-            ));
+            for t in
+                karta_gateway::tools::previews_without_servers(self.gateway.clone(), self.sandbox.clone())
+            {
+                tools.register(t);
+            }
         }
         let team = TeamSection {
             me: def.file.name.clone(),

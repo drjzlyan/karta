@@ -117,6 +117,8 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
         call("delegate", json!({"to": "scout", "task": "look around"}))
     } else if text.contains("show the page") {
         call("show_preview", json!({"kind": "file", "target": "shop/index.html", "title": "Shop"}))
+    } else if let Some((_, id)) = text.split_once("refresh ") {
+        call("update_preview", json!({"preview_id": id, "note": "bigger title"}))
     } else if text.contains("show the server") {
         let port = text.split_whitespace().last().unwrap().parse::<u16>().unwrap();
         let command = format!("python3 -m http.server {port} --bind 127.0.0.1");
@@ -964,6 +966,13 @@ async fn every_agent_can_show_a_preview() {
     // The page's own files come along, but not hidden ones.
     assert_eq!(get(url.replace("index.html", "style.css")).await, (200, "h1 { color: teal }".into()));
     assert_eq!(get(url.replace("index.html", ".env")).await.0, 404);
+    // Refreshed after a change: same link, new content.
+    std::fs::write(shop.join("index.html"), "<h1>My bigger shop</h1>").unwrap();
+    let id = url.split("/a/").nth(1).unwrap().split('/').next().unwrap();
+    e.say_in_group(OWNER, &format!("@scout_bot refresh {id}"), None);
+    let (_, text, _) = e.expect("🔄 Shop").await;
+    assert!(text.contains("bigger title") && text.contains(&url), "{text}");
+    assert!(get(url.clone()).await.1.contains("My bigger shop"));
     // It is told what previews are.
     let asked = e.w.lock().unwrap().llm.last().unwrap()["messages"][0].to_string();
     assert!(asked.contains("show_preview"), "{asked}");
@@ -987,7 +996,7 @@ async fn every_agent_can_show_a_preview() {
         }
         let live = format!("http://127.0.0.1:{port}/");
         if let Ok(r) = http.get(&live).send().await
-            && r.text().await.unwrap_or_default().contains("My shop")
+            && r.text().await.unwrap_or_default().contains("My bigger shop")
         {
             break live;
         }
