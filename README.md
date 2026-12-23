@@ -50,6 +50,8 @@ Message any bot. `/help` lists the commands: `/status /stop /reset /model /previ
 
 Change the team by asking: `/team redesign add someone who writes my newsletter` shows what would change and waits for your yes. `/agent new scout looks things up` adds one directly, and `/team` helps you give it a bot. The token goes to the private key page, not the chat.
 
+To set up a machine without questions, copy [packaging/onboard.example.toml](packaging/onboard.example.toml), fill it in and run `karta onboard --non-interactive onboard.toml`. Keys come from environment variables or files, never from this file. Karta first lists everything that is missing, and changes the machine only with `system_changes = true`. At the end it tells you what only you can do, like pressing Start on each bot.
+
 Telegram usually lets one person create about five bots a day. An agent doesn't need its own: without one it works through the lead, and its questions and messages come from the lead's bot. `karta onboard telegram` adds its bot when you have one.
 
 With more than one agent, `karta onboard group` helps you put them all in one Telegram group. The lead answers there, unless you mention another bot (`@scout_bot look this up`) or reply to one. Only you can give orders, but everyone in the group can read the answers, and approvals still come to your private chat. When the lead hands work to a teammate, you see the task and the answer in the group. Handoffs from your private chats stay out of it; `show_private_handoffs = true` under `[telegram]` in `~/.karta/config.toml` shows them too.

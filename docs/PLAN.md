@@ -138,5 +138,5 @@ Phases 1 to 6 are built. Where the code differs from the plan above:
 - Only one port has to be reachable. A server preview is shown at `/` to whoever opened its link, one at a time, because many apps break under a path prefix. It shares an origin with the console, so it is served with a CSP sandbox like the files agents make.
 - `show_preview` returns at once, and your feedback arrives as the next message.
 - The sandbox is bubblewrap plus seccomp, without Landlock. Files are covered by bubblewrap; localhost is not restricted, so Chrome is controlled over a private pipe instead of its open debugging port.
-- Not built: `--non-interactive` onboarding, more channels. Letting other people use the bots was dropped: not needed.
+- Not built: more channels. Letting other people use the bots was dropped: not needed.
 - Added after the plan: the console (`crates/karta-console`), a page behind the gateway for editing everything. Sandboxed commands can reach the gateway on localhost and forge the Tailscale header, so it also needs a one-time link and a session key. The key is not a cookie, because cookies are sent to every port of a host and agents run dev servers there. For the same reason files and pages made by agents are served with a CSP sandbox.

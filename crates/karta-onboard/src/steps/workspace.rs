@@ -5,9 +5,13 @@ use karta_core::config::expand_tilde;
 use crate::{Onboard, ui};
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
-    std::fs::create_dir_all(&ob.paths.home)?;
     let ws = ui::input("Workspace folder (where agents work)", &ob.cfg.workspace)?;
     ob.cfg.workspace = ws;
+    create(ob)
+}
+
+pub fn create(ob: &Onboard) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&ob.paths.home)?;
     let dir = expand_tilde(&ob.cfg.workspace);
     for d in ["agents", "projects", "skills", "memory"] {
         std::fs::create_dir_all(dir.join(d))?;

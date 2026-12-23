@@ -1,9 +1,11 @@
 //! Step 7: Karta configures Tailscale itself (even if it's already set up):
 //! install/login check, HTTPS certs, operator, and Karta's own serve route.
 
+use std::io::Write;
 use std::time::Duration;
 
 use karta_tailscale::{ADMIN_DNS_URL, Status};
+use secrecy::{ExposeSecret, SecretString};
 
 use super::which;
 use crate::{Onboard, ui};
@@ -35,9 +37,11 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
                 "Next you get a login link. No account? Signing in there creates one, for example with Google,",
             );
             ui::info("GitHub or Apple. Remember which one you used: your phone needs the same.");
-            if let Some(url) = &st.auth_url {
+            if let Some(key) = &ob.auth_key {
+                connect(ob, key).await?;
+            } else if let Some(url) = &st.auth_url {
                 ui::qr(url);
-            } else if ui::confirm("Connect it now (sudo tailscale up)?", true)? {
+            } else if ui::allow("Connect it now (sudo tailscale up)?")? {
                 if ob.dry_run {
                     println!("  would run: sudo tailscale up --qr");
                 } else if !std::process::Command::new("sudo")
@@ -60,7 +64,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         }
     }
     ui::ok(&format!("connected as {}", st.dns_name));
-    if !st.has_phone && !ob.dry_run {
+    if !st.has_phone && !ob.dry_run && !ui::unattended() {
         ui::info("Your phone needs the Tailscale app too, signed in with the same account:");
         ui::qr("https://tailscale.com/download");
         ui::pause("Press Enter when the app says it is connected (or to do it later)")?;
@@ -85,12 +89,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     // 4. Operator, so the service user can manage its own serve routes.
     let user = ob.whoami();
     let can_serve = ts.serve_status().await.is_ok();
-    if !can_serve
-        || ui::confirm(
-            &format!("Make `{user}` a Tailscale operator (needed to add preview routes without root)?"),
-            true,
-        )?
-    {
+    let ask = format!("Make `{user}` a Tailscale operator (needed to add preview routes without root)?");
+    if (!can_serve && !ui::unattended()) || ui::allow(&ask)? {
         ob.ts_write(true).set_operator(&user).await?;
         ui::ok(&format!("{user} is a Tailscale operator"));
     }
@@ -145,10 +145,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
                 break;
             }
             None => {
-                if ui::confirm(
-                    &format!("Publish Karta on https://{}:{port} (tailnet only)?", st.dns_name),
-                    true,
-                )? {
+                if ui::allow(&format!("Publish Karta on https://{}:{port} (tailnet only)?", st.dns_name))? {
                     ob.ts_write(false).serve_add(port, &target).await?;
                     ui::ok("route added");
                 }
@@ -167,14 +164,29 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Log in with a key instead of a browser.
+async fn connect(ob: &Onboard, key: &SecretString) -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !ui::allow("Connect it now (sudo tailscale up)?")? {
+        return Ok(());
+    }
+    // In a file, because everyone on this machine can read command lines.
+    std::fs::create_dir_all(ob.paths.state_dir())?;
+    let file = ob.paths.state_dir().join("tailscale-auth-key");
+    let _ = std::fs::remove_file(&file);
+    let mut f = std::fs::File::options().write(true).create_new(true).mode(0o600).open(&file)?;
+    f.write_all(key.expose_secret().as_bytes())?;
+    let arg = format!("--auth-key=file:{}", file.display());
+    let r = ob.sys("sudo", &["tailscale", "up", &arg], Duration::from_secs(120)).await;
+    let _ = std::fs::remove_file(&file);
+    r.map(drop)
+}
+
 /// Install Tailscale, or explain how and wait. Returns its version.
 async fn install(ob: &Onboard) -> anyhow::Result<String> {
     let ts = ob.ts_read();
     if cfg!(target_os = "linux") {
-        if !ui::confirm(
-            "Install it now with Tailscale's own script (tailscale.com/install.sh, uses sudo)?",
-            true,
-        )? {
+        if !ui::allow("Install it now with Tailscale's own script (tailscale.com/install.sh, uses sudo)?")? {
             anyhow::bail!(
                 "install Tailscale from https://tailscale.com/download, then run `karta onboard tailscale`"
             );
@@ -205,7 +217,7 @@ async fn start_daemon(ob: &Onboard) -> anyhow::Result<Option<Status>> {
         return Ok(None);
     }
     ui::warn("Tailscale is installed, but its service isn't running.");
-    if !ui::confirm("Start it, now and at every boot?", true)? {
+    if !ui::allow("Start it, now and at every boot?")? {
         return Ok(None);
     }
     ob.sys("sudo", &["systemctl", "enable", "--now", "tailscaled"], Duration::from_secs(60)).await?;

@@ -37,6 +37,9 @@ enum Cmd {
         /// Print system commands instead of running them (answers are still saved).
         #[arg(long)]
         dry_run: bool,
+        /// Ask nothing: take the answers from this file (see packaging/onboard.example.toml).
+        #[arg(long, value_name = "ANSWERS.toml")]
+        non_interactive: Option<std::path::PathBuf>,
     },
     /// Without questions: create ~/.karta, the vault key, the workspace and one agent.
     Init {
@@ -148,7 +151,7 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             }
             Ok(())
         }
-        Cmd::Onboard { steps, dry_run } => {
+        Cmd::Onboard { steps, dry_run, non_interactive } => {
             let steps = steps
                 .iter()
                 .map(|s| {
@@ -156,7 +159,10 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
                         .with_context(|| format!("unknown step `{s}`; see `karta onboard --help`"))
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            karta_onboard::run(paths, steps, dry_run).await
+            match non_interactive {
+                Some(file) => karta_onboard::unattended::run(paths, steps, dry_run, &file).await,
+                None => karta_onboard::run(paths, steps, dry_run).await,
+            }
         }
         Cmd::Models => karta_onboard::run(paths, vec![karta_onboard::Step::Models], false).await,
         Cmd::AgentNew { name } => {
@@ -246,7 +252,7 @@ fn describe_key(src: &KeySource) -> String {
 }
 
 fn default_scopes(name: &str) -> Vec<String> {
-    if karta_providers::CHOICES.iter().any(|c| c.key == name) {
+    if name == "openai-compatible" || karta_providers::CHOICES.iter().any(|c| c.key == name) {
         vec!["provider".into()]
     } else if name.starts_with("telegram/") {
         vec!["telegram".into()]

@@ -32,8 +32,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     // Binary.
     let current = std::env::current_exe()?.display().to_string();
     let mut exec = current.clone();
-    if current != "/usr/local/bin/karta" && ui::confirm("Install this binary to /usr/local/bin/karta?", true)?
-    {
+    if current != "/usr/local/bin/karta" && ui::allow("Install this binary to /usr/local/bin/karta?")? {
         ob.sys("sudo", &["install", "-m", "755", &current, "/usr/local/bin/karta"], Duration::from_secs(30))
             .await?;
         exec = "/usr/local/bin/karta".into();
@@ -49,7 +48,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         ui::info(
             "Afterwards, add keys from the tailnet page (agents ask with request_secret) or with `sudo karta secret add`.",
         );
-        if ui::confirm("Seal the vault key now?", true)? {
+        if ui::allow_sealing("Seal the vault key now?")? {
             let key = key_file.display().to_string();
             let check = format!("{key}.check");
             ob.sys("sudo", &["mkdir", "-p", "/etc/karta"], Duration::from_secs(10)).await?;
@@ -84,7 +83,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     std::fs::create_dir_all(ob.paths.state_dir())?;
     std::fs::write(&tmp, &text)?;
     println!("\n{text}");
-    if !ui::confirm("Install and start this service?", true)? {
+    if !ui::allow("Install and start this service?")? {
         ui::info(&format!("Unit saved at {}", tmp.display()));
         return Ok(());
     }
