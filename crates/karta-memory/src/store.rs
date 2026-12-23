@@ -236,7 +236,8 @@ impl Store {
         &self,
         agent: &str,
         query: &str,
-        vector: Option<&[f32]>,
+        // With the lowest score that counts.
+        vector: Option<(&[f32], f32)>,
         limit: usize,
     ) -> anyhow::Result<Vec<Fact>> {
         let all = self.visible(agent)?;
@@ -260,11 +261,11 @@ impl Store {
             add(&ids, 1.0);
             direct.extend(ids.iter().take(5));
         }
-        if let Some(v) = vector {
+        if let Some((v, found)) = vector {
             let mut near: Vec<(i64, f32)> = all
                 .iter()
                 .filter_map(|(f, e)| Some((f.id, cosine(v, e.as_ref()?))))
-                .filter(|(_, c)| *c > 0.55)
+                .filter(|(_, c)| *c > found)
                 .collect();
             near.sort_by(|a, b| b.1.total_cmp(&a.1));
             let ids: Vec<i64> = near.iter().take(30).map(|(id, _)| *id).collect();
@@ -486,7 +487,7 @@ mod tests {
         assert!(r.iter().any(|f| f.text.contains("invoices")));
         assert!(!r.iter().any(|f| f.text.contains("tea") || f.text.contains("private")));
         // Meaning only: no words in common.
-        let r = s.recall("a", "beverage", Some(&[-0.9, 0.1]), 5).unwrap();
+        let r = s.recall("a", "beverage", Some((&[-0.9, 0.1], 0.55)), 5).unwrap();
         assert_eq!(r[0].text, "Kim likes green tea");
         // Punctuation and FTS operators in user text are harmless.
         s.recall("a", "\"NOT (shop* AND ^ : -", None, 5).unwrap();

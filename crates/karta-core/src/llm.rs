@@ -117,6 +117,30 @@ pub trait Provider: Send + Sync {
 #[async_trait]
 pub trait Embedder: Send + Sync {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
+
+    fn closeness(&self) -> Closeness {
+        Closeness::default()
+    }
+}
+
+/// How to read a model's scores (cosine). Every model has its own scale.
+#[derive(Debug, Clone, Copy)]
+pub struct Closeness {
+    /// A fact that answers the question.
+    pub found: f32,
+    /// Could be the same as the other fact, or an update of it. The score
+    /// can't tell which ("at 2 am", "at 4 am" are nearly equal), so a model
+    /// is asked.
+    pub related: f32,
+    /// Put before a fact and before a question.
+    pub prefixes: [&'static str; 2],
+}
+
+/// For nomic-embed-text.
+impl Default for Closeness {
+    fn default() -> Self {
+        Self { found: 0.55, related: 0.72, prefixes: ["search_document: ", "search_query: "] }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

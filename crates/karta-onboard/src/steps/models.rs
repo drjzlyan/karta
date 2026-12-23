@@ -2,6 +2,7 @@
 
 use std::time::Instant;
 
+use karta_core::config::BUILT_IN_EMBEDDING;
 use karta_core::llm::{ChatRequest, Message, Provider, ToolSpec};
 use karta_providers::Backend;
 use serde_json::json;
@@ -13,7 +14,7 @@ const ROLES: &[(&str, &str)] = &[
     ("small", "cheap jobs (summaries, memory)"),
     ("vision", "screenshots and images"),
     ("background", "slow background work (nightly sleep)"),
-    ("embedding", "memory search embeddings"),
+    ("embedding", "memory search"),
 ];
 
 const ALIASES: &[&str] =
@@ -27,13 +28,14 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
 
     for (role, what) in ROLES {
         let current = ob.cfg.models.resolve(role);
-        if *role == "embedding" && !p.embeds() {
-            ui::info("Claude has no embeddings, so memory finds things by words and connections.");
-            continue;
+        if *role == "embedding" && current == BUILT_IN_EMBEDDING && !p.can_embed() {
+            continue; // nothing else to choose
         }
         let mut choices: Vec<String> = vec![format!("keep {current}")];
         if *role == "embedding" {
-            choices.extend(live.iter().filter(|m| m.contains("embed")).cloned());
+            ui::info("Memory search: `built-in` runs on this machine, is free and knows English.");
+            choices.extend((current != BUILT_IN_EMBEDDING).then(|| BUILT_IN_EMBEDDING.to_string()));
+            choices.extend(live.iter().filter(|m| p.can_embed() && m.contains("embed")).cloned());
         } else {
             if ob.cfg.provider.kind == "synthetic" {
                 choices.extend(ALIASES.iter().map(|s| s.to_string()));

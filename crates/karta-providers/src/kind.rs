@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use karta_core::config::{KartaConfig, load_agents};
+use karta_core::config::{BUILT_IN_EMBEDDING, KartaConfig, load_agents};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -69,7 +69,7 @@ pub const CHOICES: [Choice; 3] = [
             ("small", "claude-haiku-5-5"),
             ("vision", "claude-sonnet-5-6"),
             ("background", "claude-haiku-5-5"),
-            ("embedding", NO_EMBEDDING),
+            ("embedding", BUILT_IN_EMBEDDING),
         ],
     },
 ];
@@ -108,4 +108,26 @@ pub fn switch_to(cfg: &mut KartaConfig, to: &Choice, agents: &Path) -> anyhow::R
         cfg.models.roles.insert(role.into(), model.into());
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_providers_own_embeddings_come_first() {
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = KartaConfig::default();
+        let own = [
+            ("openai", "text-embedding-3-small"),
+            ("anthropic", BUILT_IN_EMBEDDING),
+            ("synthetic", "hf:nomic-ai/nomic-embed-text-v1.5"),
+        ];
+        for (kind, model) in own {
+            switch_to(&mut cfg, choice(kind).unwrap(), d.path()).unwrap();
+            assert_eq!(cfg.models.resolve("embedding"), model);
+            let b = crate::Backend::from_config(&cfg, "k".into()).unwrap();
+            assert_eq!(b.embeds(), model != BUILT_IN_EMBEDDING);
+        }
+    }
 }

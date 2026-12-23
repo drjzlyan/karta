@@ -379,7 +379,8 @@ const pages = {
     const s = await api('GET', '/settings');
     const what = { main: 'Thinking and planning', small: 'Quick jobs', vision: 'Looking at images', background: 'Work at night', embedding: 'Searching memory' };
     const known = h('datalist', { id: 'known' }, s.available.map((m) => h('option', { value: m })));
-    const models = Object.entries(s.models).map(([r, m]) => [r, h('input', { value: m, list: r === 'embedding' ? undefined : 'known', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' })]);
+    const search = h('datalist', { id: 'search' }, ['built-in', ...s.available.filter((m) => m.includes('embed'))].map((m) => h('option', { value: m })));
+    const models = Object.entries(s.models).map(([r, m]) => [r, h('input', { value: m, list: r === 'embedding' ? 'search' : 'known', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' })]);
     const sleep = h('input', { type: 'time', value: s.automation.sleep_at }), beat = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.heartbeat_minutes }), doc = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.doctor_hours });
     const rpm = h('input', { type: 'number', inputmode: 'numeric', min: 1, value: s.requests_per_minute }), wait = h('input', { type: 'number', inputmode: 'numeric', min: 30, value: s.approval_timeout_secs });
     // A server of the owner's own is only in config.toml.
@@ -391,9 +392,9 @@ const pages = {
       for (const [, i] of models) i.disabled = other;
     });
     return [
-      h('h1', null, 'Settings'), h('h2', null, 'Models'), known,
+      h('h1', null, 'Settings'), h('h2', null, 'Models'), known, search,
       field('Provider', provider), hint,
-      models.map(([r, i]) => field(what[r] || r, i, what[r] && `Used as “${r}”.`)),
+      models.map(([r, i]) => field(what[r] || r, i, what[r] && `Used as “${r}”.${r === 'embedding' ? ' “built-in” runs on this machine: free, no key, English only. Other languages are found by words.' : ''}`)),
       field('Model calls per minute, at most', rpm),
       h('h2', null, 'On its own'),
       field('Sort memories every night at', sleep, 'Empty turns this off.'), field('Go through checklists every … minutes', beat, '0 turns this off. Each time uses model calls.'),

@@ -80,6 +80,9 @@ impl Default for ProviderConfig {
     }
 }
 
+/// The `embedding` model that ships with Karta, for providers without one.
+pub const BUILT_IN_EMBEDDING: &str = "built-in";
+
 /// Named model roles → model ids. Agents refer to roles ("main") or to a raw id.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelsConfig {

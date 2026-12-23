@@ -5,16 +5,17 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use karta_browser::Browsers;
-use karta_core::config::{AgentDef, KartaConfig, KartaPaths, load_agents};
+use karta_core::config::{AgentDef, BUILT_IN_EMBEDDING, KartaConfig, KartaPaths, load_agents};
 use karta_core::guard::{AuditGuard, Guard};
 use karta_core::hooks::JsonLog;
+use karta_core::llm::Embedder;
 use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
 use karta_core::team::{AgentDirectory, Delegate};
 use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
-use karta_memory::Memory;
+use karta_memory::{BuiltIn, Memory};
 use karta_providers::Backend;
 use karta_scheduler::Scheduler;
 use karta_skills::SkillStore;
@@ -115,16 +116,31 @@ impl Runtime {
         let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone());
         let souls: BTreeMap<_, _> =
             agents.iter().map(|a| (a.file.name.clone(), a.dir.join("SOUL.md"))).collect();
+        let embedding = config.models.resolve("embedding");
+        let built_in = embedding == BUILT_IN_EMBEDDING;
+        let embedder: Option<Arc<dyn Embedder>> = if built_in {
+            Some(Arc::new(BuiltIn::load()?))
+        } else {
+            provider.embeds().then(|| provider.clone() as _)
+        };
+        let embeds = embedder.is_some();
         let memory = Memory::open(
             &ws.join("memory"),
             &state.join("memory.db"),
-            provider.embeds().then(|| provider.clone() as Arc<dyn karta_core::llm::Embedder>),
+            embedder,
             provider.clone(),
             vec![config.models.resolve("background"), config.models.resolve("small")],
             souls,
         )?;
-        if provider.embeds() {
-            memory.uses_embeddings_of(&config.models.resolve("embedding"))?;
+        if embeds {
+            memory.uses_embeddings_of(if built_in { BuiltIn::NAME } else { &embedding })?;
+        }
+        // After a change of model, don't wait for the night.
+        if built_in {
+            memory.fill_in().await; // takes no time
+        } else if embeds {
+            let memory = memory.clone();
+            tokio::spawn(async move { memory.fill_in().await });
         }
         let browsers = Browsers::new(state.join("browser"));
         let scheduler = Scheduler::open(state.join("schedule.json"));

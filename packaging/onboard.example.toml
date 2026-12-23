@@ -26,7 +26,7 @@ kind = "synthetic" # or openai, anthropic, openai-compatible (needs base_url and
 key = { env = "KARTA_PROVIDER_KEY" }
 
 # Only where you don't want the provider's usual models:
-# main, small, vision, background, embedding
+# main, small, vision, background, embedding (memory search; "built-in" runs on this machine)
 [models]
 # main = "syn:large:text"
 
