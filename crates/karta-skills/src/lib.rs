@@ -6,6 +6,8 @@
 //! `save_skill` (the owner approves each save, because skills shape every
 //! later turn).
 
+pub mod find;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -288,6 +290,9 @@ impl Tool for SaveSkill {
 
 pub fn register(reg: &mut ToolRegistry, store: Arc<SkillStore>) {
     reg.register(Arc::new(UseSkill(store.clone())));
+    let dir = Arc::new(find::Directory::default());
+    reg.register(Arc::new(find::FindSkills(dir.clone())));
+    reg.register(Arc::new(find::InstallSkill { store: store.clone(), dir }));
     reg.register(Arc::new(SaveSkill(store)));
 }
 

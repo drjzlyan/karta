@@ -18,6 +18,7 @@
 //! ```
 
 pub mod api;
+pub mod registry;
 pub mod script;
 
 use std::collections::BTreeMap;
@@ -489,5 +490,6 @@ impl Tool for AddMcpServer {
 pub fn register(reg: &mut ToolRegistry, hub: Arc<McpHub>) {
     reg.register(Arc::new(McpApi(hub.clone())));
     reg.register(Arc::new(RunCode(hub.clone())));
+    reg.register(Arc::new(registry::FindMcpServers(Default::default())));
     reg.register(Arc::new(AddMcpServer(hub)));
 }

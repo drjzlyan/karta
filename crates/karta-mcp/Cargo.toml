@@ -13,6 +13,7 @@ async-trait.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
 karta-tools.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
@@ -23,6 +24,7 @@ secrecy.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tempfile.workspace = true
+wiremock.workspace = true
 
 [lints]
 workspace = true

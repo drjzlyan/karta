@@ -40,6 +40,23 @@ const BASE_TOOLS: &[&str] = &[
     "cancel_scheduled",
 ];
 
+/// What everyday work needs. On for every agent unless its `basic_tools` is off.
+const BASIC_TOOLS: &[&str] = &[
+    "web_search",
+    "web_fetch",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "list_dir",
+    "shell",
+    "find_skills",
+    "install_skill",
+    "find_mcp_servers",
+    "add_mcp_server",
+    "mcp_api",
+    "run_code",
+];
+
 pub struct Runtime {
     pub paths: KartaPaths,
     pub config: KartaConfig,
@@ -178,6 +195,9 @@ impl Runtime {
         };
         let mut allow = def.file.tools.clone();
         allow.extend(BASE_TOOLS.iter().map(|s| s.to_string()));
+        if def.file.basic_tools {
+            allow.extend(BASIC_TOOLS.iter().map(|s| s.to_string()));
+        }
         if !def.file.delegates_to.is_empty() {
             allow.push("delegate".into());
         }
@@ -187,7 +207,7 @@ impl Runtime {
         }
         // Everyone can show their work, but starting a server runs a command.
         let given = |t: &str| def.file.tools.iter().any(|a| a == t);
-        if !["*", "shell", "show_preview"].into_iter().any(given) {
+        if !def.file.basic_tools && !["*", "shell", "show_preview"].into_iter().any(given) {
             for t in
                 karta_gateway::tools::previews_without_servers(self.gateway.clone(), self.sandbox.clone())
             {
@@ -271,9 +291,17 @@ mod tests {
     #[tokio::test]
     async fn allowlists_keep_base_tools_and_drop_the_rest() {
         let dir = tempfile::tempdir().unwrap();
-        let rt = runtime(dir.path(), "name = \"a\"\ntools = [\"read_file\"]\n").await;
-        let agent = rt.build_agent(&rt.agents[0], Arc::new(AllowAll), Arc::new(StderrNotifier)).unwrap();
-        let names = agent.tool_names();
+        let toml = "name = \"a\"\ntools = [\"read_file\"]\n";
+        let rt = runtime(dir.path(), toml).await;
+        let names = |rt: &Runtime| {
+            rt.build_agent(&rt.agents[0], Arc::new(AllowAll), Arc::new(StderrNotifier)).unwrap().tool_names()
+        };
+        let basic = names(&rt);
+        assert!(BASIC_TOOLS.iter().all(|t| basic.contains(&t.to_string())), "{basic:?}");
+        assert!(!basic.contains(&"browser_open".into()));
+
+        let rt = runtime(tempfile::tempdir().unwrap().path(), &format!("{toml}basic_tools = false\n")).await;
+        let names = names(&rt);
         assert!(names.contains(&"read_file".into()) && names.contains(&"remember".into()));
         assert!(names.contains(&"show_preview".into()));
         assert!(!names.contains(&"shell".into()) && !names.contains(&"delegate".into()));

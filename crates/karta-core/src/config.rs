@@ -288,6 +288,10 @@ pub struct AgentFile {
     /// Tool allowlist; `*` = every registered tool.
     #[serde(default = "default_agent_tools")]
     pub tools: Vec<String>,
+    /// Also give it web search, files, the command line, and finding and using
+    /// skills and MCP servers. Off = only what `tools` lists.
+    #[serde(default = "default_true")]
+    pub basic_tools: bool,
     /// Secret handle of this member's Telegram bot token.
     #[serde(default)]
     pub telegram_bot: Option<String>,
