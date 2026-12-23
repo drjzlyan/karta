@@ -36,9 +36,19 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     ) {
         anyhow::bail!(errs.join("; "));
     }
+    if let Some(n) = crate::bots::note(new_bots(ob, &spec).await?, &ob.paths.state_dir()) {
+        ui::info(&n);
+    }
     team::write(&spec, &ws)?;
     ui::ok(&format!("wrote {} agent(s) to {}", spec.members.len(), ob.cfg.agents_dir().display()));
     Ok(())
+}
+
+/// How many members have no bot yet.
+async fn new_bots(ob: &Onboard, spec: &TeamSpec) -> anyhow::Result<usize> {
+    use karta_core::SecretStore;
+    let have: Vec<String> = ob.vault()?.list().await?.into_iter().map(|m| m.name).collect();
+    Ok(spec.members.iter().filter(|m| !have.contains(&format!("telegram/{}", m.name))).count())
 }
 
 /// `karta agent new`: one more member next to the existing ones.
@@ -107,6 +117,7 @@ pub async fn design(ob: &Onboard) -> anyhow::Result<TeamSpec> {
     if let Some(owner) = super::profile::read(&ob.cfg.workspace_dir().join("memory").join("USER.md")) {
         description.push_str(&format!("\n\nAbout the owner:\n{owner}"));
     }
+    description.push_str(&format!("\n\n{}", crate::bots::advice(&ob.paths.state_dir())));
     println!("  Designing your team…");
     let mut spec = team::generate(&p, &model, &description, None, None, &roles, &tools).await?;
     loop {

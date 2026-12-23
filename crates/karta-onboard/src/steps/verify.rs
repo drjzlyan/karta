@@ -50,7 +50,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         .copied()
         .ok_or_else(|| anyhow::anyhow!("not paired yet; run `karta onboard telegram`"))?;
     let notifier =
-        TelegramNotifier { bot: make_bot(token.expose_secret(), &ob.cfg.telegram), fallback: None };
+        TelegramNotifier { bot: Some(make_bot(token.expose_secret(), &ob.cfg.telegram)), fallback: None };
     let origin = Origin::new("telegram", lead.file.name.clone(), owner.to_string());
 
     with_service_paused(ob, async |ob| round_trips(ob, &notifier, &origin).await).await

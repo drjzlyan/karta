@@ -109,6 +109,8 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
         say(format!("tool said: {text}"))
     } else if text.contains("write it") {
         call("write_file", json!({"path": "hello.txt", "content": "hi"}))
+    } else if text.contains("have scout clean") {
+        call("delegate", json!({"to": "scout", "task": "danger"}))
     } else if text.contains("danger") {
         call("shell", json!({"command": "rm -rf build && echo removed"}))
     } else if text.contains("need a key") {
@@ -936,6 +938,65 @@ async fn interrupted_onboarding_starts_the_service_again() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// Telegram limits how many bots a person can create in a day, so an agent has
+/// to be useful before it has one.
+#[tokio::test]
+async fn an_agent_without_a_bot_works_through_the_lead() {
+    let e = Env::new().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    e.cli(&["secret", "rm", "telegram/scout"], "").await;
+
+    // Setup lets the owner skip it.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.args(["onboard", "telegram"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");
+    let term = rexpect::process::PtyProcess::new(cmd).unwrap();
+    let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = output.clone();
+    std::thread::spawn(move || {
+        let mut b = [0; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
+            sink.lock().unwrap().extend_from_slice(&b[..n]);
+        }
+    });
+    let (mut all, mut answered) = (String::new(), 0);
+    let start = Instant::now();
+    while !plain(&all).contains("Done. Run `karta doctor`") {
+        assert!(start.elapsed() < Duration::from_secs(40), "stuck. Screen:\n{}", plain(&all));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        if now != all {
+            all = now;
+            continue;
+        }
+        let tap = e.w.lock().unwrap().sent.extract_if(.., |(_, t, _)| t.contains("tap")).next();
+        if let Some((_, _, kb)) = tap {
+            e.press(kb[0][0]["callback_data"].as_str().unwrap());
+        }
+        if open_question(&plain(&all[answered..])).is_some() {
+            answered = all.len();
+            std::io::Write::write_all(&mut keyboard, b"\r").unwrap();
+        }
+    }
+    let screen = plain(&all);
+    assert!(
+        screen.contains("scout works through main for now") && !screen.contains("step failed"),
+        "{screen}"
+    );
+
+    let karta = e.start();
+    e.say(OWNER, "have scout clean");
+    let (bot, text, kb) = e.expect("scout wants to run shell").await;
+    assert_eq!(&bot[..1], "1", "asked through the lead's bot: {text}");
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    e.expect("removed").await;
+    e.say(OWNER, "/team");
+    e.expect("scout — looks around (no bot yet, ask me instead)").await;
+    stop(karta).await;
 }
 
 /// Scout's own tool list is just `read_file`. It can still show its work, but

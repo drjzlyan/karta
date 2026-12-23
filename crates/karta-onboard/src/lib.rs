@@ -5,6 +5,7 @@
 //! on their own (`karta onboard tailscale`), and `--dry-run` prints system
 //! commands (sudo, tailscale, systemctl) instead of running them.
 
+pub mod bots;
 pub mod doctor;
 pub mod steps;
 pub mod team;

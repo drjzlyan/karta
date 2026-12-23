@@ -44,6 +44,12 @@ pub fn secret(prompt: &str) -> anyhow::Result<String> {
     Ok(Password::with_theme(&theme()).with_prompt(prompt).interact()?)
 }
 
+/// Like [`secret`], but Enter alone means "not now".
+pub fn secret_or_skip(prompt: &str) -> anyhow::Result<Option<String>> {
+    let s = Password::with_theme(&theme()).with_prompt(prompt).allow_empty_password(true).interact()?;
+    Ok(Some(s).filter(|s| !s.trim().is_empty()))
+}
+
 pub fn select(prompt: &str, items: &[String], default: usize) -> anyhow::Result<usize> {
     Ok(Select::with_theme(&theme())
         .with_prompt(prompt)
