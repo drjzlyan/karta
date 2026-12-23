@@ -11,10 +11,6 @@ use crate::store::{Fact, NewFact};
 
 const CHUNK: usize = 24_000;
 const MAX_EPISODES: usize = 1_000;
-/// Same fact in other words.
-const SAME: f32 = 0.94;
-/// Close enough that it could be an update of the old one.
-const RELATED: f32 = 0.72;
 
 #[derive(Debug, Default, PartialEq)]
 pub struct SleepReport {
@@ -93,7 +89,7 @@ impl Memory {
     /// Consolidate one agent's new conversations.
     pub async fn sleep(&self, agent: &str) -> anyhow::Result<SleepReport> {
         let mut report = SleepReport::default();
-        self.backfill_embeddings().await;
+        self.fill_in().await;
         let key = format!("consolidated:{agent}");
         let after: i64 = self.db().get_state(&key)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         let episodes = self.db().episodes_after(agent, after, MAX_EPISODES)?;
@@ -157,19 +153,17 @@ impl Memory {
         }
         let vectors = self.embed_docs(&facts.iter().map(|f| f.text.clone()).collect::<Vec<_>>()).await;
 
+        let closeness = self.closeness();
         let mut pairs: Vec<(Fact, i64, String)> = Vec::new();
         for (i, f) in facts.into_iter().enumerate() {
             let vector = vectors.as_ref().map(|v| v[i].clone());
             let importance =
                 f.importance.as_f64().or_else(|| f.importance.as_str()?.parse().ok()).unwrap_or(2.0);
             let near = match &vector {
-                Some(v) => self.db().similar(agent, v, RELATED, 3)?,
+                Some(v) => self.db().similar(agent, v, closeness.related, 3)?,
                 None => Vec::new(),
             };
-            let words_same =
-                self.db().facts(agent)?.into_iter().find(|o| o.text.eq_ignore_ascii_case(&f.text));
-            let same =
-                words_same.or_else(|| near.first().filter(|(_, c)| *c >= SAME).map(|(f, _)| f.clone()));
+            let same = self.db().facts(agent)?.into_iter().find(|o| o.text.eq_ignore_ascii_case(&f.text));
             if let Some(old) = same {
                 self.db().strengthen(old.id, 0.5)?;
                 self.db().raise_importance(old.id, importance)?;
@@ -232,9 +226,10 @@ impl Memory {
         Ok(())
     }
 
-    /// Facts saved while the embedding service was down.
-    async fn backfill_embeddings(&self) {
-        let Ok(missing) = self.db().missing_embeddings(200) else { return };
+    /// Vectors for facts saved while the embedding service was down, or
+    /// before the model changed.
+    pub async fn fill_in(&self) {
+        let Ok(missing) = self.db().missing_embeddings(10_000) else { return };
         for part in missing.chunks(32) {
             let texts: Vec<String> = part.iter().map(|(_, t)| t.clone()).collect();
             let Some(vs) = self.embed_docs(&texts).await else { return };

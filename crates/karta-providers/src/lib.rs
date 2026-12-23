@@ -20,9 +20,10 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
-use karta_core::config::KartaConfig;
+use karta_core::config::{BUILT_IN_EMBEDDING, KartaConfig};
 use karta_core::llm::{
-    ChatRequest, ChatResponse, Embedder, Message, Provider, Role, SearchHit, ToolCall, Usage, WebSearch,
+    ChatRequest, ChatResponse, Closeness, Embedder, Message, Provider, Role, SearchHit, ToolCall, Usage,
+    WebSearch,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -110,9 +111,14 @@ impl Backend {
         self
     }
 
-    /// Whether it can turn text into vectors for memory search.
+    /// Whether this provider has models that turn text into vectors.
+    pub fn can_embed(&self) -> bool {
+        self.kind != Kind::Claude
+    }
+
+    /// Whether memory search uses this provider.
     pub fn embeds(&self) -> bool {
-        self.kind != Kind::Claude && self.embedding_model != NO_EMBEDDING
+        self.can_embed() && ![NO_EMBEDDING, BUILT_IN_EMBEDDING].contains(&self.embedding_model.as_str())
     }
 
     /// While on, background requests that count against the plan are refused,
@@ -427,6 +433,14 @@ impl Provider for Backend {
 
 #[async_trait]
 impl Embedder for Backend {
+    fn closeness(&self) -> Closeness {
+        // OpenAI's scores are much lower than nomic's for the same texts.
+        if self.embedding_model.starts_with("text-embedding-3") {
+            return Closeness { found: 0.3, related: 0.55, prefixes: ["", ""] };
+        }
+        Closeness::default()
+    }
+
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         #[derive(Deserialize)]
         struct Resp {

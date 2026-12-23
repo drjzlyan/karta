@@ -11,9 +11,9 @@ use anyhow::{Context, bail};
 use karta_channels::Owners;
 use karta_channels::telegram::make_bot;
 use karta_core::SecretStore;
-use karta_core::config::{KartaPaths, expand_tilde, load_agents};
+use karta_core::config::{BUILT_IN_EMBEDDING, KartaPaths, expand_tilde, load_agents};
 use karta_core::secret::parse_handle;
-use karta_providers::{Backend, Kind, NO_EMBEDDING, choice, switch_to};
+use karta_providers::{Backend, Kind, choice, switch_to};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use teloxide::prelude::Requester;
@@ -390,7 +390,7 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
                 for r in ROLES {
                     next.models.roles.insert(r.into(), main.clone());
                 }
-                next.models.roles.insert("embedding".into(), NO_EMBEDDING.into());
+                next.models.roles.insert("embedding".into(), BUILT_IN_EMBEDDING.into());
             }
         }
     }

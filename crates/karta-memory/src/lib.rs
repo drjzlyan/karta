@@ -11,6 +11,7 @@
 //! If the embedding service is down, recall works on words and connections
 //! alone and missing vectors are filled in later.
 
+mod built_in;
 mod sleep;
 mod store;
 mod tools;
@@ -22,8 +23,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use karta_core::hooks::MemoryHook;
-use karta_core::llm::{Embedder, Message, Provider, Role};
+use karta_core::llm::{Closeness, Embedder, Message, Provider, Role};
 
+pub use built_in::BuiltIn;
 pub use sleep::SleepReport;
 pub use store::{Fact, NewFact, Store};
 pub use tools::register;
@@ -64,21 +66,25 @@ impl Memory {
     }
 
     /// Vectors of different models can't be compared. After a change, the old
-    /// ones are dropped and made again at night.
+    /// ones are dropped, and made again by [`Memory::fill_in`] or at night.
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
         self.db().uses_embeddings_of(model)
     }
 
-    // nomic-embed-text expects these task prefixes.
+    fn closeness(&self) -> Closeness {
+        self.embedder.as_ref().map(|e| e.closeness()).unwrap_or_default()
+    }
+
     async fn embed_docs(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
-        self.embed(texts.iter().map(|t| format!("search_document: {t}")).collect(), Duration::from_secs(60))
-            .await
+        let [before, _] = self.closeness().prefixes;
+        self.embed(texts.iter().map(|t| format!("{before}{t}")).collect(), Duration::from_secs(60)).await
     }
 
     async fn embed_query(&self, text: &str) -> Option<Vec<f32>> {
         let q: String = text.chars().take(2_000).collect();
+        let [_, before] = self.closeness().prefixes;
         // The owner is waiting: use words only if this is slow.
-        self.embed(vec![format!("search_query: {q}")], Duration::from_secs(4)).await?.pop()
+        self.embed(vec![format!("{before}{q}")], Duration::from_secs(4)).await?.pop()
     }
 
     async fn embed(&self, texts: Vec<String>, limit: Duration) -> Option<Vec<Vec<f32>>> {
@@ -99,7 +105,8 @@ impl Memory {
 
     pub async fn recall(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
         let v = self.embed_query(query).await;
-        self.db().recall(agent, query, v.as_deref(), limit)
+        let found = self.closeness().found;
+        self.db().recall(agent, query, v.as_deref().map(|v| (v, found)), limit)
     }
 
     pub async fn remember(
@@ -243,7 +250,7 @@ mod tests {
             Mutex::new(vec![
                 json!({"facts": [fact("Owner deploys the server on Friday"), fact("Owner drinks coffee")]}),
                 json!({"facts": [fact("Owner deploys the server on Monday"), fact("The owner drinks coffee a lot")]}),
-                json!({"verdicts": [{"pair": 0, "verdict": "outdated"}, {"pair": 99, "verdict": "same"}]}),
+                json!({"verdicts": [{"pair": 0, "verdict": "outdated"}, {"pair": 1, "verdict": "same"}, {"pair": 99, "verdict": "same"}]}),
             ]),
             Mutex::new(vec![]),
         ));
@@ -281,5 +288,40 @@ mod tests {
         assert!(m.context("b", "owner deploys").await.contains("Monday"));
         assert_eq!(m.recent("a", "telegram:1").await.len(), 2);
         assert!(p.1.lock().unwrap().iter().all(|r| r.background));
+    }
+
+    /// The built-in model scores these two 0.97. Nothing may be merged on
+    /// the score alone, or the change would be lost.
+    #[tokio::test]
+    async fn a_changed_number_is_a_change() {
+        let d = tempfile::tempdir().unwrap();
+        let fact = json!({"text": "The backup runs at 4 am", "importance": 3, "entities": [], "about_owner_or_team": true});
+        let p = Arc::new(Script(
+            Mutex::new(vec![
+                json!({"facts": [fact]}),
+                json!({"verdicts": [{"pair": 0, "verdict": "outdated"}]}),
+            ]),
+            Mutex::new(vec![]),
+        ));
+        let open = |e: Arc<dyn Embedder>| {
+            let models = vec!["small".into()];
+            Memory::open(d.path(), &d.path().join("m.db"), Some(e), p.clone(), models, BTreeMap::new())
+                .unwrap()
+        };
+        let old = open(Arc::new(Words));
+        old.remember("a", "The backup runs at 2 am", 3.0, vec![], true).await.unwrap();
+        old.remember("a", "Owner wants dark themes in every app", 3.0, vec![], true).await.unwrap();
+        drop(old);
+
+        // Another model than before: the old facts get new vectors.
+        let m = open(Arc::new(BuiltIn::load().unwrap()));
+        m.uses_embeddings_of(BuiltIn::NAME).unwrap();
+        m.fill_in().await;
+        let r = m.recall("a", "which colours for the UI?", 1).await.unwrap();
+        assert!(r[0].text.contains("dark themes"));
+
+        m.record("a", "telegram:1", Role::User, "the backup now runs at 4").await;
+        let r = m.sleep("a").await.unwrap();
+        assert_eq!((r.merged, r.changed.len()), (0, 1));
     }
 }

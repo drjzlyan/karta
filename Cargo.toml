@@ -57,6 +57,8 @@ seccompiler = "0.5"
 libc = "0.2"
 rmcp = { version = "3", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 rquickjs = { version = "0.15", features = ["futures"] }
+# `wasm` only means: pure Rust, no C++, no downloads.
+model2vec-rs = { version = "0.6", default-features = false, features = ["wasm"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 chromiumoxide = "0.9"
 croner = { version = "5", features = ["chrono"] }

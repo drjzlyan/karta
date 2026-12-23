@@ -132,7 +132,7 @@
 ## Status
 Phases 1 to 6 are built. Where the code differs from the plan above:
 - Vectors are compared in Rust instead of `sqlite-vec`: loading that extension needs `unsafe`, which the workspace forbids, and a personal memory is small enough.
-- No local `fastembed`: when embeddings are down, recall uses words and entities, and missing vectors are filled in at night.
+- Memory search uses the provider's embeddings. Providers without any (Claude) use a small model compiled into Karta (`potion-base-8M`) instead of `fastembed`. When a provider's embeddings are down, recall uses words and entities, and missing vectors are filled in at the next start or at night.
 - The scheduler is a small file-backed loop with `croner` instead of `tokio-cron-scheduler`, so tasks survive restarts.
 - The vault uses XChaCha20-Poly1305 directly instead of `age`.
 - Only one port has to be reachable. A server preview is shown at `/` to whoever opened its link, one at a time, because many apps break under a path prefix. It shares an origin with the console, so it is served with a CSP sandbox like the files agents make.
