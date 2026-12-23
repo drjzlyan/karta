@@ -100,8 +100,15 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             json!({"name": name, "role": role, "lead": lead, "model_role": "main", "tools": ["read_file"],
                 "soul": "You help.", "delegates_to": to})
         };
-        let members =
-            [member("vega", "lead", true, json!(["scout"])), member("scout", "research", false, json!([]))];
+        let redesign = req["messages"].to_string().contains("add a writer");
+        let members = if redesign {
+            let mut lead = member("main", "lead", true, json!(["quill"]));
+            lead["soul"] = json!("UNCHANGED");
+            lead["tools"] = json!([]);
+            [lead, member("quill", "writes", false, json!([]))]
+        } else {
+            [member("vega", "lead", true, json!(["scout"])), member("scout", "research", false, json!([]))]
+        };
         call("propose_team", json!({"team_name": "shop", "members": members}))
     } else if req["tools"][0]["function"]["name"] == "get_weather" {
         call("get_weather", json!({"city": "Pune"}))
@@ -938,6 +945,79 @@ async fn interrupted_onboarding_starts_the_service_again() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn the_team_changes_from_telegram() {
+    let e = Env::new().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    let agents = e.dir.path().join("ws/agents");
+    std::fs::write(agents.join("main/SOUL.md"), "Written by the owner.\n").unwrap();
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    let task = json!([{"id": "t1", "agent": "scout", "chat": "1", "prompt": "x", "next": "2099-01-01T00:00:00+00:00"}]);
+    std::fs::write(e.home().join("state/schedule.json"), task.to_string()).unwrap();
+    let karta = e.start();
+    let restarted = async |times: usize| {
+        let start = Instant::now();
+        while e.log().matches("karta is running").count() <= times {
+            assert!(start.elapsed() < Duration::from_secs(20), "no restart:\n{}", e.log());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    restarted(0).await;
+
+    // Saying no changes nothing.
+    e.say(OWNER, "/team redesign drop scout, add a writer");
+    let (_, text, kb) = e.expect("➕ quill — writes").await;
+    assert!(text.contains("➖ scout leaves") && text.contains("hands work to: quill"), "{text}");
+    assert!(!text.contains("character"), "{text}");
+    e.press(kb[0][1]["callback_data"].as_str().unwrap());
+    e.expect("the team stays as it is").await;
+    assert!(agents.join("scout").exists() && !agents.join("quill").exists());
+
+    e.say(OWNER, "/team redesign drop scout, add a writer");
+    let (_, _, kb) = e.expect("➕ quill — writes").await;
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    e.expect("The team is changed").await;
+    restarted(1).await;
+    assert!(!agents.join("scout").exists() && agents.join("quill").exists());
+    assert_eq!(std::fs::read_to_string(agents.join("main/SOUL.md")).unwrap(), "Written by the owner.\n");
+    assert!(!std::fs::read_to_string(e.home().join("state/schedule.json")).unwrap().contains("t1"));
+
+    // A bot for the new one. The token goes to the key page, not the chat.
+    let give = async |token: &str| {
+        e.say(OWNER, "/team");
+        let (_, text, kb) = e.expect("quill has no bot yet").await;
+        let url = kb[0][0]["url"].as_str().map(String::from);
+        let url = url.unwrap_or_else(|| text.split_whitespace().last().unwrap().to_string());
+        let path = url.split_once("/vault/new/").unwrap().1.to_string();
+        let r = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{}/vault/new/{path}", e.gateway))
+            .header("Tailscale-User-Login", "me@example.com")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("value={token}"));
+        assert_eq!(r.send().await.unwrap().status(), 200);
+    };
+    give("1:lead").await;
+    e.expect("that is the bot of main").await;
+    give("3:quill").await;
+    e.expect("quill has its own bot now").await;
+    restarted(2).await;
+    e.say(OWNER, "/team");
+    let (_, text, _) = e.expect("quill — writes").await;
+    assert!(!text.contains("no bot yet"), "{text}");
+
+    // One more, by name.
+    e.say(OWNER, "/agent new ../x breaks out");
+    e.expect("I can't add it").await;
+    e.say(OWNER, "/agent new kit fixes things");
+    e.expect("kit joined the team").await;
+    restarted(3).await;
+    let lead = std::fs::read_to_string(agents.join("main/agent.toml")).unwrap();
+    assert!(agents.join("kit/agent.toml").exists() && lead.contains("\"kit\""), "{lead}");
+    stop(karta).await;
 }
 
 /// Telegram limits how many bots a person can create in a day, so an agent has

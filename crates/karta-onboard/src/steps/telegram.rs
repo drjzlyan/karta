@@ -33,7 +33,8 @@ fn commands(lead: bool) -> Vec<BotCommand> {
         BotCommand::new("console", "Change agents, skills, memory, settings"),
     ];
     if lead {
-        c.push(BotCommand::new("team", "Show the team"));
+        c.push(BotCommand::new("team", "Show or change the team"));
+        c.push(BotCommand::new("agent", "Add an agent"));
         c.push(BotCommand::new("setup", "Link a device, check the setup"));
     }
     c
@@ -141,7 +142,8 @@ async fn create_bot(
     }
 }
 
-async fn configure(bot: &Bot, a: &AgentDef) {
+/// Give a bot its name, description and commands.
+pub async fn configure(bot: &Bot, a: &AgentDef) {
     let _ = bot.delete_webhook().await;
     let _ = bot.set_my_name().name(capitalize(&a.file.name)).await;
     let desc = format!(

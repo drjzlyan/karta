@@ -2,6 +2,7 @@
 
 mod daemon;
 mod eval;
+mod redesign;
 mod runtime;
 
 use std::io::{BufRead, IsTerminal, Write};

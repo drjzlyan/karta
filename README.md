@@ -46,7 +46,9 @@ With Homebrew, the first line is `sudo install -m 755 "$(brew --prefix)/bin/kart
 
 ## Everyday use
 
-Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /console /setup`. Photos and documents you send land in `projects/inbox/`.
+Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /agent /console /setup`. Photos and documents you send land in `projects/inbox/`.
+
+Change the team by asking: `/team redesign add someone who writes my newsletter` shows what would change and waits for your yes. `/agent new scout looks things up` adds one directly, and `/team` helps you give it a bot. The token goes to the private key page, not the chat.
 
 Telegram usually lets one person create about five bots a day. An agent doesn't need its own: without one it works through the lead, and its questions and messages come from the lead's bot. `karta onboard telegram` adds its bot when you have one.
 
