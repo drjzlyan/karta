@@ -83,12 +83,25 @@ for _ in $(seq 1 30); do
   sleep "${POLL:-10}"
 done
 [ -n "$run" ] || die "the build did not start"
+# GitHub adds this note a little after the run has ended.
+no_machine() {
+  for _ in 1 2 3 4 5 6; do
+    [[ $(gh run view "$run") != *"not acquired by Runner"* ]] || return 0
+    sleep "${POLL:-10}"
+  done
+  return 1
+}
 for try in 1 2 3; do
-  gh run watch "$run" --exit-status --interval 30 >/dev/null 2>&1 || true
-  [ "$(gh run view "$run" --json status -q .status)" = completed ] || die "lost sight of the build; run this again"
+  # Watching also ends when the network drops, so look again a few times.
+  for look in $(seq 1 20); do
+    gh run watch "$run" --exit-status --interval 30 >/dev/null 2>&1 || true
+    [ "$(gh run view "$run" --json status -q .status || true)" != completed ] || break
+    [ "$look" -lt 20 ] || die "lost sight of the build; run this again"
+    sleep "${POLL:-10}"
+  done
   [ "$(gh run view "$run" --json conclusion -q .conclusion)" != success ] || break
   # Only a missing machine is worth another try; a real failure isn't.
-  { [ $try -lt 3 ] && gh run view "$run" | grep -q "not acquired by Runner"; } || die "the build failed: gh run view $run"
+  { [ $try -lt 3 ] && no_machine; } || die "the build failed: gh run view $run"
   say "GitHub had no free machine; trying again"
   gh run rerun "$run" --failed
   sleep "${POLL:-10}"
