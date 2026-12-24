@@ -277,8 +277,13 @@ pub fn plain_member(name: &str, role: &str, lead: bool) -> MemberSpec {
 /// (usernames are global, 5-32 chars, must end in `bot`).
 pub fn suggest_username(member: &str) -> String {
     let suffix: String = uuid::Uuid::new_v4().simple().to_string()[..4].to_string();
+    format!("{}{suffix}_bot", username_start(member))
+}
+
+/// What a suggested username for this member starts with.
+pub fn username_start(member: &str) -> String {
     let base: String = member.chars().filter(|c| c.is_ascii_alphanumeric()).take(14).collect();
-    format!("karta_{base}_{suffix}_bot")
+    format!("karta_{}_", base.to_ascii_lowercase())
 }
 
 #[cfg(test)]

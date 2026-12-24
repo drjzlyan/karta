@@ -3,5 +3,6 @@
 
 pub mod owners;
 pub mod telegram;
+pub mod updates;
 
 pub use owners::Owners;

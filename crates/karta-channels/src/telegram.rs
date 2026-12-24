@@ -20,9 +20,11 @@ use teloxide::prelude::*;
 use teloxide::types::{
     ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions,
 };
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info, warn};
 
 use crate::Owners;
+use crate::updates::{Listener, NewBot};
 
 type HandlerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -275,7 +277,7 @@ pub enum BotExit {
 
 /// Run one member bot until the process stops. Network failures at start-up
 /// (e.g. boot before the network is up) are retried with backoff.
-pub async fn run_bot(bot: Bot, ctx: BotCtx) -> BotExit {
+pub async fn run_bot(bot: Bot, ctx: BotCtx, new_bots: UnboundedSender<NewBot>) -> BotExit {
     let mut delay = Duration::from_secs(2);
     loop {
         match bot.get_me().await {
@@ -297,7 +299,12 @@ pub async fn run_bot(bot: Bot, ctx: BotCtx) -> BotExit {
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(on_message))
         .branch(Update::filter_callback_query().endpoint(on_callback));
-    Dispatcher::builder(bot, handler).dependencies(dptree::deps![ctx]).build().dispatch().await;
+    let updates = Listener::new(bot.clone(), new_bots);
+    Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![ctx])
+        .build()
+        .dispatch_with_listener(updates, LoggingErrorHandler::new())
+        .await;
     BotExit::Stopped
 }
 

@@ -10,15 +10,16 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use karta_channels::telegram::make_bot;
+use karta_channels::updates::{self, NewBot};
 use karta_core::config::{AgentDef, load_agents};
 use karta_core::notify::{Button, Notice, Notifier};
 use karta_core::secret::{handle, parse_handle};
 use karta_core::{Origin, SecretStore};
 use karta_onboard::bots;
 use karta_onboard::steps::TOOL_NAMES;
-use karta_onboard::steps::telegram::configure;
+use karta_onboard::steps::telegram::{capitalize, configure};
 use karta_onboard::team::{self, MemberSpec, TeamSpec};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use teloxide::prelude::Requester;
 
 use crate::daemon::Daemon;
@@ -326,14 +327,29 @@ impl Daemon {
             .gateway
             .open_secret_request(&secret, vec!["telegram".into()], &reason, &origin.agent)
             .await;
-        let mut text = format!(
-            "{name} has no bot yet. To give it one:\n1. Send /newbot to @BotFather\n2. Name: {name}\n3. Username: {} (any free one \
-             ending in bot)\n4. Tap the button and paste the token there, not in this chat. The link works once, for 10 minutes.",
-            team::suggest_username(&name)
-        );
+        let paste = |label: &str| vec![Button::Url { label: label.into(), url: url.clone() }];
+        let username = team::suggest_username(&name);
+        let (mut text, buttons) = match self.creation_link(&name, &username).await {
+            Ok(link) => (
+                format!("{name} has no bot yet. Tap the button and confirm the name; I do the rest."),
+                vec![
+                    vec![Button::Url { label: format!("Create {name}'s bot"), url: link }],
+                    paste("I have a token from @BotFather"),
+                ],
+            ),
+            Err(e) => {
+                tracing::warn!("can't create bots from here: {e:#}");
+                let how = format!(
+                    "{name} has no bot yet. To give it one:\n1. Send /newbot to @BotFather\n2. Name: {name}\n3. Username: \
+                     {username} (any free one ending in bot)\n4. Tap the button and paste the token there, not in this chat. \
+                     The link works once, for 10 minutes."
+                );
+                (how, vec![paste("Add the token")])
+            }
+        };
         if bots::left(&self.rt.paths.state_dir()) == 0 {
             text.push_str(&format!(
-                "\n\nYou created {} bots in the last day, so @BotFather may ask you to wait until tomorrow.",
+                "\n\nYou created {} bots in the last day, so Telegram may ask you to wait until tomorrow.",
                 bots::PER_DAY
             ));
         }
@@ -343,37 +359,90 @@ impl Daemon {
             if saved.await.is_err() {
                 return Ok(None);
             }
-            if let Err(e) = d.connect_bot(agent, &secret).await {
+            let token = d.rt.vault.resolve(&secret, "telegram").await?;
+            if let Err(e) = d.connect_bot(agent, &secret, &token).await {
                 d.rt.vault.remove(&secret).await?;
-                return Err(e.context(format!(
-                    "I didn't keep that token for {}",
-                    secret.trim_start_matches("telegram/")
-                )));
+                return Err(e.context(format!("I didn't keep that token for {name}")));
             }
             bots::record(&d.rt.paths.state_dir())?;
-            Ok(Some(format!("{name} has its own bot now. Open it and press Start, so it can write to you.")))
+            Ok(Some(has_a_bot(&name)))
         });
-        Some(Notice {
-            text,
-            buttons: vec![vec![Button::Url { label: "Add the token".into(), url }]],
-            photo: None,
-        })
+        Some(Notice { text, buttons, photo: None })
     }
 
-    async fn connect_bot(&self, mut agent: AgentDef, secret: &str) -> anyhow::Result<()> {
-        let token = self.rt.vault.resolve(secret, "telegram").await?;
-        // A token starts with the bot's id. Two agents on one bot would take
-        // each other's messages.
-        let id = token.expose_secret().split(':').next().unwrap_or_default().to_string();
+    async fn creation_link(&self, name: &str, username: &str) -> anyhow::Result<String> {
+        updates::allow_creating_bots(&self.lead_bot).await?;
+        let me = self.lead_bot.get_me().await.ok().context("Telegram doesn't answer")?;
+        Ok(updates::creation_link(me.username(), username, &capitalize(name)))
+    }
+
+    /// A bot was created through the lead's link, or one of ours got a new token.
+    pub async fn adopt_bot(self: &Arc<Self>, new: NewBot) {
+        // The link works for everyone who knows the lead's name.
+        if !self.owners.is_owner(new.creator).await {
+            tracing::warn!(user = new.creator, "ignoring a bot created by someone else");
+            return;
+        }
+        let origin = Origin::new("telegram", &self.lead, new.creator.to_string());
+        let mut known = None;
+        for a in &self.rt.agents {
+            if let Some(h) = a.file.telegram_bot.as_deref().and_then(parse_handle)
+                && let Ok(t) = self.rt.vault.resolve(h, "telegram").await
+                && bot_id(&t) == new.id.to_string()
+            {
+                known = Some(a);
+            }
+        }
+        let without: Vec<&AgentDef> = self
+            .rt
+            .agents
+            .iter()
+            .filter(|a| !self.members.get(&a.file.name).is_some_and(|m| m.has_bot))
+            .collect();
+        let Some(agent) = known.or_else(|| meant_for(&new, &without)).cloned() else {
+            let text = format!(
+                "You created @{}, but I can't tell which agent it is for. Send /team bot and the agent's name, and use its \
+                 token from @BotFather there.",
+                new.username
+            );
+            return self.reply(&origin, &text).await;
+        };
+        let renewed = known.is_some();
+        let d = self.clone();
+        self.in_background(&origin, async move {
+            let name = agent.file.name.clone();
+            let secret = agent.file.telegram_bot.as_deref().and_then(parse_handle).map(String::from);
+            let secret = secret.unwrap_or_else(|| format!("telegram/{name}"));
+            let token = SecretString::from(updates::token_of(&d.lead_bot, new.id).await?);
+            if renewed
+                && d.rt.vault.resolve(&secret, "telegram").await?.expose_secret() == token.expose_secret()
+            {
+                return Ok(None);
+            }
+            // Saved first: an agent must not point at a token that isn't there.
+            // It is Telegram's own answer, so there is no typing mistake to catch.
+            d.rt.vault.put(&secret, token.clone(), vec!["telegram".into()]).await?;
+            d.connect_bot(agent, &secret, &token).await?;
+            if renewed {
+                return Ok(Some(format!("{name}'s bot has a new token, and I saved it.")));
+            }
+            bots::record(&d.rt.paths.state_dir())?;
+            Ok(Some(has_a_bot(&name)))
+        });
+    }
+
+    async fn connect_bot(
+        &self,
+        mut agent: AgentDef,
+        secret: &str,
+        token: &SecretString,
+    ) -> anyhow::Result<()> {
+        // Two agents on one bot would take each other's messages.
         for other in self.rt.agents.iter().filter(|a| a.file.name != agent.file.name) {
             if let Some(h) = other.file.telegram_bot.as_deref().and_then(parse_handle)
                 && let Ok(t) = self.rt.vault.resolve(h, "telegram").await
             {
-                ensure!(
-                    t.expose_secret().split(':').next() != Some(&id),
-                    "that is the bot of {}",
-                    other.file.name
-                );
+                ensure!(bot_id(&t) != bot_id(token), "that is the bot of {}", other.file.name);
             }
         }
         let bot = make_bot(token.expose_secret(), &self.rt.config.telegram);
@@ -386,6 +455,26 @@ impl Daemon {
         }
         Ok(())
     }
+}
+
+/// A token starts with the bot's id.
+fn bot_id(token: &SecretString) -> &str {
+    token.expose_secret().split(':').next().unwrap_or_default()
+}
+
+fn has_a_bot(name: &str) -> String {
+    format!("{name} has its own bot now. Open it and press Start, so it can write to you.")
+}
+
+/// Which agent a new bot is for. The owner can change both suggested names.
+fn meant_for<'a>(new: &NewBot, without: &[&'a AgentDef]) -> Option<&'a AgentDef> {
+    let by_name = without.iter().find(|a| new.name.eq_ignore_ascii_case(&a.file.name));
+    let by_username = || {
+        let user = new.username.to_ascii_lowercase();
+        without.iter().find(|a| user.starts_with(&team::username_start(&a.file.name)))
+    };
+    let only = || without.first().filter(|_| without.len() == 1);
+    by_name.or_else(by_username).or_else(only).copied()
 }
 
 #[cfg(test)]
@@ -438,5 +527,27 @@ mod tests {
         assert_eq!(vega.file.delegates_to, ["quill"]);
         assert_eq!(now.iter().find(|a| a.file.name == "scout").unwrap().soul, "Written by the owner.\n");
         assert!(now.iter().any(|a| a.file.name == "quill"));
+    }
+
+    #[test]
+    fn a_new_bot_finds_its_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["scout", "forge"] {
+            team::write_member(&team::plain_member(name, "helps", false), dir.path()).unwrap();
+        }
+        let agents = load_agents(&dir.path().join("agents")).unwrap();
+        let all: Vec<&AgentDef> = agents.iter().collect();
+        let bot = |name: &str, username: &str| NewBot {
+            creator: 1,
+            id: 2,
+            name: name.into(),
+            username: username.into(),
+        };
+        let who = |b: NewBot, of: &[&AgentDef]| meant_for(&b, of).map(|a| a.file.name.clone());
+        assert_eq!(who(bot("Scout", "my_own_bot"), &all).as_deref(), Some("scout"));
+        assert_eq!(who(bot("Jim", "Karta_forge_12ab_bot"), &all).as_deref(), Some("forge"));
+        assert_eq!(who(bot("Jim", "jim_bot"), &all), None);
+        assert_eq!(who(bot("Jim", "jim_bot"), &all[..1]), Some(all[0].file.name.clone()));
+        assert_eq!(who(bot("Jim", "jim_bot"), &[]), None);
     }
 }

@@ -1,20 +1,20 @@
 //! Step 8: one Telegram bot per team member, set up inside the wizard.
 //!
-//! The Bot API can't create bots, so each one is made in @BotFather (about
-//! 20 seconds each). Everything else (checking the token, saving it to the
-//! vault, profile, commands, pairing, a test button) happens here.
+//! The lead's bot is made in @BotFather. It then creates the others: the owner
+//! opens a link and confirms the name. Everything else (checking the token,
+//! saving it to the vault, profile, commands, pairing, a test button) happens
+//! here.
 
 use std::time::{Duration, Instant};
 
 use karta_channels::Owners;
 use karta_channels::telegram::make_bot;
+use karta_channels::updates::{self, Event};
 use karta_core::SecretStore;
 use karta_core::config::{AgentDef, load_agents};
 use secrecy::{ExposeSecret, SecretString};
 use teloxide::prelude::*;
-use teloxide::types::{
-    AllowedUpdate, BotCommand, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, UpdateKind,
-};
+use teloxide::types::{BotCommand, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, UpdateKind};
 
 use super::with_service_paused;
 use crate::team::suggest_username;
@@ -55,6 +55,7 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
     let have: Vec<String> = vault.list().await?.into_iter().map(|m| m.name).collect();
 
     let mut bots: Vec<(AgentDef, Bot, String)> = Vec::new();
+    let mut owner = None;
     for a in &agents {
         let secret = format!("telegram/{}", a.file.name);
         let token = if have.contains(&secret)
@@ -62,7 +63,7 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
         {
             vault.resolve(&secret, "telegram").await?
         } else {
-            match create_bot(ob, a, &vault, &secret, bots.is_empty()).await? {
+            match create_bot(ob, a, &vault, &secret, bots.first().zip(owner)).await? {
                 Some(token) => token,
                 None => {
                     ui::info(&format!(
@@ -79,19 +80,27 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
         configure(&bot, a).await;
         ui::ok(&format!("{} → @{username}", a.file.name));
         bots.push((a.clone(), bot, username));
+        // Now, because only the owner may create the others.
+        if owner.is_none() {
+            owner = Some(pair(ob, &bots[0]).await?);
+        }
     }
 
-    pair(ob, &bots).await
+    greet(&bots, owner.expect("there is a bot")).await
 }
 
-/// `None` if the owner skips it, which only the first bot doesn't allow.
+type Lead<'a> = (&'a (AgentDef, Bot, String), u64);
+
+/// `None` if the owner skips it, which only the first bot doesn't allow. The
+/// others get the `lead` and the owner's id.
 async fn create_bot(
     ob: &Onboard,
     a: &AgentDef,
     vault: &karta_vault::FileVault,
     secret: &str,
-    first: bool,
+    lead: Option<Lead<'_>>,
 ) -> anyhow::Result<Option<SecretString>> {
+    let first = lead.is_none();
     let state = ob.paths.state_dir();
     if !first && crate::bots::left(&state) == 0 {
         let n = crate::bots::PER_DAY;
@@ -104,6 +113,34 @@ async fn create_bot(
     }
     let username = suggest_username(&a.file.name);
     let display = capitalize(&a.file.name);
+    if let Some(((_, bot, manager), _)) = lead
+        && let Err(e) = updates::allow_creating_bots(bot).await
+    {
+        ui::info(&format!("{manager} can't create bots ({e:#}), so @BotFather has to."));
+    } else if let Some(((_, bot, manager), owner)) = lead {
+        let ways = ["Open a link and confirm the name", "Paste a token from @BotFather", "Skip it for now"];
+        loop {
+            match ui::select(
+                &format!("How do you want to create {display}'s bot?"),
+                &ways.map(String::from),
+                0,
+            )? {
+                0 => {}
+                1 => break,
+                _ => return Ok(None),
+            }
+            println!("\n  Open this in Telegram and confirm. You can change the name.");
+            ui::qr(&updates::creation_link(manager, &username, &display));
+            let Some(id) = wait_for_bot(bot, owner).await else {
+                ui::warn("no new bot yet");
+                continue;
+            };
+            let token = SecretString::from(updates::token_of(bot, id).await?);
+            vault.put(secret, token.clone(), vec!["telegram".into()]).await?;
+            crate::bots::record(&state)?;
+            return Ok(Some(token));
+        }
+    }
     println!("\n  Create a bot for {} ({}):", display, a.file.role);
     println!("   1. Open @BotFather (scan or tap):");
     ui::qr("https://t.me/BotFather");
@@ -142,6 +179,24 @@ async fn create_bot(
     }
 }
 
+/// The id of the next bot the owner creates.
+async fn wait_for_bot(lead: &Bot, owner: u64) -> Option<u64> {
+    let mut offset = 0;
+    let deadline = Instant::now() + Duration::from_secs(3 * 60);
+    while Instant::now() < deadline {
+        for e in events(lead, &mut offset).await {
+            if let Event::NewBot(b) = e
+                && b.creator == owner
+            {
+                // Mark it as read, or the next wait would find it again.
+                let _ = updates::fetch(lead, &mut offset, 0).await;
+                return Some(b.id);
+            }
+        }
+    }
+    None
+}
+
 /// Give a bot its name, description and commands.
 pub async fn configure(bot: &Bot, a: &AgentDef) {
     let _ = bot.delete_webhook().await;
@@ -159,34 +214,35 @@ pub async fn configure(bot: &Bot, a: &AgentDef) {
     let _ = bot.set_my_commands(commands(a.file.lead)).await;
 }
 
-pub(super) fn capitalize(s: &str) -> String {
+pub fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-/// Read updates from one bot, starting after `offset`.
-pub(super) async fn poll(bot: &Bot, offset: &mut i32) -> Vec<teloxide::types::Update> {
-    // Always all three: Telegram remembers this list for the next caller.
-    let kinds = [AllowedUpdate::Message, AllowedUpdate::CallbackQuery, AllowedUpdate::MyChatMember];
-    match bot.get_updates().offset(*offset).timeout(20).allowed_updates(kinds).await {
-        Ok(updates) => {
-            if let Some(last) = updates.last() {
-                *offset = last.id.0 as i32 + 1;
-            }
-            updates
-        }
+async fn events(bot: &Bot, offset: &mut i64) -> Vec<Event> {
+    match updates::fetch(bot, offset, 20).await {
+        Ok(events) => events,
         Err(e) => {
-            ui::warn(&format!("polling Telegram failed: {e}"));
+            ui::warn(&format!("{e:#}"));
             tokio::time::sleep(Duration::from_secs(3)).await;
             vec![]
         }
     }
 }
 
-async fn pair(ob: &mut Onboard, bots: &[(AgentDef, Bot, String)]) -> anyhow::Result<()> {
+/// Read updates from one bot, starting after `offset`.
+pub(super) async fn poll(bot: &Bot, offset: &mut i64) -> Vec<teloxide::types::Update> {
+    let update = |e| match e {
+        Event::Update(u) => Some(*u),
+        Event::NewBot(_) => None,
+    };
+    events(bot, offset).await.into_iter().filter_map(update).collect()
+}
+
+/// The owner's Telegram id.
+async fn pair(ob: &Onboard, lead: &(AgentDef, Bot, String)) -> anyhow::Result<u64> {
     let owners = Owners::load(ob.paths.state_dir(), &ob.cfg.telegram.owners);
-    let lead_idx = bots.iter().position(|(a, _, _)| a.file.lead).unwrap_or(0);
-    let (lead_def, lead_bot, lead_user) = &bots[lead_idx];
+    let (lead_def, lead_bot, lead_user) = lead;
 
     let mut owner = owners.all().await.first().copied();
     if owner.is_none() {
@@ -221,13 +277,17 @@ async fn pair(ob: &mut Onboard, bots: &[(AgentDef, Bot, String)]) -> anyhow::Res
     }
     let owner = owner.expect("set above");
     ui::ok(&format!("owner Telegram id: {owner}"));
+    Ok(owner)
+}
 
+/// Everyone says hello, and a button is tried. The lead comes first in `bots`.
+async fn greet(bots: &[(AgentDef, Bot, String)], owner: u64) -> anyhow::Result<()> {
+    let (_, lead_bot, _) = &bots[0];
     // A bot can only message you after you press Start on it.
-    let others: Vec<&(AgentDef, Bot, String)> =
-        bots.iter().enumerate().filter(|(i, _)| *i != lead_idx).map(|(_, b)| b).collect();
+    let others = &bots[1..];
     if !others.is_empty() {
         println!("\n  Now press Start on each teammate so they can message you directly:");
-        for (a, bot, user) in &others {
+        for (a, bot, user) in others {
             println!("  {}:", capitalize(&a.file.name));
             ui::qr(&format!("https://t.me/{user}?start=hi"));
             let mut offset = 0;

@@ -19,6 +19,7 @@ use karta_core::{Agent, Origin, SecretStore};
 use karta_onboard::doctor::{self, Level};
 use karta_scheduler::{Fire, Task};
 use secrecy::ExposeSecret;
+use teloxide::Bot;
 use tracing::{error, info, warn};
 
 use crate::runtime::Runtime;
@@ -33,7 +34,9 @@ pub struct Member {
 
 pub struct Daemon {
     pub rt: Runtime,
-    owners: Arc<Owners>,
+    pub owners: Arc<Owners>,
+    /// The lead's bot, which can create the others.
+    pub lead_bot: Bot,
     pub members: BTreeMap<String, Member>,
     pub lead: String,
     pub broker: ApprovalBroker,
@@ -461,6 +464,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     let d = Arc::new(Daemon {
         rt,
         owners,
+        lead_bot,
         members,
         lead,
         broker,
@@ -471,9 +475,17 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     d.rt.directory.watch(d.clone());
 
     let mut tasks = tokio::task::JoinSet::new();
+    let (new_bots, mut created) = tokio::sync::mpsc::unbounded_channel();
     for (name, bot, ctx) in starts {
-        tasks.spawn(async move { (name, run_bot(bot, ctx).await) });
+        let new_bots = new_bots.clone();
+        tasks.spawn(async move { (name, run_bot(bot, ctx, new_bots).await) });
     }
+    let d3 = d.clone();
+    tokio::spawn(async move {
+        while let Some(bot) = created.recv().await {
+            d3.adopt_bot(bot).await;
+        }
+    });
     info!(bots = tasks.len(), "karta is running");
 
     // Gateway: previews, generated files, key-entry page.

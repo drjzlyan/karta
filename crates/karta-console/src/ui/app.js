@@ -176,7 +176,7 @@ const pages = {
         h('div', { class: 'row' }, !f.lead && action('Remove agent', async () => { await api('DELETE', `/agents/${seg(name)}`); go('#/agents'); },
           { kind: 'risky', ok: 'Agent removed', sure: `Remove ${name}? Its scheduled tasks are cancelled. Its files are kept in retired-agents.` })),
       h('h2', null, 'Telegram bot'),
-      h('p', null, a.has_bot ? 'A bot token is saved.' : 'No bot yet, so it works through the lead. Create one with @BotFather on Telegram and paste its token here. If BotFather asks you to wait, try again tomorrow.'),
+      h('p', null, a.has_bot ? 'A bot token is saved.' : 'No bot yet, so it works through the lead. Send /team to your lead on Telegram to create one with a tap, or paste a token from @BotFather here. If BotFather asks you to wait, try again tomorrow.'),
       field(a.has_bot ? 'Replace the token' : 'Token', token),
       action('Save token', async () => {
         if (!token.value.trim()) throw new Error('Paste the token first.');
