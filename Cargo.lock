@@ -1816,6 +1816,7 @@ version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "async-trait",
+ "futures",
  "karta-core",
  "serde",
  "serde_json",

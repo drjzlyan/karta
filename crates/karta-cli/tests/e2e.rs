@@ -27,6 +27,7 @@ struct World {
     /// (bot token, text, inline keyboard)
     sent: Vec<(String, String, Value)>,
     llm: Vec<Value>,
+    creates_bots: bool,
 }
 type Shared = Arc<Mutex<World>>;
 
@@ -56,7 +57,13 @@ async fn telegram(
                     let mine = |u: &&Value| {
                         token.starts_with("1:") || u["message"]["chat"]["id"].as_i64().is_some_and(|c| c < 0)
                     };
-                    new.filter(mine).cloned().collect()
+                    let asked = |u: &&Value| {
+                        u["managed_bot"].is_null()
+                            || v["allowed_updates"]
+                                .as_array()
+                                .is_some_and(|k| k.contains(&json!("managed_bot")))
+                    };
+                    new.filter(mine).filter(asked).cloned().collect()
                 };
                 if !batch.is_empty() {
                     return Json(json!({"ok": true, "result": batch}));
@@ -65,6 +72,12 @@ async fn telegram(
             }
             json!([])
         }
+        // Like Telegram: only for a bot that may, and only if it asks for the news.
+        "setmysettings" => {
+            w.lock().unwrap().creates_bots |= v["can_manage_bots"] == true;
+            json!(true)
+        }
+        "getmanagedbottoken" => json!(format!("{}:made", v["user_id"])),
         "sendmessage" => {
             let text = v["text"].as_str().unwrap_or_default().to_string();
             w.lock().unwrap().sent.push((token, text.clone(), v["reply_markup"]["inline_keyboard"].clone()));
@@ -296,6 +309,15 @@ impl Env {
             "chat": {"id": group, "type": "group", "title": format!("Team {group}"), "all_members_are_administrators": false},
             "from": {"id": by, "is_bot": false, "first_name": "O"},
             "old_chat_member": {"status": "left", "user": user}, "new_chat_member": admin}}));
+    }
+
+    /// Someone opens the link to create a bot, and confirms it.
+    fn create_bot(&self, by: i64, link: &str, id: i64) {
+        assert!(self.w.lock().unwrap().creates_bots);
+        let (path, name) = link.split_once("?name=").unwrap();
+        let username = path.strip_prefix("https://t.me/newbot/k_bot/").unwrap();
+        self.push(json!({"managed_bot": {"user": {"id": by, "is_bot": false, "first_name": "O"},
+            "bot": {"id": id, "is_bot": true, "first_name": name, "username": username}}}));
     }
 
     fn press(&self, data: &str) {
@@ -553,7 +575,6 @@ async fn onboarding_from_nothing_to_a_working_team() {
         ("What will this team do", "run my shop"),
         ("port 8080 is already used", DOWN),
         ("Token for Vega", "1:lead"),
-        ("Token for Scout", "2:scout"),
         ("Set up a Telegram group", "y"),
         ("Seal the vault key", "n"),
         ("Install Google Chrome", "n"),
@@ -569,7 +590,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
         assert_eq!(r.send().await.unwrap().status(), 200, "{url}");
     };
     let (mut all, mut answered) = (String::new(), 0);
-    let (mut paired, mut linked, mut grouped) = (false, false, 0);
+    let (mut paired, mut linked, mut grouped, mut created) = (false, false, 0, false);
     let start = Instant::now();
     while !plain(&all).contains("Done. Run `karta doctor`") {
         assert!(start.elapsed() < Duration::from_secs(90), "stuck. Screen:\n{}", plain(&all));
@@ -588,6 +609,12 @@ async fn onboarding_from_nothing_to_a_working_team() {
         if !paired && let Some(code) = after("t.me/k_bot?start=") {
             paired = true;
             e.say(OWNER, &format!("/start {code}"));
+        }
+        if !created && let Some(rest) = after("https://t.me/newbot/") {
+            created = true;
+            // Someone else found the link first.
+            e.create_bot(666, &format!("https://t.me/newbot/{rest}"), 6);
+            e.create_bot(OWNER, &format!("https://t.me/newbot/{rest}"), 2);
         }
         if screen.contains("Your phone needs the Tailscale app") {
             std::fs::write(bin.join("phone"), "").unwrap();
@@ -1181,8 +1208,8 @@ async fn the_team_changes_from_telegram() {
     let give = async |token: &str| {
         e.say(OWNER, "/team");
         let (_, text, kb) = e.expect("quill has no bot yet").await;
-        let url = kb[0][0]["url"].as_str().map(String::from);
-        let url = url.unwrap_or_else(|| text.split_whitespace().last().unwrap().to_string());
+        assert!(kb[0][0]["url"].as_str().unwrap().starts_with("https://t.me/newbot/k_bot/karta_quill_"));
+        let url = text.split_whitespace().last().unwrap().to_string();
         let path = url.split_once("/vault/new/").unwrap().1.to_string();
         let r = reqwest::Client::new()
             .post(format!("http://127.0.0.1:{}/vault/new/{path}", e.gateway))
@@ -1208,6 +1235,23 @@ async fn the_team_changes_from_telegram() {
     restarted(3).await;
     let lead = std::fs::read_to_string(agents.join("main/agent.toml")).unwrap();
     assert!(agents.join("kit/agent.toml").exists() && lead.contains("\"kit\""), "{lead}");
+
+    // Its bot, with one tap. The same link in someone else's hands does nothing.
+    e.say(OWNER, "/team");
+    let (_, _, kb) = e.expect("kit has no bot yet").await;
+    let link = kb[0][0]["url"].as_str().unwrap();
+    e.create_bot(666, link, 6);
+    e.create_bot(OWNER, link, 4);
+    e.expect("kit has its own bot now").await;
+    restarted(4).await;
+    let kit = std::fs::read_to_string(agents.join("kit/agent.toml")).unwrap();
+    assert!(kit.contains("secret://telegram/kit"), "{kit}");
+    assert!(e.log().contains("ignoring a bot created by someone else"));
+    // It is read once, not again after the restart.
+    e.say(OWNER, "/team");
+    let (_, text, _) = e.expect("kit — fixes things").await;
+    assert!(!text.contains("no bot yet"), "{text}");
+    assert!(!e.w.lock().unwrap().sent.iter().any(|(_, t, _)| t.contains("has its own bot now")));
     stop(karta).await;
 }
 
@@ -1249,8 +1293,11 @@ async fn an_agent_without_a_bot_works_through_the_lead() {
             e.press(kb[0][0]["callback_data"].as_str().unwrap());
         }
         if open_question(&plain(&all[answered..])).is_some() {
+            let before = answered;
             answered = all.len();
-            std::io::Write::write_all(&mut keyboard, b"\r").unwrap();
+            let skip = plain(&all[before..]).contains("create Scout's bot");
+            let keys: &[u8] = if skip { b"\x1b[B\x1b[B\r" } else { b"\r" };
+            std::io::Write::write_all(&mut keyboard, keys).unwrap();
         }
     }
     let screen = plain(&all);
