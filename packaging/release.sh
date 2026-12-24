@@ -92,8 +92,13 @@ no_machine() {
   return 1
 }
 for try in 1 2 3; do
-  gh run watch "$run" --exit-status --interval 30 >/dev/null 2>&1 || true
-  [ "$(gh run view "$run" --json status -q .status)" = completed ] || die "lost sight of the build; run this again"
+  # Watching also ends when the network drops, so look again a few times.
+  for look in $(seq 1 20); do
+    gh run watch "$run" --exit-status --interval 30 >/dev/null 2>&1 || true
+    [ "$(gh run view "$run" --json status -q .status || true)" != completed ] || break
+    [ "$look" -lt 20 ] || die "lost sight of the build; run this again"
+    sleep "${POLL:-10}"
+  done
   [ "$(gh run view "$run" --json conclusion -q .conclusion)" != success ] || break
   # Only a missing machine is worth another try; a real failure isn't.
   { [ $try -lt 3 ] && no_machine; } || die "the build failed: gh run view $run"
