@@ -41,7 +41,7 @@ struct Running {
     started: Instant,
     cookies: Cookies,
     /// Its sockets; `None` where commands share this machine's network.
-    _connection: Option<Connection>,
+    connection: Option<Connection>,
 }
 
 /// Older versions gave every preview a tailnet port of its own. Close those a
@@ -89,7 +89,7 @@ impl PreviewManager {
             logs: Default::default(),
             started: Instant::now(),
             cookies: Cookies::default(),
-            _connection: None,
+            connection: None,
         };
         self.running.lock().await.insert(id.into(), r);
     }
@@ -210,7 +210,7 @@ impl PreviewManager {
                 logs,
                 started: Instant::now(),
                 cookies: Cookies::default(),
-                _connection: job.connection,
+                connection: job.connection,
             },
         );
         Ok(info)
@@ -220,6 +220,10 @@ impl PreviewManager {
         let Some(mut r) = self.running.lock().await.remove(id) else { bail!("no preview `{id}`") };
         self.ports.remove(r.info.dev_port);
         let _ = r.child.kill().await;
+        // Its port must be free again when this returns: a restart takes the same one.
+        if let Some(c) = r.connection.take() {
+            c.close().await;
+        }
         Ok(())
     }
 

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::address::{self, Reach};
+use crate::command::Questions;
 
 /// Only what installing packages needs. Sites that take uploads (github.com,
 /// crates.io, upload.pypi.org) are left out on purpose; npm takes them at the
@@ -27,6 +28,11 @@ const BUILT_IN: &[&str] = &[
     "proxy.golang.org",
     "sum.golang.org",
 ];
+
+/// Nobody was asked about these.
+pub(crate) fn built_in(site: &Site) -> bool {
+    site.usual_port() && BUILT_IN.contains(&site.host.as_str())
+}
 
 /// A host and port, the way approvals name them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -55,7 +61,7 @@ impl Site {
     }
 
     /// An approval without a port covers the web's own two.
-    fn usual_port(&self) -> bool {
+    pub(crate) fn usual_port(&self) -> bool {
         matches!(self.port, 80 | 443)
     }
 
@@ -209,17 +215,18 @@ pub struct Policy {
     pub sites: Arc<Sites>,
     /// How far a site may lead that isn't listed as local. `Anything` only in tests.
     reach: Reach,
+    pub(crate) questions: Mutex<Questions>,
 }
 
 impl Policy {
     pub fn new(sites: Arc<Sites>) -> Arc<Self> {
-        Arc::new(Self { sites, reach: Reach::Public })
+        Arc::new(Self { sites, reach: Reach::Public, questions: Mutex::default() })
     }
 
     /// Treats this machine as a public site, because test servers run on it.
     #[doc(hidden)]
     pub fn for_tests(sites: Arc<Sites>) -> Arc<Self> {
-        Arc::new(Self { sites, reach: Reach::Anything })
+        Arc::new(Self { sites, reach: Reach::Anything, questions: Mutex::default() })
     }
 
     /// For what needs no approval (an address the agent didn't make up, or a
@@ -238,7 +245,7 @@ impl Policy {
 
     /// `None`: the owner has to be asked. `server`: for this MCP server.
     pub fn known(&self, site: &Site, server: Option<&str>) -> Option<Reach> {
-        let built_in = site.usual_port() && BUILT_IN.contains(&site.host.as_str());
+        let built_in = built_in(site);
         self.sites.approved_for(site, server).map(|r| r.max(self.reach)).or(built_in.then_some(self.reach))
     }
 

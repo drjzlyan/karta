@@ -161,7 +161,7 @@ impl Server {
         }
     }
 
-    async fn answer(&self, req: Request<Incoming>) -> Answer {
+    async fn answer(self: Arc<Self>, req: Request<Incoming>) -> Answer {
         // Only a proxy is asked for a whole address, or to CONNECT.
         if req.method() == Method::CONNECT || req.uri().authority().is_some() {
             return proxy::handle(req, self).await;

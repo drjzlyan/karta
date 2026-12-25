@@ -8,14 +8,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use karta_core::ToolCtx;
-use karta_core::guard::Guard;
+use karta_core::guard::{Guard, SAID_NO};
 use karta_core::tool::Refused;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -23,7 +22,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::address::Reach;
-use crate::policy::{Policy, Site};
+use crate::policy::{Policy, Site, built_in};
 use crate::proxy::{self, Rule};
 use crate::relay::{IN, OPEN, OUT};
 
@@ -53,7 +52,22 @@ struct Inner {
     policy: Arc<Policy>,
     caller: Caller,
     state: Mutex<State>,
-    asking: AtomicUsize,
+}
+
+/// How long an answer that came too late is kept.
+const KEEP: Duration = Duration::from_secs(10 * 60);
+
+/// Agent, MCP server and site.
+type Key = (String, Option<String>, String);
+
+/// Questions that are open, and answers no command has used yet: a program may
+/// give up before the owner answers, and the agent then tries again.
+#[derive(Default)]
+pub(crate) struct Questions(BTreeMap<Key, Question>);
+
+struct Question {
+    answer: watch::Receiver<Answer>,
+    answered: Option<Instant>,
 }
 
 /// The questions of one command. Requests for the same site share one, and an
@@ -63,7 +77,7 @@ pub struct Asked(Arc<Inner>);
 
 impl Asked {
     pub fn new(policy: Arc<Policy>, caller: Caller) -> Self {
-        Self(Arc::new(Inner { policy, caller, state: Mutex::default(), asking: AtomicUsize::new(0) }))
+        Self(Arc::new(Inner { policy, caller, state: Mutex::default() }))
     }
 
     pub fn by(policy: &Arc<Policy>, ctx: &ToolCtx, why: String) -> Self {
@@ -73,16 +87,23 @@ impl Asked {
 
     /// The owner has a question open.
     pub fn waiting(&self) -> bool {
-        self.0.asking.load(Ordering::SeqCst) > 0
+        let s = self.0.state.lock().expect("not poisoned");
+        // An error: the question ended without an answer.
+        s.answers.values().any(|a| a.borrow().is_none() && a.has_changed().is_ok())
     }
 
-    /// What was blocked, for the agent.
+    fn key(&self, site: &str) -> Key {
+        (self.0.caller.agent.clone(), self.0.caller.server.clone(), site.into())
+    }
+
+    /// What was blocked since the last report, for the agent.
     pub fn report(&self) -> Vec<String> {
-        let s = self.0.state.lock().expect("not poisoned");
+        let mut s = self.0.state.lock().expect("not poisoned");
+        let blocked = std::mem::take(&mut s.blocked);
         let open = s.answers.iter().filter(|(_, a)| a.borrow().is_none());
         let open = open
             .map(|(site, _)| format!("the owner hasn't answered about {site} yet; try again when they have"));
-        s.blocked.iter().map(|(site, why)| format!("blocked: {site} ({why})")).chain(open).collect()
+        blocked.iter().map(|(site, why)| format!("blocked: {site} ({why})")).chain(open).collect()
     }
 
     fn block(&self, site: &str, why: &str) -> anyhow::Error {
@@ -100,13 +121,20 @@ impl Asked {
         if let Some(answer) = s.answers.get(&name) {
             return Some(answer.clone());
         }
+        let key = self.key(&name);
+        let mut questions = self.0.policy.questions.lock().expect("not poisoned");
+        questions.0.retain(|_, q| q.answered.is_none_or(|at| at.elapsed() < KEEP));
+        if let Some(q) = questions.0.get(&key) {
+            s.answers.insert(name, q.answer.clone());
+            return Some(q.answer.clone());
+        }
         let used = s.answers.values().filter(|a| !matches!(*a.borrow(), Some(Ok(_)))).count();
         if used >= MAX_SITES {
             return None;
         }
         let (tx, rx) = watch::channel(None);
         s.answers.insert(name, rx.clone());
-        self.0.asking.fetch_add(1, Ordering::SeqCst);
+        questions.0.insert(key.clone(), Question { answer: rx.clone(), answered: None });
         // On its own: the answer counts even if the program gave up waiting.
         let (me, site) = (self.0.clone(), site.clone());
         tokio::spawn(async move {
@@ -114,14 +142,26 @@ impl Asked {
             let last = "\nThis is the last new site it may ask about.";
             let why = format!("{}{}", c.why, if used + 1 == MAX_SITES { last } else { "" });
             let answer = me.policy.ask(c.guard.as_ref(), &c.agent, c.server.as_deref(), &site, &why).await;
-            let _ = tx.send(Some(answer.map_err(|e| match e.downcast_ref::<Refused>() {
+            let answer = answer.map_err(|e| match e.downcast_ref::<Refused>() {
                 Some(refused) => refused.why().to_string(),
                 None => format!("{e:#}"),
-            })));
-            me.asking.fetch_sub(1, Ordering::SeqCst);
+            });
+            let mut questions = me.policy.questions.lock().expect("not poisoned");
+            if unanswered(&answer) || me.policy.known(&site, c.server.as_deref()).is_some() {
+                questions.0.remove(&key);
+            } else if let Some(q) = questions.0.get_mut(&key) {
+                q.answered = Some(Instant::now());
+            }
+            drop(questions);
+            let _ = tx.send(Some(answer));
         });
         Some(rx)
     }
+}
+
+/// Nobody pressed a button.
+fn unanswered(answer: &Result<Reach, String>) -> bool {
+    matches!(answer, Err(why) if why != SAID_NO)
 }
 
 #[async_trait]
@@ -136,12 +176,31 @@ impl Rule for Asked {
         let Some(mut answer) = self.ask(site) else {
             return Err(self.block(&name, "too many new sites in one command"));
         };
-        let answer = answer.wait_for(Option::is_some).await.map(|a| a.clone());
-        match answer.ok().flatten() {
+        let answer = answer.wait_for(Option::is_some).await.map(|a| a.clone()).ok().flatten();
+        if let Some(answer) = &answer {
+            if unanswered(answer) {
+                // A server runs for days; it may ask again.
+                if self.0.caller.server.is_some() {
+                    self.0.state.lock().expect("not poisoned").answers.remove(&name);
+                }
+            } else {
+                self.0.policy.questions.lock().expect("not poisoned").0.remove(&self.key(&name));
+            }
+        }
+        match answer {
             Some(Ok(reach)) => Ok(reach),
             Some(Err(why)) => Err(self.block(&name, &why)),
             None => Err(self.block(&name, "the question got lost")),
         }
+    }
+
+    /// Nobody was asked about the built-in sites, so nothing may hide there.
+    fn allows_hidden_names(&self, site: &Site) -> bool {
+        !built_in(site)
+    }
+
+    fn misused(&self, site: &Site, why: &anyhow::Error) {
+        self.block(&site.to_string(), &format!("{why:#}"));
     }
 
     fn failed(&self, site: &Site, why: &anyhow::Error) {
@@ -176,7 +235,7 @@ pub async fn within<T>(limit: Duration, asked: Option<&Asked>, work: impl Future
 pub struct Connection {
     dir: PathBuf,
     app: Option<App>,
-    _tasks: JoinSet<()>,
+    tasks: JoinSet<()>,
 }
 
 impl Connection {
@@ -192,11 +251,11 @@ impl Connection {
                 None => None,
             };
         let id = uuid::Uuid::new_v4().simple().to_string();
-        let mut c = Self { dir: base.join(&id[..10]), app: None, _tasks: JoinSet::new() };
+        let mut c = Self { dir: base.join(&id[..10]), app: None, tasks: JoinSet::new() };
         std::fs::create_dir_all(&c.dir)?;
         let out = UnixListener::bind(c.dir.join(OUT)).context("opening the command's way out")?;
         let rule: Arc<dyn Rule> = Arc::new(asked);
-        c._tasks.spawn(async move {
+        c.tasks.spawn(async move {
             let mut open = JoinSet::new();
             loop {
                 while open.try_join_next().is_some() {}
@@ -209,7 +268,7 @@ impl Connection {
         if let Some(listener) = listener {
             let inn = UnixListener::bind(c.dir.join(IN)).context("opening the way to the app")?;
             let (tx, rx) = mpsc::channel(32);
-            c._tasks.spawn(async move {
+            c.tasks.spawn(async move {
                 loop {
                     match inn.accept().await {
                         Ok((stream, _)) => {
@@ -223,7 +282,7 @@ impl Connection {
             });
             let app = App(Arc::new(tokio::sync::Mutex::new(rx)));
             c.app = Some(app.clone());
-            c._tasks.spawn(async move {
+            c.tasks.spawn(async move {
                 let mut open = JoinSet::new();
                 loop {
                     while open.try_join_next().is_some() {}
@@ -245,6 +304,11 @@ impl Connection {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Dropping it frees the port only a moment later; this waits for that.
+    pub async fn close(mut self) {
+        self.tasks.shutdown().await;
     }
 
     /// The server inside accepts connections. (Karta's own port always does.)
@@ -304,6 +368,10 @@ mod tests {
             self.1.acquire().await.unwrap().forget();
             if a.summary.contains("good") {
                 Decision::AllowAlways
+            } else if a.summary.contains("once") {
+                Decision::Allow
+            } else if a.summary.contains("silent") {
+                Decision::Deny("approval timed out".into())
             } else {
                 Decision::Deny("denied by user".into())
             }
@@ -382,6 +450,70 @@ mod tests {
             assert_eq!(p.known(&site("good.com"), server).is_some(), yes, "{server:?}");
         }
         assert!(!sites.sources().iter().any(|s| s == "https://good.com"));
+    }
+
+    fn next_command(a: &Asked, agent: &str) -> Asked {
+        let c = &a.0.caller;
+        let caller = Caller {
+            guard: c.guard.clone(),
+            agent: agent.into(),
+            server: c.server.clone(),
+            why: c.why.clone(),
+        };
+        Asked::new(a.0.policy.clone(), caller)
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_counts_for_the_next_command() {
+        let (a, owner) = asked(0, None, Arc::default());
+        let gave_up = async |a: &Asked, s: &str| {
+            let wait = Duration::from_millis(50);
+            assert!(tokio::time::timeout(wait, a.check(&site(s))).await.is_err());
+        };
+        gave_up(&a, "once.com").await;
+        // Tried again before there is an answer: the same question.
+        let b = next_command(&a, "scout");
+        drop(a);
+        gave_up(&b, "once.com").await;
+        assert!(b.waiting());
+        owner.1.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!b.waiting());
+        let c = next_command(&b, "scout");
+        drop(b);
+        c.check(&site("once.com")).await.unwrap();
+        c.check(&site("once.com")).await.unwrap();
+        assert_eq!(owner.0.lock().unwrap().len(), 1);
+        // Used up, and never another agent's.
+        gave_up(&next_command(&c, "scout"), "once.com").await;
+        gave_up(&next_command(&c, "other"), "once.com").await;
+        assert_eq!(owner.0.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_server_may_ask_again_when_nobody_answered() {
+        let (a, owner) = asked(99, Some("notes"), Arc::default());
+        for _ in 0..7 {
+            assert!(a.check(&site("silent.com")).await.is_err());
+        }
+        assert_eq!(owner.0.lock().unwrap().len(), 7);
+        for _ in 0..3 {
+            assert!(a.check(&site("bad.com")).await.is_err());
+        }
+        assert_eq!(owner.0.lock().unwrap().len(), 8, "a no stays a no");
+        assert_eq!(a.report().len(), 2);
+        assert!(a.report().is_empty(), "only what is new");
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_free_at_once() {
+        let base = tempfile::tempdir().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        for _ in 0..20 {
+            let (a, _) = asked(0, None, Arc::default());
+            let c = Connection::open(base.path(), a, Some(port)).await.unwrap();
+            c.close().await;
+        }
     }
 
     #[tokio::test]

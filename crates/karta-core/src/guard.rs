@@ -47,6 +47,9 @@ impl From<bool> for Answer {
     }
 }
 
+/// The reason when the owner pressed No, and not when nobody answered.
+pub const SAID_NO: &str = "denied by user";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
@@ -173,7 +176,7 @@ impl Guard for ApprovalGuard {
         match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(Answer::Always)) if action.offer_always => Decision::AllowAlways,
             Ok(Ok(Answer::Once | Answer::Always)) => Decision::Allow,
-            Ok(Ok(Answer::No)) => Decision::Deny("denied by user".into()),
+            Ok(Ok(Answer::No)) => Decision::Deny(SAID_NO.into()),
             _ => {
                 self.broker.forget(&id).await;
                 Decision::Deny("approval timed out".into())

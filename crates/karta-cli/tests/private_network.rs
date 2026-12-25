@@ -291,13 +291,108 @@ fn only_old_sockets_are_removed() {
     assert!(mine.join("x").exists() && !old.exists() && std::path::Path::new("/bin").exists());
 }
 
-/// Everyday work, from the sites that need no question. Needs the internet.
+/// For the tests below, which need the internet.
+fn online() -> bool {
+    std::env::var_os("KARTA_REQUIRE_SANDBOX").is_some()
+}
+
+/// Both sites are on one hosting network, which would answer for either.
+#[tokio::test]
+async fn an_approved_site_is_no_way_to_its_neighbours() {
+    let Some(t) = trial().filter(|_| online()) else { return };
+    let asked = t.asked();
+    let ok = "curl -sS -o /dev/null https://registry.npmjs.org/is-odd";
+    let o = t.sh_with(ok, 60, Some(&asked)).await.unwrap();
+    assert!(o.status.success(), "{o:?}");
+    for (script, why) in [
+        (
+            "curl -sS --connect-to example.com:443:registry.npmjs.org:443 https://example.com/",
+            "asked for example.com instead",
+        ),
+        ("curl -sS -p -H 'Host: example.com' http://registry.npmjs.org/", "isn't encrypted"),
+    ] {
+        let o = t.sh_with(script, 60, Some(&asked)).await.unwrap();
+        assert!(!o.status.success() && out(&o).is_empty(), "{o:?}");
+        let report = asked.report();
+        assert!(report.len() == 1 && report[0].contains(why), "{report:?}");
+    }
+    assert!(t.questions().is_empty());
+}
+
+#[tokio::test]
+async fn a_yes_after_the_program_gave_up_counts_for_the_next() {
+    let Some(t) = trial_with("example.com", Duration::from_secs(3), "").filter(|_| online()) else { return };
+    let o = t.sh("curl -sS -m 1 https://example.com/").await;
+    assert!(!o.status.success(), "{o:?}");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let o = t.sh("curl -sS https://example.com/").await;
+    assert!(out(&o).contains("Example Domain"), "{o:?}");
+    assert_eq!(t.questions().len(), 1);
+}
+
+#[tokio::test]
+async fn a_preview_can_be_restarted() {
+    let Some(t) = trial() else { return };
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let cfg = karta_core::config::GatewayConfig {
+        public_host: Some("box.tail1.ts.net".into()),
+        ..Default::default()
+    };
+    let previews = karta_gateway::PreviewManager::new(cfg, t.workspace.clone());
+    let command = format!("exec python3 -m http.server {port} --bind 127.0.0.1");
+    for _ in 0..3 {
+        let sandbox = t.sandbox.as_ref();
+        previews.start("app", "App", &command, &t.workspace, port, sandbox, &t.asked()).await.unwrap();
+    }
+    previews.stop_all().await;
+}
+
+struct NoSecrets;
+#[async_trait]
+impl karta_core::secret::SecretStore for NoSecrets {
+    async fn resolve(&self, _: &str, _: &str) -> anyhow::Result<secrecy::SecretString> {
+        anyhow::bail!("none")
+    }
+    async fn put(&self, _: &str, _: secrecy::SecretString, _: Vec<String>) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn list(&self) -> anyhow::Result<Vec<karta_core::secret::SecretMeta>> {
+        Ok(vec![])
+    }
+    async fn remove(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    async fn values_for_redaction(&self) -> Vec<secrecy::SecretString> {
+        vec![]
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_server_installs_and_starts() {
+    let Some(t) = trial().filter(|_| online()) else { return };
+    let hub = karta_mcp::McpHub::new(
+        t.dir.path().join("mcp.toml"),
+        t.workspace.clone(),
+        t.sandbox.clone(),
+        Arc::new(NoSecrets),
+        t.policy.clone(),
+    );
+    hub.ask_through(t.owner.clone());
+    let cfg = karta_mcp::ServerConfig {
+        command: Some("npx".into()),
+        args: vec!["-y".into(), "@modelcontextprotocol/server-everything".into()],
+        ..Default::default()
+    };
+    hub.put_server("everything", cfg).await.unwrap();
+    let tools = hub.tools("everything").await.unwrap();
+    assert!(tools.iter().any(|t| t.0 == "echo"), "{tools:?}");
+    assert_eq!(t.questions(), Vec::<String>::new());
+}
+
+/// Everyday work, from the sites that need no question.
 #[tokio::test]
 async fn installing_packages_asks_nothing() {
-    let Some(t) = trial() else { return };
-    if std::env::var_os("KARTA_REQUIRE_SANDBOX").is_none() {
-        return;
-    }
+    let Some(t) = trial().filter(|_| online()) else { return };
     let npm = "npm install --no-audit --no-fund --cache /tmp/npm is-odd 2>&1";
     let pip = "python3 -m pip download --no-cache-dir --no-deps -d /tmp/pip six 2>&1";
     let (a, b) = tokio::join!(t.sh(npm), t.sh(pip));
