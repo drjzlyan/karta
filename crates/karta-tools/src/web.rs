@@ -9,6 +9,7 @@ use base64::Engine;
 use karta_core::llm::{ChatRequest, Message, Provider, WebSearch};
 use karta_core::notify::Notice;
 use karta_core::{Tool, ToolCtx, ToolSpec};
+use karta_net::address::{self, Reach};
 use serde_json::{Value, json};
 
 use crate::arg_str;
@@ -24,16 +25,23 @@ pub fn untrusted(source: &str, text: &str) -> String {
 
 pub struct WebFetch {
     http: reqwest::Client,
+    reach: Reach,
 }
 
-impl Default for WebFetch {
-    fn default() -> Self {
-        let http = reqwest::Client::builder()
+impl WebFetch {
+    pub fn new(reach: Reach) -> Self {
+        let http = address::client(reach)
             .timeout(Duration::from_secs(45))
             .user_agent("Mozilla/5.0 (compatible; karta)")
             .build()
             .expect("http client");
-        Self { http }
+        Self { http, reach }
+    }
+}
+
+impl Default for WebFetch {
+    fn default() -> Self {
+        Self::new(Reach::Public)
     }
 }
 
@@ -62,7 +70,9 @@ impl Tool for WebFetch {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             bail!("only http(s) URLs can be fetched");
         }
-        let mut resp = self.http.get(url).send().await.context("request failed")?;
+        let parsed = reqwest::Url::parse(url).context("not a valid URL")?;
+        address::check(&parsed, self.reach)?;
+        let mut resp = self.http.get(parsed).send().await.context("request failed")?;
         let status = resp.status();
         let ctype = resp
             .headers()
@@ -250,11 +260,22 @@ mod tests {
             .mount(&server)
             .await;
         let ctx = crate::test_ctx(std::env::temp_dir());
-        let t = WebFetch::default();
+        let t = WebFetch::new(Reach::Anything);
         let url = format!("{}/p", server.uri());
         let out = t.call(&ctx, json!({"url": url})).await.unwrap();
         assert!(out.contains("Title") && out.contains("offset=12000") && !out.contains("evil()"), "{out}");
         assert!(t.call(&ctx, json!({"url": "file:///etc/passwd"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn refuses_this_machine() {
+        let server = MockServer::start().await; // must never be asked
+        let ctx = crate::test_ctx(std::env::temp_dir());
+        for url in [server.uri(), server.uri().replace("127.0.0.1", "localhost")] {
+            let e = WebFetch::default().call(&ctx, json!({"url": url})).await.unwrap_err();
+            assert!(format!("{e:#}").contains("private address"), "{e:#}");
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "karta-net"
-description = "How agents reach the network: the relay inside the sandbox"
+description = "How agents reach the network: which addresses are public, and the relay inside the sandbox"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,8 +8,10 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+reqwest.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

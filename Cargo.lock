@@ -1978,9 +1978,11 @@ name = "karta-net"
 version = "0.1.0-rc.7"
 dependencies = [
  "anyhow",
+ "reqwest 0.12.28",
  "tempfile",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]
