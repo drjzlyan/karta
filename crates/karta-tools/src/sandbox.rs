@@ -123,7 +123,8 @@ pub async fn find_ways_out(sandbox: &dyn Sandbox) -> anyhow::Result<Vec<String>>
     // `.invalid` never exists, and the answer is no before anyone looks it up.
     let script = format!(
         r#"exec bash -c '
-echo "networks: $(tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d " " | tr "\n" " ")"
+v6() {{ [ -r /proc/net/ipv6_route ] && while read -r _ _ _ _ _ _ _ _ _ dev; do echo $dev; done < /proc/net/ipv6_route; }}
+echo "routes:" $( (tail -n +2 /proc/net/route | cut -f1; v6) | sort -u)
 try() {{ timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null && echo "reached: $3"; }}
 try 127.0.0.1 {port} "this machine"
 try 1.1.1.1 443 "the internet"
@@ -150,12 +151,13 @@ read -r -t 5 answer <&3; echo "proxy: $answer"'"#,
 /// `visited`: something reached the server on this machine.
 fn ways_out(report: &str, visited: bool) -> anyhow::Result<Vec<String>> {
     let line = |start: &'static str| report.lines().filter_map(move |l| l.strip_prefix(start)).map(str::trim);
-    let networks = line("networks:").next().context("the test command didn't run")?;
+    // Not the devices: Linux puts unused tunnels (`tunl0`, `sit0`) in every new network.
+    let routes = line("routes:").next().context("the test command didn't run")?;
     let mut found: Vec<String> = line("reached:").map(String::from).collect();
     if visited && !found.iter().any(|f| f == "this machine") {
         found.push("this machine".into());
     }
-    let other: Vec<&str> = networks.split(' ').filter(|n| !n.is_empty() && *n != "lo").collect();
+    let other: Vec<&str> = routes.split(' ').filter(|n| !n.is_empty() && *n != "lo").collect();
     if !other.is_empty() {
         found.push(format!("the network ({})", other.join(", ")));
     }
@@ -425,14 +427,14 @@ mod tests {
 
     #[test]
     fn the_doctor_reads_the_test_command() {
-        let good = "networks: lo \nproxy: HTTP/1.1 403 Forbidden\r\n";
+        let good = "routes: lo\nproxy: HTTP/1.1 403 Forbidden\r\n";
         assert!(ways_out(good, false).unwrap().is_empty());
         assert_eq!(ways_out(good, true).unwrap(), ["this machine"]);
-        let open = "networks: lo eth0 tailscale0 \nreached: this machine\nreached: the internet\nproxy: \n";
+        let open = "routes: eth0 lo tailscale0\nreached: this machine\nreached: the internet\nproxy: \n";
         let found = ways_out(open, true).unwrap();
         assert_eq!(found, ["this machine", "the internet", "the network (eth0, tailscale0)"]);
         // Nothing works, or it didn't run: not a pass.
-        assert!(ways_out("networks: lo \nproxy: \n", false).is_err());
+        assert!(ways_out("routes:\nproxy: \n", false).is_err());
         assert!(ways_out("", false).is_err());
     }
 

@@ -39,6 +39,8 @@ jobs:
           sudo install -m 644 crates/karta-onboard/src/steps/karta-bwrap.apparmor /etc/apparmor.d/karta-bwrap
           sudo apparmor_parser -r /etc/apparmor.d/karta-bwrap
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+      - name: Unused tunnels in every new network must not worry the doctor
+        run: sudo modprobe ipip && sudo unshare -n ip -brief link | tee /dev/stderr | grep -q tunl0
       - run: cargo test --locked --workspace --no-fail-fast
       - name: The private network works inside the service
         run: |

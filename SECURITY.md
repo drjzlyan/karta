@@ -14,9 +14,9 @@ Only the latest release gets fixes. Update by installing again.
 
 Agents read web pages, files and messages written by strangers, and a model can be fooled by them. Karta assumes that it sometimes is, and limits what a fooled agent can do:
 
-- It can't contact a site you haven't approved with an address or a command of its own making.
+- It can't contact a site you haven't approved with an address or a command of its own making. The one exception is npm's registry, which works from the start so that packages install, and which also accepts uploads.
 - It can't reach this machine's services, your home network or your tailnet, apart from devices you listed.
-- It can't read your keys. It works with names like `secret://github`, and every command that uses a key asks you.
+- The model never sees your keys, only names like `secret://github`. A command gets the key itself, but only after you approve that command.
 - Its commands can't see your home folder, and every risky action asks you.
 - What it learned from outside text is labelled, and doesn't replace what you said.
 

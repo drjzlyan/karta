@@ -375,7 +375,7 @@ const pages = {
     return [
       h('h1', null, 'Sites'),
       s.open && h('div', { class: 'notice' }, h('p', null, 'Agents’ commands can contact any site, because config.toml has commands = "open". The list below only covers reading the web and the browser.')),
-      h('p', null, 'Your agents contact these without asking. A site you approve can receive anything an agent sends it.'),
+      h('p', null, 'Your agents contact these without asking. A site you approve can receive anything an agent sends it. npm’s registry also works without asking, so that packages install.'),
       list(s.approved.map((a) => h('div', { class: 'split' }, h('div', null, h('strong', null, a.site),
         h('small', null, `${a.server ? `Only for the MCP server ${a.server}` : 'For all agents'}${a.by ? `. ${a.by === 'you' ? 'Added by you' : `Asked by ${a.by}`}` : ''}${a.on ? `, ${a.on}` : ''}`)),
         remove({ site: a.site, server: a.server }, `Remove ${a.site}? Agents ask again before they contact it.`))), 'No sites yet. Press “Always allow” when an agent asks, or add one here.'),
