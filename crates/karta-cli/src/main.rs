@@ -82,6 +82,14 @@ enum Cmd {
         #[arg(default_value = "main")]
         model: String,
     },
+    /// Runs a command inside a sandbox without a network (started by Karta).
+    #[command(hide = true)]
+    SandboxRelay {
+        #[arg(long)]
+        inbound: Option<u16>,
+        #[arg(last = true)]
+        argv: Vec<std::ffi::OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -110,6 +118,13 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse();
+    // First, because there is no Karta home inside the sandbox.
+    if let Cmd::SandboxRelay { inbound, argv } = &cli.cmd {
+        use karta_net::relay::{IN, Inbound, OUT, run};
+        let sockets = std::path::Path::new(karta_tools::sandbox::SOCKETS);
+        let inbound = inbound.map(|port| Inbound { socket: sockets.join(IN), port });
+        std::process::exit(run(&sockets.join(OUT), inbound, argv).await?);
+    }
     let paths = KartaPaths::discover();
     // These run agent tools or MCP servers, which must never happen as root.
     if std::env::var_os("SUDO_UID").is_some() && matches!(cli.cmd, Cmd::Run | Cmd::Chat { .. } | Cmd::Mcp) {
@@ -192,6 +207,7 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             );
             Ok(())
         }
+        Cmd::SandboxRelay { .. } => unreachable!("handled in main"),
         Cmd::Doctor => {
             let fails = karta_onboard::doctor::run(&paths).await;
             return Ok(fails == 0);

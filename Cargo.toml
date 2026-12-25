@@ -23,6 +23,7 @@ karta-memory = { path = "crates/karta-memory" }
 karta-browser = { path = "crates/karta-browser" }
 karta-console = { path = "crates/karta-console" }
 karta-scheduler = { path = "crates/karta-scheduler" }
+karta-net = { path = "crates/karta-net" }
 
 anyhow = "1"
 sha2 = "0.10"
