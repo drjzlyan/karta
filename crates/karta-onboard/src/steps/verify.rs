@@ -103,7 +103,9 @@ async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Ori
         .await;
     let link = format!("{}/a/{id}/", gw.base_url());
     let photo =
-        karta_gateway::preview::screenshot(&format!("file://{}", dir.join("index.html").display())).await;
+        karta_gateway::screenshot::take(karta_gateway::screenshot::Page::File(&dir.join("index.html")))
+            .await
+            .map(|shot| shot.png);
     let had_photo = photo.is_some();
     notifier
         .notify(

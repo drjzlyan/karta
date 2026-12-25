@@ -20,13 +20,14 @@ tracing.workspace = true
 uuid.workspace = true
 axum.workspace = true
 hyper.workspace = true
+http-body-util.workspace = true
 hyper-util.workspace = true
 mime_guess.workspace = true
+percent-encoding.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
-http-body-util.workspace = true
 
 [lints]
 workspace = true

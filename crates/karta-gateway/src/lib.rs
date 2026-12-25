@@ -16,6 +16,7 @@
 
 pub mod preview;
 mod proxy;
+pub mod screenshot;
 pub mod tools;
 pub mod web;
 

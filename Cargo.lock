@@ -1924,6 +1924,7 @@ dependencies = [
  "karta-tailscale",
  "karta-tools",
  "mime_guess",
+ "percent-encoding",
  "secrecy",
  "serde",
  "serde_json",
