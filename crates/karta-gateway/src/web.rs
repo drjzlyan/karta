@@ -9,6 +9,7 @@ use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
+use karta_net::policy::Sites;
 use secrecy::SecretString;
 use serde::Deserialize;
 
@@ -256,19 +257,20 @@ async fn artifact_path(
 }
 
 /// For everything agents write. Scripts run, but as a stranger to Karta's pages,
-/// and they can load from and send to `base`, their own address, only: a page
-/// could otherwise carry something private to another site.
+/// and they can load from and send to `base`, their own address, and approved
+/// sites only: a page could otherwise carry something private elsewhere.
 ///
 /// Browsers have no rule for the rest: a page can still go to another address by
 /// itself, have one fetched ahead of time (speculation rules), or use WebRTC.
-pub fn page_policy(base: &str) -> String {
+pub fn page_policy(base: &str, sites: &Sites) -> String {
     // Safari doesn't count a sandboxed page's own address as 'self' when a script fetches.
-    let own = format!("'self' {base} {}", base.replacen("http", "ws", 1));
+    let approved: String = sites.sources().iter().map(|s| format!(" {s}")).collect();
+    let own = format!("'self' {base} {}{approved}", base.replacen("http", "ws", 1));
     [
         "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads",
         &format!("default-src {own} 'unsafe-inline' 'unsafe-eval' data: blob:"),
         // The first doesn't cover these.
-        &format!("form-action 'self' {base}"),
+        &format!("form-action 'self' {base}{approved}"),
         "base-uri 'self'",
         "object-src 'none'",
     ]
@@ -276,9 +278,9 @@ pub fn page_policy(base: &str) -> String {
 }
 
 /// Send [`page_policy`], and stop the browser from telling other sites about the page.
-pub(crate) fn restrict(h: &mut HeaderMap, base: &str) {
+pub(crate) fn restrict(h: &mut HeaderMap, base: &str, sites: &Sites) {
     // Added to the page's own policy, if it has one, which can only make it stricter.
-    let policy = HeaderValue::try_from(page_policy(base))
+    let policy = HeaderValue::try_from(page_policy(base, sites))
         .unwrap_or(HeaderValue::from_static("sandbox; default-src 'none'"));
     h.append(header::CONTENT_SECURITY_POLICY, policy);
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -292,7 +294,7 @@ pub(crate) fn restrict(h: &mut HeaderMap, base: &str) {
 async fn serve_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) -> Response {
     let mut r = find_artifact(gw, headers, id, rest).await;
     let h = r.headers_mut();
-    restrict(h, &gw.base_url());
+    restrict(h, &gw.base_url(), &gw.sites);
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r
@@ -455,7 +457,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let previews = PreviewManager::new(cfg.clone(), dir.to_path_buf());
-        (Gateway::new(cfg, vault.clone(), previews, dir.join("state")), vault)
+        (Gateway::new(cfg, vault.clone(), previews, dir.join("state"), Default::default()), vault)
     }
 
     fn req(method: &str, uri: &str, login: Option<&str>, body: &str) -> Request<Body> {
@@ -579,7 +581,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pages_can_only_talk_to_themselves() {
-        let policy = page_policy("https://box.ts.net:8080");
+        let policy = page_policy("https://box.ts.net:8080", &Sites::default());
         let rule = |n: &str| policy.split("; ").find(|d| d.split(' ').next() == Some(n)).unwrap_or_default();
         assert!(!rule("sandbox").contains("allow-same-origin"));
         assert_eq!(

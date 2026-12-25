@@ -29,11 +29,29 @@ pub struct Action {
     /// Human-readable one-liner shown in the approval prompt.
     pub summary: String,
     pub risk: Risk,
+    /// The answer can be remembered (a site).
+    pub offer_always: bool,
+}
+
+/// What the owner pressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    No,
+    Once,
+    Always,
+}
+
+impl From<bool> for Answer {
+    fn from(yes: bool) -> Self {
+        if yes { Self::Once } else { Self::No }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
+    /// And don't ask again. Only for an action with `offer_always`.
+    AllowAlways,
     Deny(String),
 }
 
@@ -71,6 +89,7 @@ impl Guard for AuditGuard {
         if action.risk > Risk::Low || decision != Decision::Allow {
             let (allowed, why) = match &decision {
                 Decision::Allow => (true, ""),
+                Decision::AllowAlways => (true, "always"),
                 Decision::Deny(why) => (false, why.as_str()),
             };
             self.log.write(
@@ -92,7 +111,7 @@ pub trait Approver: Send + Sync {
 /// Tracks pending approvals and wakes up whoever is waiting on them.
 #[derive(Default, Clone)]
 pub struct ApprovalBroker {
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending: Arc<Mutex<HashMap<String, oneshot::Sender<Answer>>>>,
 }
 
 impl ApprovalBroker {
@@ -100,7 +119,7 @@ impl ApprovalBroker {
         Self::default()
     }
 
-    pub async fn register(&self) -> (String, oneshot::Receiver<bool>) {
+    pub async fn register(&self) -> (String, oneshot::Receiver<Answer>) {
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id.clone(), tx);
@@ -108,9 +127,9 @@ impl ApprovalBroker {
     }
 
     /// Deliver a human answer. Returns false if the id is unknown or expired.
-    pub async fn resolve(&self, id: &str, approved: bool) -> bool {
+    pub async fn resolve(&self, id: &str, answer: impl Into<Answer>) -> bool {
         match self.pending.lock().await.remove(id) {
-            Some(tx) => tx.send(approved).is_ok(),
+            Some(tx) => tx.send(answer.into()).is_ok(),
             None => false,
         }
     }
@@ -146,8 +165,9 @@ impl Guard for ApprovalGuard {
             return Decision::Deny(format!("could not ask for approval: {e}"));
         }
         match tokio::time::timeout(self.timeout, rx).await {
-            Ok(Ok(true)) => Decision::Allow,
-            Ok(Ok(false)) => Decision::Deny("denied by user".into()),
+            Ok(Ok(Answer::Always)) if action.offer_always => Decision::AllowAlways,
+            Ok(Ok(Answer::Once | Answer::Always)) => Decision::Allow,
+            Ok(Ok(Answer::No)) => Decision::Deny("denied by user".into()),
             _ => {
                 self.broker.forget(&id).await;
                 Decision::Deny("approval timed out".into())
@@ -160,7 +180,7 @@ impl Guard for ApprovalGuard {
 mod tests {
     use super::*;
 
-    struct AutoAnswer(ApprovalBroker, bool);
+    struct AutoAnswer(ApprovalBroker, Answer);
 
     #[async_trait]
     impl Approver for AutoAnswer {
@@ -172,7 +192,13 @@ mod tests {
     }
 
     fn action(risk: Risk) -> Action {
-        Action { agent: "a".into(), tool: "shell".into(), summary: "rm -rf x".into(), risk }
+        Action {
+            agent: "a".into(),
+            tool: "shell".into(),
+            summary: "rm -rf x".into(),
+            risk,
+            offer_always: false,
+        }
     }
 
     #[tokio::test]
@@ -180,7 +206,7 @@ mod tests {
         let broker = ApprovalBroker::new();
         let yes = ApprovalGuard::new(
             broker.clone(),
-            Arc::new(AutoAnswer(broker.clone(), true)),
+            Arc::new(AutoAnswer(broker.clone(), Answer::Once)),
             Duration::from_secs(1),
         );
         assert_eq!(yes.check(&action(Risk::Low)).await, Decision::Allow);
@@ -188,10 +214,20 @@ mod tests {
 
         let no = ApprovalGuard::new(
             broker.clone(),
-            Arc::new(AutoAnswer(broker.clone(), false)),
+            Arc::new(AutoAnswer(broker.clone(), Answer::No)),
             Duration::from_secs(1),
         );
         assert!(matches!(no.check(&action(Risk::High)).await, Decision::Deny(_)));
+
+        // "Always" only counts where it was offered.
+        let always = ApprovalGuard::new(
+            broker.clone(),
+            Arc::new(AutoAnswer(broker.clone(), Answer::Always)),
+            Duration::from_secs(1),
+        );
+        assert_eq!(always.check(&action(Risk::High)).await, Decision::Allow);
+        let site = Action { offer_always: true, ..action(Risk::High) };
+        assert_eq!(always.check(&site).await, Decision::AllowAlways);
     }
 
     #[tokio::test]

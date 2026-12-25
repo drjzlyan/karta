@@ -61,6 +61,7 @@ fn ctx(guard: Arc<Recorder>, ws: &std::path::Path) -> ToolCtx {
         notifier: Arc::new(karta_core::notify::StderrNotifier),
         origin: None,
         notes: Default::default(),
+        seen: Default::default(),
     }
 }
 

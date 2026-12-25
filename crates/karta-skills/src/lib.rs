@@ -349,6 +349,7 @@ mod tests {
             notifier: Arc::new(karta_core::notify::StderrNotifier),
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         }
     }
 

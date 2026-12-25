@@ -222,6 +222,7 @@ pub(crate) mod tests {
             notifier: Arc::new(karta_core::notify::StderrNotifier),
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         };
         let sh = Shell::new(Arc::new(Unconfined), ShellOptions::default());
 

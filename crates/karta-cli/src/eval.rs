@@ -168,6 +168,7 @@ pub async fn run(
             notifier: Arc::new(StderrNotifier),
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         };
         let spec =
             AgentSpec { name: "eval".into(), model: model.into(), max_steps: 12, ..Default::default() };

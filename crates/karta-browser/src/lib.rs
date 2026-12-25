@@ -6,12 +6,15 @@
 //!
 //! Chrome runs with its own sandbox, not in bubblewrap (the two don't nest).
 //! Only http(s) pages can be opened, so it can't be used to read local files,
-//! and nothing outside this process can control it (see `pipe.rs`).
+//! nothing outside this process can control it (see `pipe.rs`), and everything it
+//! loads goes through Karta's proxy (see `limits.rs`).
 
+mod limits;
 mod pipe;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -28,11 +31,16 @@ use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use karta_core::secret::parse_handle;
 use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
-use karta_tools::web::Vision;
+use karta_net::policy::{Policy, Previews, Site};
+use karta_net::proxy;
+use karta_tools::web::{Vision, cut, short};
 use regex::Regex;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use url::Url;
+
+use limits::{Connections, Kind, Watch};
 
 const PAGE_JS: &str = include_str!("page.js");
 const INIT_JS: &str = include_str!("init.js");
@@ -57,6 +65,20 @@ struct Session {
     _bridge: pipe::Bridge,
     page: Page,
     used: Instant,
+    kind: Kind,
+    watch: Arc<Watch>,
+    /// The agent neither made up this page's address nor typed into it, so
+    /// links here are ones it found.
+    found: bool,
+    _proxy: Stop,
+}
+
+/// Ends a background task when dropped.
+struct Stop(tokio::task::JoinHandle<()>);
+impl Drop for Stop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 type Slot = Arc<Mutex<Option<Session>>>;
@@ -64,26 +86,37 @@ type Slot = Arc<Mutex<Option<Session>>>;
 pub struct Browsers {
     profiles: PathBuf,
     sessions: Mutex<HashMap<String, Slot>>,
+    policy: Arc<Policy>,
+    previews: Previews,
 }
 
 impl Browsers {
-    pub fn new(profiles: impl Into<PathBuf>) -> Arc<Self> {
-        Arc::new(Self { profiles: profiles.into(), sessions: Mutex::default() })
+    pub fn new(profiles: impl Into<PathBuf>, policy: Arc<Policy>, previews: Previews) -> Arc<Self> {
+        Arc::new(Self { profiles: profiles.into(), sessions: Mutex::default(), policy, previews })
     }
 
     async fn slot(&self, agent: &str) -> Slot {
         self.sessions.lock().await.entry(agent.to_string()).or_default().clone()
     }
 
-    async fn launch(&self, agent: &str) -> anyhow::Result<Session> {
+    async fn launch(&self, agent: &str, kind: Kind) -> anyhow::Result<Session> {
         let bin = karta_tools::find_browser()
             .context("Chrome or Chromium is not installed (`karta onboard system` can install it)")?;
-        let profile = self.profiles.join(agent);
+        // Agent names have no dot, so this can't be another agent's.
+        let profile = self.profiles.join(match kind {
+            Kind::Web => agent.to_string(),
+            Kind::Preview => format!("{agent}.previews"),
+        });
         std::fs::create_dir_all(&profile)?;
         // A crash or a power cut leaves this lock behind; this process is the
         // only one that uses the profile.
         let _ = std::fs::remove_file(profile.join("SingletonLock"));
-        let chrome = pipe::Chrome::start(&bin, &profile).await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let rule = Connections { kind, policy: self.policy.clone(), previews: self.previews.clone() };
+        let proxy = Stop(tokio::spawn(proxy::serve_tcp(listener, Arc::new(rule))));
+        let watch = Watch::new(self.policy.clone());
+        let chrome = pipe::Chrome::start(&bin, &profile, port).await?;
         let config = HandlerConfig {
             ignore_https_errors: false,
             viewport: None,
@@ -95,6 +128,7 @@ impl Browsers {
             tokio::spawn(async move { while handler.next().await.is_some() {} });
             let page = browser.new_page("about:blank").await?;
             page.evaluate_on_new_document(INIT_JS).await?;
+            watch.start(&page).await?;
             anyhow::Ok((browser, page))
         };
         let (browser, page) = connected.await.map_err(|e| {
@@ -103,7 +137,17 @@ impl Browsers {
             e.context(format!("Chrome did not start: {}", last.join(" | ")))
         })?;
         let (child, bridge) = chrome.into_parts();
-        Ok(Session { browser, child, _bridge: bridge, page, used: Instant::now() })
+        Ok(Session {
+            browser,
+            child,
+            _bridge: bridge,
+            page,
+            used: Instant::now(),
+            kind,
+            watch,
+            found: false,
+            _proxy: proxy,
+        })
     }
 
     /// Close browsers that have been idle; call this every minute or so.
@@ -166,6 +210,18 @@ impl Session {
     }
 
     async fn snapshot(&self, ctx: &ToolCtx) -> anyhow::Result<String> {
+        self.watch.now_at(self.site().await.as_ref());
+        if let Some(url) = self.watch.take_stopped() {
+            ctx.note(format!(
+                "the page tried to go to {url} and was stopped; use browser_open if you need it"
+            ));
+        }
+        if self.found && self.kind == Kind::Web {
+            let links =
+                self.js("JSON.stringify([...document.links].slice(0, 3000).map(a => a.href))").await?;
+            let links: Vec<String> = serde_json::from_str(links.as_str().unwrap_or("[]")).unwrap_or_default();
+            ctx.saw(links.iter().filter_map(|l| Url::parse(l).ok()));
+        }
         let raw = self.js(&format!("__karta.snapshot({MAX_TEXT})")).await?;
         let v: Value = serde_json::from_str(raw.as_str().context("the page did not answer")?)?;
         let url = v["url"].as_str().unwrap_or_default();
@@ -217,17 +273,22 @@ impl Session {
         Ok(self.page.screenshot(p).await?)
     }
 
+    async fn site(&self) -> Option<Site> {
+        let url = self.page.url().await.ok().flatten()?;
+        Site::of(&Url::parse(&url).ok()?).ok()
+    }
+
     async fn host(&self) -> String {
         let url = self.page.url().await.ok().flatten().unwrap_or_default();
         url.split('/').take(3).collect::<Vec<_>>().join("/")
     }
 }
 
-fn check_url(url: &str) -> anyhow::Result<()> {
-    if url.starts_with("http://") || url.starts_with("https://") {
-        return Ok(());
+fn check_url(url: &str) -> anyhow::Result<Url> {
+    match Url::parse(url) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
+        _ => bail!("only http:// and https:// pages can be opened"),
     }
-    bail!("only http:// and https:// pages can be opened")
 }
 
 struct Open(Arc<Browsers>);
@@ -250,7 +311,8 @@ impl Tool for Open {
         ToolSpec {
             name: "browser_open".into(),
             description: "Open a URL in your browser (keeps you logged in between sessions). Returns the page text and numbered \
-                          controls. Open the `browser` skill for tips."
+                          controls. An address you made up yourself asks your owner first, unless the site is approved. Of this \
+                          machine, only running previews can be opened. Open the `browser` skill for tips."
                 .into(),
             parameters: json!({"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}),
         }
@@ -258,23 +320,56 @@ impl Tool for Open {
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let url = args["url"].as_str().context("missing `url`")?;
-        check_url(url)?;
+        let mut url = check_url(url)?;
+        let site = Site::of(&url)?;
+        let kind = if self.0.previews.has(&site) { Kind::Preview } else { Kind::Web };
+        let found = kind == Kind::Web && ctx.has_seen(&url);
         let slot = self.0.slot(&ctx.agent).await;
         let mut slot = slot.lock().await;
         // Chrome may have crashed since the last call.
         let alive = match slot.as_ref() {
-            Some(s) => s.page.evaluate_expression("1").await.is_ok(),
+            Some(s) => s.kind == kind && s.page.evaluate_expression("1").await.is_ok(),
             None => false,
         };
+        // Ask before starting Chrome for nothing.
+        let mut allowed = None;
+        if found {
+            self.0.policy.open(&site)?;
+        } else if kind == Kind::Web && !(alive && slot.as_ref().is_some_and(|s| s.watch.may(&site))) {
+            self.0.policy.allow(ctx, &site, &format!("Address: {}", short(&url))).await?;
+            allowed = Some(site);
+        }
         if !alive {
             close(slot.take()).await;
-            *slot = Some(self.0.launch(&ctx.agent).await?);
+            *slot = Some(self.0.launch(&ctx.agent, kind).await?);
         }
         let s = slot.as_mut().expect("just set");
         s.used = Instant::now();
-        s.page.goto(url).await.with_context(|| format!("opening {url}"))?;
-        s.settle().await;
-        s.snapshot(ctx).await
+        // Previews need no watch: their proxy knows only approved sites.
+        s.watch.strict.store(!found && kind == Kind::Web, Ordering::SeqCst);
+        s.found = found;
+        s.watch.take_stopped();
+        for _ in 0..10 {
+            if let Some(site) = allowed.take() {
+                s.watch.allow(site);
+            }
+            let opened = s.page.goto(url.as_str()).await;
+            if opened.is_ok() {
+                s.settle().await;
+            }
+            let Some(next) = s.watch.take_stopped() else {
+                opened.with_context(|| format!("opening {url}"))?;
+                return s.snapshot(ctx).await;
+            };
+            // It redirects to a new site, and the agent made up the address.
+            let site = Site::of(&next)?;
+            self.0
+                .policy
+                .allow(ctx, &site, &format!("Redirected from {}\nto {}", short(&url), short(&next)))
+                .await?;
+            (allowed, url) = (Some(site), next);
+        }
+        bail!("too many redirects")
     }
 }
 
@@ -369,8 +464,32 @@ impl Tool for Act {
                 why.push(format!("press Enter, which submits the form (\"{submit}\")"));
             }
         }
+        // A page can read what is typed, without anyone pressing Send.
+        let site = s.site().await;
+        if action == "type" {
+            let site = site.clone().context("this page has no site, so nothing can be typed into it")?;
+            let preview = s.kind == Kind::Preview && self.0.previews.has(&site);
+            if !preview && !s.watch.may(&site) {
+                // The question about a secret names the site too.
+                if secret.is_none() {
+                    let what = format!("Typing into a page there: \"{}\"", cut(text, 300));
+                    self.0.policy.allow(ctx, &site, &what).await?;
+                }
+                s.watch.allow(site);
+            }
+            s.found = false;
+        }
         if !why.is_empty() {
             ctx.authorize("browser", format!("on {host}: {}", why.join(", then ")), Risk::High).await?;
+        }
+
+        // The page may have moved on while the owner was deciding.
+        if s.site().await != site {
+            bail!("the page changed to another site meanwhile; look at it again with browser_snapshot");
+        }
+        if matches!(action, "click" | "select" | "key") || enter {
+            // From here the page's own links and buttons decide where it goes.
+            s.watch.strict.store(false, Ordering::SeqCst);
         }
 
         match (action, &target) {
@@ -395,9 +514,8 @@ impl Tool for Act {
                 if s.js(&format!("__karta.focus({n})")).await? != Value::Bool(true) {
                     bail!("control {n} can't be typed into");
                 }
-                // The page may have moved on while the owner was deciding.
-                if secret.is_some() && s.host().await != host {
-                    bail!("the page changed to another site; the secret was not typed");
+                if s.site().await != site {
+                    bail!("the page changed to another site; nothing was typed");
                 }
                 s.page.execute(InsertTextParams::new(value)).await?;
                 if enter {

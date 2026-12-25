@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::preview::render_diff;
 use crate::screenshot::{Page, take};
 use crate::{Artifact, Gateway, TOKEN_TTL};
+use karta_net::policy::Sites;
 
 pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) {
     reg.register(Arc::new(RequestSecret { gw: gw.clone() }));
@@ -292,8 +293,12 @@ impl ShowPreview {
                 let index = target.join("index.html");
                 let photo = match ext.as_str() {
                     "png" | "jpg" | "jpeg" | "webp" => tokio::fs::read(&target).await.ok(),
-                    "html" | "htm" | "svg" => picture(Page::File(&target), &mut blocked, &mut unseen).await,
-                    _ if index.is_file() => picture(Page::File(&index), &mut blocked, &mut unseen).await,
+                    "html" | "htm" | "svg" => {
+                        picture(Page::File(&target), &self.gw.sites, &mut blocked, &mut unseen).await
+                    }
+                    _ if index.is_file() => {
+                        picture(Page::File(&index), &self.gw.sites, &mut blocked, &mut unseen).await
+                    }
                     _ => None,
                 };
                 (id, url, photo, String::new(), false)
@@ -333,7 +338,8 @@ impl ShowPreview {
                 let id = again.map_or_else(|| slug(title), String::from);
                 let info =
                     self.gw.previews.start(&id, title, command, &target, port, self.sandbox.as_ref()).await?;
-                let photo = picture(Page::Port(info.dev_port), &mut blocked, &mut unseen).await;
+                let photo =
+                    picture(Page::Port(info.dev_port), &self.gw.sites, &mut blocked, &mut unseen).await;
                 (id, info.url, photo, format!("\nLogs: {base}/p/{}/logs", info.id), true)
             }
             other => bail!("unknown kind `{other}` (server, diff, file)"),
@@ -350,7 +356,7 @@ impl ShowPreview {
         let mut answer = json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"});
         if !blocked.is_empty() {
             answer["blocked_sites"] = json!(blocked.iter().take(NAMED).collect::<Vec<_>>());
-            ctx.note("save what the page needs next to it");
+            ctx.note("pages load only from approved sites; save what the page needs next to it");
         }
         if unseen {
             ctx.note("no screenshot could be taken, so check yourself that the page needs no other sites");
@@ -359,9 +365,14 @@ impl ShowPreview {
     }
 }
 
-async fn picture(page: Page<'_>, blocked: &mut Vec<String>, unseen: &mut bool) -> Option<Vec<u8>> {
-    let (png, sites) = take(page).await.map_or((None, vec![]), |shot| (shot.png, shot.blocked));
-    *blocked = sites;
+async fn picture(
+    page: Page<'_>,
+    sites: &Arc<Sites>,
+    blocked: &mut Vec<String>,
+    unseen: &mut bool,
+) -> Option<Vec<u8>> {
+    let (png, others) = take(page, sites).await.map_or((None, vec![]), |shot| (shot.png, shot.blocked));
+    *blocked = others;
     *unseen = png.is_none();
     png
 }
@@ -378,7 +389,7 @@ fn blocked_note(sites: &[String]) -> Option<String> {
         0 => String::new(),
         n => format!(" …and {n} more"),
     };
-    Some(format!("\nNot loaded, other sites are blocked: {names}{more}"))
+    Some(format!("\nNot loaded, not approved sites: {names}{more}"))
 }
 
 /// `update_preview`: the same preview and link, after more work.
@@ -521,8 +532,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = Arc::new(MemVault::default());
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
-        let gw =
-            Gateway::new(cfg.clone(), vault.clone(), PreviewManager::new(cfg, dir.path().into()), dir.path());
+        let gw = Gateway::new(
+            cfg.clone(),
+            vault.clone(),
+            PreviewManager::new(cfg, dir.path().into()),
+            dir.path(),
+            Default::default(),
+        );
         let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
         owner.gw.set(gw.clone()).ok();
         let ctx = ToolCtx {
@@ -533,6 +549,7 @@ mod tests {
             notifier: owner.clone(),
             origin: Some(Origin::new("telegram", "forge", "42")),
             notes: Default::default(),
+            seen: Default::default(),
         };
         let tool = RequestSecret { gw: gw.clone() };
         let out = tool.call(&ctx, json!({"name": "github", "reason": "push the repo"})).await.unwrap();
@@ -555,8 +572,13 @@ mod tests {
         std::fs::write(dir.path().join("report.txt"), "hi").unwrap();
         let vault = Arc::new(MemVault::default());
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
-        let gw =
-            Gateway::new(cfg.clone(), vault.clone(), PreviewManager::new(cfg, dir.path().into()), dir.path());
+        let gw = Gateway::new(
+            cfg.clone(),
+            vault.clone(),
+            PreviewManager::new(cfg, dir.path().into()),
+            dir.path(),
+            Default::default(),
+        );
         let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
         let ctx = ToolCtx {
             agent: "a".into(),
@@ -566,6 +588,7 @@ mod tests {
             notifier: owner.clone(),
             origin: Some(Origin::new("telegram", "a", "42")),
             notes: Default::default(),
+            seen: Default::default(),
         };
         let tool = ShowPreview { gw, sandbox: Arc::new(karta_tools::sandbox::Unconfined), servers: true };
         let out: Value = serde_json::from_str(
@@ -588,11 +611,7 @@ mod tests {
             let page: Value = serde_json::from_str(&tool.call(&ctx, args).await.unwrap()).unwrap();
             assert_eq!(page["blocked_sites"], json!(["cdn.example"]));
             let n = owner.seen.lock().await.pop().unwrap();
-            assert!(
-                n.photo.is_some() && n.text.ends_with("other sites are blocked: cdn.example"),
-                "{}",
-                n.text
-            );
+            assert!(n.photo.is_some() && n.text.ends_with("not approved sites: cdn.example"), "{}", n.text);
         }
 
         // Refreshing keeps the link and tells the owner what changed.
@@ -608,7 +627,7 @@ mod tests {
     fn names_a_few_blocked_sites() {
         let sites = |n: usize| (1..=n).map(|i| format!("{i}.com")).collect::<Vec<_>>();
         assert_eq!(blocked_note(&[]), None);
-        let start = "\nNot loaded, other sites are blocked: 1.com, 2.com";
+        let start = "\nNot loaded, not approved sites: 1.com, 2.com";
         assert_eq!(blocked_note(&sites(2)).unwrap(), start);
         assert_eq!(blocked_note(&sites(7)).unwrap(), format!("{start}, 3.com, 4.com, 5.com …and 2 more"));
     }

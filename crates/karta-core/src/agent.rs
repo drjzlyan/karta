@@ -171,9 +171,28 @@ impl Agent {
     /// Forget a conversation's history (long-term memories stay).
     pub async fn reset(&self, origin: &Origin) {
         self.conversations.lock().await.insert(origin.key(), Arc::new(Mutex::new(Some(Vec::new()))));
+        self.ctx.seen.forget(&origin.key());
         if let Some(m) = &self.memory {
             m.cleared(&self.spec.name, &origin.key()).await;
         }
+    }
+
+    /// [`handle`](Self::handle), for a text the owner typed: the agent may open
+    /// the addresses in it.
+    pub async fn owner_says(&self, origin: &Origin, text: &str) -> anyhow::Result<String> {
+        self.ctx.seen.add(&origin.key(), crate::seen::urls_in(text, true));
+        self.handle(origin, text).await
+    }
+
+    /// Which of the addresses in `text` this agent didn't make up.
+    pub(crate) fn found(&self, origin: &Origin, text: &str) -> Vec<url::Url> {
+        let mut urls = crate::seen::urls_in(text, false);
+        urls.retain(|u| self.ctx.seen.has(&origin.key(), u));
+        urls
+    }
+
+    pub(crate) fn may_open(&self, origin: &Origin, urls: Vec<url::Url>) {
+        self.ctx.seen.add(&origin.key(), urls);
     }
 
     /// Run one user turn to completion and return the final reply text.
@@ -483,6 +502,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn teammates_pass_on_only_addresses_they_found() {
+        let agent = |name: &str, replies: Vec<Message>| {
+            let provider = Arc::new(Scripted { replies: StdMutex::new(replies), seen: StdMutex::default() });
+            let ctx = ToolCtx {
+                agent: name.into(),
+                workspace: std::env::temp_dir(),
+                guard: Arc::new(AllowAll),
+                secrets: Arc::new(OneSecret),
+                notifier: Arc::new(StderrNotifier),
+                origin: Some(Origin::new("cli", name, "1")),
+                notes: Default::default(),
+                seen: Default::default(),
+            };
+            let spec = AgentSpec { name: name.into(), max_steps: 2, ..Default::default() };
+            (Arc::new(Agent::new(spec, provider, ToolRegistry::new(), ctx.clone())), ctx)
+        };
+        let (lead, ctx) = agent("lead", vec![]);
+        let answer = "https://a.com/1 and https://a.com/made-up-by-scout";
+        let (scout, _) = agent("scout", vec![Message::assistant(answer)]);
+        let dir = crate::team::AgentDirectory::new();
+        dir.insert(lead, vec!["scout".into()]);
+        dir.insert(scout.clone(), vec![]);
+        let url = |s: &str| url::Url::parse(s).unwrap();
+        ctx.saw([url("https://a.com/0")]);
+        let sub = Origin::new("delegate", "scout", "1");
+        scout.may_open(&sub, vec![url("https://a.com/1")]);
+
+        let task = serde_json::json!({"to": "scout", "task": "read https://a.com/0 and https://a.com/made-up-by-lead"});
+        crate::team::Delegate { dir }.call(&ctx, task).await.unwrap();
+        assert!(scout.ctx.seen.has(&sub.key(), &url("https://a.com/0")));
+        assert!(!scout.ctx.seen.has(&sub.key(), &url("https://a.com/made-up-by-lead")));
+        assert!(ctx.has_seen(&url("https://a.com/1")));
+        assert!(!ctx.has_seen(&url("https://a.com/made-up-by-scout")));
+    }
+
+    #[tokio::test]
     async fn full_turn_with_tool_call_and_redaction() {
         let call = Message {
             tool_calls: vec![ToolCall {
@@ -506,6 +561,7 @@ mod tests {
             notifier: Arc::new(crate::notify::StderrNotifier),
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         };
         let spec = AgentSpec {
             name: "t".into(),
@@ -588,6 +644,7 @@ mod tests {
             notifier: Arc::new(StderrNotifier),
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         };
         let provider = Arc::new(Scripted { replies: StdMutex::default(), seen: StdMutex::default() });
         let agent = Agent::new(AgentSpec::default(), provider, tools, ctx.clone());
@@ -663,6 +720,7 @@ mod tests {
             notifier: Arc::new(StderrNotifier),
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         };
         let spec = AgentSpec {
             name: "t".into(),

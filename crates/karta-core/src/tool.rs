@@ -11,6 +11,7 @@ use crate::guard::{Action, Decision, Guard, Risk};
 use crate::llm::ToolSpec;
 use crate::notify::{Notifier, Origin};
 use crate::secret::SecretStore;
+use crate::seen::Seen;
 
 /// Everything a tool may use while running. Tools never get raw access to the
 /// provider or the channel: side effects go through `guard`, secrets through
@@ -28,11 +29,20 @@ pub struct ToolCtx {
     pub origin: Option<Origin>,
     /// See [`ToolCtx::note`]. New for each call.
     pub notes: Arc<Mutex<Vec<String>>>,
+    /// Addresses the agent didn't make up, for each conversation.
+    pub seen: Arc<Seen>,
 }
 
 /// The guard said no. The agent passes this on as Karta's own words.
 #[derive(Debug)]
 pub struct Refused(String);
+
+impl Refused {
+    /// `why` must be Karta's own words.
+    pub fn new(why: impl Into<String>) -> Self {
+        Self(why.into())
+    }
+}
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,12 +60,30 @@ impl ToolCtx {
 
     /// Ask the guard; turn a denial into an error the model can read.
     pub async fn authorize(&self, tool: &str, summary: impl Into<String>, risk: Risk) -> anyhow::Result<()> {
-        let action =
-            Action { agent: self.agent.clone(), tool: tool.to_string(), summary: summary.into(), risk };
+        let action = Action {
+            agent: self.agent.clone(),
+            tool: tool.to_string(),
+            summary: summary.into(),
+            risk,
+            offer_always: false,
+        };
         match self.guard.check(&action).await {
-            Decision::Allow => Ok(()),
+            Decision::Allow | Decision::AllowAlways => Ok(()),
             Decision::Deny(why) => Err(Refused(why).into()),
         }
+    }
+
+    fn conversation(&self) -> String {
+        self.origin.as_ref().map(Origin::key).unwrap_or_default()
+    }
+
+    /// The agent found these in a search result or on a public page.
+    pub fn saw(&self, urls: impl IntoIterator<Item = url::Url>) {
+        self.seen.add(&self.conversation(), urls);
+    }
+
+    pub fn has_seen(&self, url: &url::Url) -> bool {
+        self.seen.has(&self.conversation(), url)
     }
 
     /// Tell the model something from Karta itself, like how to read on. It goes

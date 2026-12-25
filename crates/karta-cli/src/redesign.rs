@@ -268,7 +268,9 @@ impl Daemon {
         let sent = m.notifier.notify(origin, n).await;
         let wait = Duration::from_secs(self.rt.config.telegram.approval_timeout_secs);
         let yes = match sent {
-            Ok(()) => matches!(tokio::time::timeout(wait, answer).await, Ok(Ok(true))),
+            Ok(()) => {
+                matches!(tokio::time::timeout(wait, answer).await, Ok(Ok(karta_core::guard::Answer::Once)))
+            }
             Err(e) => {
                 self.broker.forget(&id).await;
                 return Err(e);

@@ -106,6 +106,10 @@ impl Tool for Delegate {
         if let Some(me) = self.dir.get(&ctx.agent) {
             self.dir.tell(origin, &me, to, task).await;
         }
+        // Addresses that one of them really found stay found, both ways.
+        let mut found = crate::seen::urls_in(task, false);
+        found.retain(|u| ctx.has_seen(u));
+        agent.may_open(&sub, found);
         let reply = agent.handle(&sub, &format!("[Task from {}]\n{task}", ctx.agent)).await;
         let news = match &reply {
             Ok(r) => r.clone(),
@@ -113,6 +117,7 @@ impl Tool for Delegate {
         };
         self.dir.tell(origin, &agent, &ctx.agent, &news).await;
         let reply = reply?;
+        ctx.saw(agent.found(&sub, &reply));
         Ok(format!("{to} replied:\n{reply}"))
     }
 }

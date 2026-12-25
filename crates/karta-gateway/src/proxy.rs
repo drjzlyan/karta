@@ -51,7 +51,7 @@ pub async fn choose(State(gw): State<Arc<Gateway>>, req: Request, next: Next) ->
     let open = gw.open_previews.lock().await.get(&who).cloned();
     match open {
         Some(id) => match gw.previews.address(&id).await {
-            Some((port, cookies)) => forward(port, cookies, req, &gw.base_url()).await,
+            Some((port, cookies)) => forward(port, cookies, req, &gw).await,
             None => {
                 gw.open_previews.lock().await.remove(&who);
                 next.run(req).await
@@ -69,7 +69,7 @@ fn from_elsewhere(h: &HeaderMap) -> bool {
     origin != "null" && origin.split_once("://").map(|(_, o)| o) != Some(host)
 }
 
-async fn forward(port: u16, cookies: Cookies, req: Request, base: &str) -> Response {
+async fn forward(port: u16, cookies: Cookies, req: Request, gw: &Gateway) -> Response {
     if from_elsewhere(req.headers()) {
         return err(StatusCode::FORBIDDEN, "Another website can't use this preview.");
     }
@@ -85,7 +85,7 @@ async fn forward(port: u16, cookies: Cookies, req: Request, base: &str) -> Respo
                 r.headers_mut().insert(allowed, v.clone());
             }
         }
-        finish(r.headers_mut(), sandboxed, base);
+        finish(r.headers_mut(), sandboxed, gw);
         return r;
     }
     // A page the browser shows, not one that a script fetches.
@@ -97,7 +97,7 @@ async fn forward(port: u16, cookies: Cookies, req: Request, base: &str) -> Respo
     match send(port, &cookies, req).await {
         Ok(mut r) => {
             clean_answer(r.headers_mut(), port, &cookies);
-            finish(r.headers_mut(), sandboxed, base);
+            finish(r.headers_mut(), sandboxed, gw);
             let html = r
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -112,7 +112,7 @@ async fn forward(port: u16, cookies: Cookies, req: Request, base: &str) -> Respo
             tracing::warn!(port, "preview did not answer: {e:#}");
             let mut r =
                 err(StatusCode::BAD_GATEWAY, "The app isn't answering. Ask your agent to start it again.");
-            finish(r.headers_mut(), sandboxed, base);
+            finish(r.headers_mut(), sandboxed, gw);
             r
         }
     }
@@ -238,8 +238,8 @@ fn keep_cookie(jar: &mut BTreeMap<String, String>, text: &str) {
 }
 
 /// On everything that goes out, whatever the app says.
-fn finish(h: &mut HeaderMap, sandboxed: bool, base: &str) {
-    restrict(h, base);
+fn finish(h: &mut HeaderMap, sandboxed: bool, gw: &Gateway) {
+    restrict(h, &gw.base_url(), &gw.sites);
     // Different previews live at the same address.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.append(header::VARY, HeaderValue::from_static("Origin"));
@@ -406,7 +406,7 @@ mod tests {
         assert!(page.starts_with("<head><script>"), "{page}");
         let policies: Vec<_> = h.get_all("content-security-policy").iter().collect();
         assert!(
-            policies.iter().any(|p| *p == crate::web::page_policy(&gw.base_url()).as_str())
+            policies.iter().any(|p| *p == crate::web::page_policy(&gw.base_url(), &gw.sites).as_str())
                 && policies.len() == 2,
             "{policies:?}"
         );
