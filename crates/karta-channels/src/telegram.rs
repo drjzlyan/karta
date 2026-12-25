@@ -407,6 +407,9 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
     }
 
     let origin = origin_for(&ctx, msg.chat.id);
+    if let Some(typed) = msg.text().or(msg.caption()) {
+        ctx.agent.owner_typed(&origin, typed);
+    }
     if let Some(rest) = text.strip_prefix('/') {
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         // In groups Telegram sends `/status@my_bot`.
@@ -491,7 +494,7 @@ fn spawn_turn(bot: Bot, ctx: BotCtx, origin: Origin, text: String) {
                 }
             }))
         };
-        let reply = match ctx.agent.owner_says(&origin, &text).await {
+        let reply = match ctx.agent.handle(&origin, &text).await {
             Ok(r) if r.trim().is_empty() => "(done)".to_string(),
             Ok(r) => r,
             Err(e) => {

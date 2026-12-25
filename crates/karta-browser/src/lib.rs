@@ -210,13 +210,14 @@ impl Session {
     }
 
     async fn snapshot(&self, ctx: &ToolCtx) -> anyhow::Result<String> {
-        self.watch.now_at(self.site().await.as_ref());
+        let site = self.site().await;
+        self.watch.now_at(site.as_ref());
         if let Some(url) = self.watch.take_stopped() {
             ctx.note(format!(
                 "the page tried to go to {url} and was stopped; use browser_open if you need it"
             ));
         }
-        if self.found && self.kind == Kind::Web {
+        if self.found && self.kind == Kind::Web && site.is_some_and(|s| !self.watch.is_local(&s)) {
             let links =
                 self.js("JSON.stringify([...document.links].slice(0, 3000).map(a => a.href))").await?;
             let links: Vec<String> = serde_json::from_str(links.as_str().unwrap_or("[]")).unwrap_or_default();
@@ -466,6 +467,7 @@ impl Tool for Act {
         }
         // A page can read what is typed, without anyone pressing Send.
         let site = s.site().await;
+        let mut allowed = None;
         if action == "type" {
             let site = site.clone().context("this page has no site, so nothing can be typed into it")?;
             let preview = s.kind == Kind::Preview && self.0.previews.has(&site);
@@ -475,7 +477,7 @@ impl Tool for Act {
                     let what = format!("Typing into a page there: \"{}\"", cut(text, 300));
                     self.0.policy.allow(ctx, &site, &what).await?;
                 }
-                s.watch.allow(site);
+                allowed = Some(site);
             }
             s.found = false;
         }
@@ -483,6 +485,10 @@ impl Tool for Act {
             ctx.authorize("browser", format!("on {host}: {}", why.join(", then ")), Risk::High).await?;
         }
 
+        // Only now: the owner may have refused to type the secret.
+        if let Some(site) = allowed {
+            s.watch.allow(site);
+        }
         // The page may have moved on while the owner was deciding.
         if s.site().await != site {
             bail!("the page changed to another site meanwhile; look at it again with browser_snapshot");

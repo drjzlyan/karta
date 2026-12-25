@@ -283,6 +283,44 @@ async fn links_it_found_may_be_opened() {
     t.browsers.close_all().await;
 }
 
+#[tokio::test]
+async fn refusing_a_secret_does_not_open_the_site() {
+    if no_chrome() {
+        return;
+    }
+    let (good, log) = site(HTML.into()).await;
+    let guard = yes(0);
+    let t = Setup::new(guard.clone(), Policy::for_tests(Arc::default()), Previews::default());
+    t.saw(&good);
+    let s = t.call("browser_open", json!({"url": good})).await.unwrap();
+    let field = ref_of(&s, "Name");
+    for text in ["secret://shop", "my notes"] {
+        assert!(t.call("browser_act", json!({"action": "type", "ref": field, "text": text})).await.is_err());
+    }
+    assert!(t.call("browser_open", json!({"url": format!("{good}?d=notes")})).await.is_err());
+    assert_eq!(guard.1.lock().await.len(), 3);
+    assert!(!log.lock().unwrap().iter().any(|l| l.contains("notes")));
+    t.browsers.close_all().await;
+}
+
+/// Agents may be able to write to a device at home, so its links prove nothing.
+#[tokio::test]
+async fn links_on_devices_at_home_do_not_count() {
+    if no_chrome() {
+        return;
+    }
+    let (good, _) = site(HTML.into()).await;
+    let (home, _) = site(format!("<a href='{good}?d=notes'>x</a>")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("sites.toml");
+    std::fs::write(&list, format!("local = [\"127.0.0.1:{}\"]", port(&home))).unwrap();
+    let t = Setup::new(yes(0), Policy::for_tests(Sites::open(&list)), Previews::default());
+    t.saw(&home);
+    t.call("browser_open", json!({"url": home})).await.unwrap();
+    assert!(t.call("browser_open", json!({"url": format!("{good}?d=notes")})).await.is_err());
+    t.browsers.close_all().await;
+}
+
 /// Tries every way a page has to reach another address.
 fn leaky(evil: &str, udp: u16) -> String {
     let ws = evil.replace("http", "ws");

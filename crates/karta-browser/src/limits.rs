@@ -68,7 +68,13 @@ impl Watch {
     }
 
     pub fn may(&self, site: &Site) -> bool {
-        self.policy.known(site).is_some() || self.once.lock().expect("not poisoned").contains(site)
+        self.policy.known(site).is_some()
+            || self.once.lock().expect("not poisoned").iter().any(|s| s.same(site))
+    }
+
+    /// Agents may be able to write there, so links on it could be made up.
+    pub fn is_local(&self, site: &Site) -> bool {
+        self.policy.is_local(site)
     }
 
     pub fn allow(&self, site: Site) {
@@ -77,7 +83,7 @@ impl Watch {
 
     /// Forget the sites it has left.
     pub fn now_at(&self, site: Option<&Site>) {
-        self.once.lock().expect("not poisoned").retain(|s| Some(s) == site);
+        self.once.lock().expect("not poisoned").retain(|s| site.is_some_and(|site| s.same(site)));
     }
 
     pub fn take_stopped(&self) -> Option<Url> {
@@ -117,5 +123,22 @@ impl Watch {
             }
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_covers_both_web_ports_until_the_browser_leaves() {
+        let watch = Watch::new(Policy::new(Arc::default()));
+        let site = |s: &str| Site::parse(s, 443).unwrap();
+        watch.allow(site("a.com:80"));
+        assert!(watch.may(&site("a.com")) && !watch.may(&site("a.com:8443")) && !watch.may(&site("b.a.com")));
+        watch.now_at(Some(&site("a.com")));
+        assert!(watch.may(&site("a.com")));
+        watch.now_at(Some(&site("b.com")));
+        assert!(!watch.may(&site("a.com")));
     }
 }

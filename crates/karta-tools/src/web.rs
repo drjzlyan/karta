@@ -36,15 +36,18 @@ impl WebFetch {
     /// found may lead to any public site.
     async fn get(&self, ctx: &ToolCtx, url: Url, found: bool) -> anyhow::Result<reqwest::Response> {
         let mut url = url;
+        let mut allowed: Vec<Site> = Vec::new();
         for _ in 0..=10 {
             if !matches!(url.scheme(), "http" | "https") {
                 bail!("only http(s) URLs can be fetched");
             }
             let site = Site::of(&url)?;
-            let reach = if found {
+            let reach = if found || allowed.iter().any(|s| s.same(&site)) {
                 self.policy.open(&site)?
             } else {
-                self.policy.allow(ctx, &site, &format!("Address: {}", short(&url))).await?
+                let reach = self.policy.allow(ctx, &site, &format!("Address: {}", short(&url))).await?;
+                allowed.push(site);
+                reach
             };
             let resp = address::client(reach)
                 .timeout(Duration::from_secs(45))
@@ -409,6 +412,16 @@ mod tests {
         // An address the agent found may lead anywhere public.
         ctx.saw([go.clone()]);
         assert!(t.call(&ctx, json!({"url": go.as_str()})).await.unwrap().contains("the end"));
+        assert_eq!(owner.1.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_yes_covers_redirects_on_the_same_site() {
+        let server = MockServer::start().await;
+        page(&server, "/a/", "hi".into()).await;
+        redirect(&server, "/a", format!("{}/a/", server.uri())).await;
+        let (ctx, owner, t, _dir) = setup(Decision::Allow);
+        t.call(&ctx, json!({"url": format!("{}/a", server.uri())})).await.unwrap();
         assert_eq!(owner.1.lock().unwrap().len(), 1);
     }
 

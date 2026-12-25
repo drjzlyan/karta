@@ -59,6 +59,11 @@ impl Site {
         matches!(self.port, 80 | 443)
     }
 
+    /// One approval covers both: ports 80 and 443 count as the same.
+    pub fn same(&self, other: &Site) -> bool {
+        self.to_string() == other.to_string()
+    }
+
     fn is_loopback(&self) -> bool {
         matches!(self.host.as_str(), "localhost" | "127.0.0.1")
     }

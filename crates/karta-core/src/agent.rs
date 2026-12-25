@@ -177,11 +177,10 @@ impl Agent {
         }
     }
 
-    /// [`handle`](Self::handle), for a text the owner typed: the agent may open
-    /// the addresses in it.
-    pub async fn owner_says(&self, origin: &Origin, text: &str) -> anyhow::Result<String> {
+    /// The agent may open the addresses in `text`. Only for the owner's own
+    /// words, not for what Karta adds to them.
+    pub fn owner_typed(&self, origin: &Origin, text: &str) {
         self.ctx.seen.add(&origin.key(), crate::seen::urls_in(text, true));
-        self.handle(origin, text).await
     }
 
     /// Which of the addresses in `text` this agent didn't make up.
