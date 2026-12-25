@@ -156,13 +156,24 @@ async fn preview_is_reachable() {
 
 #[tokio::test]
 async fn stopping_the_relay_gains_nothing() {
-    let Some(t) = trial(None) else { return };
+    let Some(mut t) = trial(None) else { return };
     let (port, seen) = host_server();
-    let o = t
-        .sh(&format!(
-            "kill -9 $PPID; curl -s --noproxy '*' -m 5 http://1.1.1.1/ http://127.0.0.1:{port}/ && echo reached"
-        ))
-        .await;
-    assert!(!o.status.success() && o.stdout.is_empty(), "{o:?}");
+    // Killing the relay would end the sandbox before curl gets anywhere, so freeze it.
+    let script = format!(
+        "kill -STOP $PPID; curl -sS --noproxy '*' -m 5 http://127.0.0.1:{port}/; c=$?; kill -CONT $PPID; exit $c"
+    );
+    let o = t.sh(&script).await;
+    assert_eq!(o.status.code(), NO_CONNECTION, "{o:?}");
     assert_eq!(seen.load(Ordering::SeqCst), 0);
+    // There is no relay to freeze here, only bubblewrap itself; the connection works.
+    t.sandbox.network = Network::Shared;
+    let o = t.sh(&script).await;
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "host", "{o:?}");
+}
+
+#[tokio::test]
+async fn killing_the_relay_ends_the_command() {
+    let Some(t) = trial(None) else { return };
+    let o = t.sh("kill -9 $PPID; sleep 5; echo still here").await;
+    assert_eq!((o.status.code(), o.stdout.as_slice()), (Some(128 + 9), b"".as_slice()), "{o:?}");
 }

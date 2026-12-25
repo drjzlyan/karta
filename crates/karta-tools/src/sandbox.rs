@@ -87,6 +87,8 @@ pub enum Network {
         /// The `karta` binary, which runs as the relay inside the sandbox.
         relay: PathBuf,
         /// A directory for this command alone: Karta listens on `out.sock`, the relay on `in.sock`.
+        /// The command can replace `in.sock`, also with a link to another socket on this
+        /// machine, so Karta must not simply connect to that path.
         sockets: PathBuf,
         /// The port of a server in the command that Karta may reach through `in.sock`.
         inbound: Option<u16>,
