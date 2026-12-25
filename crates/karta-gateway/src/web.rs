@@ -259,7 +259,8 @@ async fn artifact_path(
 /// and they can load from and send to `base`, their own address, only: a page
 /// could otherwise carry something private to another site.
 ///
-/// This doesn't cover opening another address, or WebRTC: browsers have no rule for those.
+/// Browsers have no rule for the rest: a page can still go to another address by
+/// itself, have one fetched ahead of time (speculation rules), or use WebRTC.
 pub fn page_policy(base: &str) -> String {
     // Safari doesn't count a sandboxed page's own address as 'self' when a script fetches.
     let own = format!("'self' {base} {}", base.replacen("http", "ws", 1));

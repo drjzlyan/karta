@@ -31,12 +31,13 @@ pub enum Page<'a> {
 }
 
 pub struct Shot {
-    pub png: Vec<u8>,
+    /// Missing if Chrome failed or never finished.
+    pub png: Option<Vec<u8>>,
     /// Sites the page asked for and didn't get, sorted.
     pub blocked: Vec<String>,
 }
 
-/// `None` if no browser is installed or it fails (e.g. a snap under systemd).
+/// `None` if no browser is installed or there is nothing to open.
 pub async fn take(page: Page<'_>) -> Option<Shot> {
     take_logged(page).await.map(|(shot, _)| shot)
 }
@@ -67,7 +68,7 @@ pub async fn take_logged(page: Page<'_>) -> Option<(Shot, Vec<String>)> {
         None
     };
     let png = tokio::select! {
-        png = picture => png?,
+        png = picture => png,
         () = server.clone().serve(listener) => return None,
     };
     let blocked = server.blocked.lock().expect("not poisoned").iter().cloned().collect();
@@ -98,11 +99,11 @@ async fn chrome(bin: &Path, url: &str, proxy: u16, page: u16) -> Option<Option<V
             // Ways around a proxy: WebRTC, and looking up a name.
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
             "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", // its name in older versions
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--host-resolver-rules=MAP localhost 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         ])
         .arg(format!("--proxy-server=http://127.0.0.1:{proxy}"))
         // Without `<-loopback>`, all of localhost would go around the proxy.
-        .arg(format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{page}"))
+        .arg(format!("--proxy-bypass-list=<-loopback>;127.0.0.1:{page};localhost:{page}"))
         .arg(format!("--user-data-dir={}", dir.join("profile").display()))
         .arg(format!("--screenshot={}", out.display()))
         .arg(url)

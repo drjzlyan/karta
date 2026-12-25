@@ -275,6 +275,7 @@ impl ShowPreview {
         let base = self.gw.base_url();
 
         let mut blocked = Vec::new();
+        let mut unseen = false;
         let (id, url, photo, extra, stoppable) = match kind {
             "file" => {
                 if !target.exists() {
@@ -291,8 +292,8 @@ impl ShowPreview {
                 let index = target.join("index.html");
                 let photo = match ext.as_str() {
                     "png" | "jpg" | "jpeg" | "webp" => tokio::fs::read(&target).await.ok(),
-                    "html" | "htm" | "svg" => picture(Page::File(&target), &mut blocked).await,
-                    _ if index.is_file() => picture(Page::File(&index), &mut blocked).await,
+                    "html" | "htm" | "svg" => picture(Page::File(&target), &mut blocked, &mut unseen).await,
+                    _ if index.is_file() => picture(Page::File(&index), &mut blocked, &mut unseen).await,
                     _ => None,
                 };
                 (id, url, photo, String::new(), false)
@@ -332,7 +333,7 @@ impl ShowPreview {
                 let id = again.map_or_else(|| slug(title), String::from);
                 let info =
                     self.gw.previews.start(&id, title, command, &target, port, self.sandbox.as_ref()).await?;
-                let photo = picture(Page::Port(info.dev_port), &mut blocked).await;
+                let photo = picture(Page::Port(info.dev_port), &mut blocked, &mut unseen).await;
                 (id, info.url, photo, format!("\nLogs: {base}/p/{}/logs", info.id), true)
             }
             other => bail!("unknown kind `{other}` (server, diff, file)"),
@@ -351,14 +352,19 @@ impl ShowPreview {
             answer["blocked_sites"] = json!(blocked.iter().take(NAMED).collect::<Vec<_>>());
             answer["hint"] = json!("save what the page needs next to it");
         }
+        if unseen {
+            answer["screenshot"] =
+                json!("none could be taken, so check yourself that the page needs no other sites");
+        }
         Ok(answer.to_string())
     }
 }
 
-async fn picture(page: Page<'_>, blocked: &mut Vec<String>) -> Option<Vec<u8>> {
-    let shot = take(page).await?;
-    *blocked = shot.blocked;
-    Some(shot.png)
+async fn picture(page: Page<'_>, blocked: &mut Vec<String>, unseen: &mut bool) -> Option<Vec<u8>> {
+    let (png, sites) = take(page).await.map_or((None, vec![]), |shot| (shot.png, shot.blocked));
+    *blocked = sites;
+    *unseen = png.is_none();
+    png
 }
 
 /// Blocked sites to name; a page can ask for any number.
