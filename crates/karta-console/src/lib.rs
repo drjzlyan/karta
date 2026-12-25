@@ -23,6 +23,7 @@ use karta_core::secret::parse_handle;
 use karta_gateway::Gateway;
 use karta_mcp::{McpHub, ServerConfig};
 use karta_memory::{Memory, Provenance, Source};
+use karta_net::policy::Site;
 use karta_onboard::doctor::{self, Level};
 use karta_onboard::steps::TOOL_NAMES;
 use karta_providers::Backend;
@@ -197,6 +198,8 @@ pub fn router(c: Arc<Console>) -> Router {
         .route("/settings", get(settings).put(put_settings))
         .route("/config", get(raw_config).put(put_raw_config))
         .route("/activity", get(activity))
+        .route("/sites", get(sites).post(add_site))
+        .route("/sites/remove", post(remove_site))
         .route_layer(middleware::from_fn_with_state(c.clone(), signed_in));
     let ui = |kind: &'static str, text: &'static str| {
         get(async move || {
@@ -891,10 +894,75 @@ async fn put_raw_config(State(c): Shared, Json(b): Json<TextIn>) -> Reply {
     done()
 }
 
+// ---- sites ----------------------------------------------------------------
+
+/// A site that was refused, from either kind of log entry.
+fn refused_site(v: &Value) -> Option<Value> {
+    let site = match v["kind"].as_str()? {
+        "blocked" => v["site"].as_str()?,
+        "action" if v["tool"] == "network" && v["allowed"] == false => {
+            v["summary"].as_str()?.lines().next()?.strip_prefix("connect to ")?
+        }
+        _ => return None,
+    };
+    Some(json!({"ts": v["ts"], "agent": v["agent"], "site": site, "why": v["why"]}))
+}
+
+async fn sites(State(c): Shared) -> Reply {
+    let (approved, local) = c.gateway.policy.sites.all()?;
+    let log = tail(&c.paths.state_dir().join("audit.jsonl"), 200, |v| refused_site(v).is_some());
+    let mut seen = std::collections::HashSet::new();
+    let blocked: Vec<Value> = log
+        .iter()
+        .filter_map(refused_site)
+        .filter(|b| seen.insert((b["agent"].to_string(), b["site"].to_string())))
+        .take(30)
+        .collect();
+    let open = c.config()?.network.commands == karta_core::config::Commands::Open;
+    Ok(Json(json!({"approved": approved, "local": local, "blocked": blocked, "open": open})))
+}
+
+#[derive(Deserialize)]
+struct SiteIn {
+    site: String,
+    /// A device at home instead of a public site.
+    #[serde(default)]
+    local: bool,
+    #[serde(default)]
+    server: Option<String>,
+}
+
+async fn add_site(State(c): Shared, Json(b): Json<SiteIn>) -> Reply {
+    // People paste whole addresses.
+    let text = b.site.trim();
+    let text = text.split_once("://").map_or(text, |(_, rest)| rest);
+    let text = text.split('/').next().unwrap_or_default();
+    ensure_text(text, "write a site, like example.com")?;
+    let policy = &c.gateway.policy;
+    if b.local {
+        policy.sites.add_local(text).context("write a device, like 192.168.1.20:8123")?;
+    } else {
+        let site = Site::parse(text, 443).context("write a site, like example.com")?;
+        policy.open(&site).context("add it as a device at home instead")?;
+        policy.sites.approve(&site, "you", None)?;
+    }
+    done()
+}
+
+async fn remove_site(State(c): Shared, Json(b): Json<SiteIn>) -> Reply {
+    let sites = &c.gateway.policy.sites;
+    let gone =
+        if b.local { sites.remove_local(&b.site)? } else { sites.remove(&b.site, b.server.as_deref())? };
+    if !gone {
+        bail_with("this site was already removed")?;
+    }
+    done()
+}
+
 // ---- activity -------------------------------------------------------------
 
-/// The last entries of a log, newest first.
-fn tail(path: &FsPath, max: usize) -> Vec<Value> {
+/// The last entries of a log that `keep` wants, newest first.
+fn tail(path: &FsPath, max: usize, keep: impl Fn(&Value) -> bool) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
     let read = || -> std::io::Result<String> {
         let mut f = std::fs::File::open(path)?;
@@ -905,13 +973,13 @@ fn tail(path: &FsPath, max: usize) -> Vec<Value> {
         Ok(String::from_utf8_lossy(&b).into_owned())
     };
     let text = read().unwrap_or_default();
-    text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).take(max).collect()
+    text.lines().rev().filter_map(|l| serde_json::from_str(l).ok()).filter(|v| keep(v)).take(max).collect()
 }
 
 async fn activity(State(c): Shared) -> Reply {
     let state = c.paths.state_dir();
     Ok(Json(json!({
-        "approvals": tail(&state.join("audit.jsonl"), 100),
-        "turns": tail(&state.join("turns.jsonl"), 100),
+        "approvals": tail(&state.join("audit.jsonl"), 100, |v| v["kind"] == "action"),
+        "turns": tail(&state.join("turns.jsonl"), 100, |_| true),
     })))
 }

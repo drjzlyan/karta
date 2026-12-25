@@ -1887,6 +1887,7 @@ dependencies = [
  "karta-gateway",
  "karta-mcp",
  "karta-memory",
+ "karta-net",
  "karta-onboard",
  "karta-providers",
  "karta-scheduler",
@@ -2127,6 +2128,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
  "wiremock",
 ]
 

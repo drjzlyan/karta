@@ -1,0 +1,36 @@
+# Checked by .github/workflows/dependencies.yml. Locally: cargo deny check
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+]
+
+[advisories]
+yanked = "deny"
+ignore = [
+  # No known vulnerability, only no maintainer. Used for dates and schedules; croner and teloxide need it too.
+  { id = "RUSTSEC-2026-0543", reason = "chrono has no maintainer; replace it once our dependencies have" },
+]
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-3-Clause",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

@@ -335,7 +335,7 @@ impl Tool for Open {
         // Ask before starting Chrome for nothing.
         let mut allowed = None;
         if found {
-            self.0.policy.open(&site)?;
+            self.0.policy.open_for(ctx, &site)?;
         } else if kind == Kind::Web && !(alive && slot.as_ref().is_some_and(|s| s.watch.may(&site))) {
             self.0.policy.allow(ctx, &site, &format!("Address: {}", short(&url))).await?;
             allowed = Some(site);

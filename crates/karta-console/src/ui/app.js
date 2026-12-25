@@ -24,6 +24,7 @@ const icons = {
   skills: 'M13 2 5 13.5h6L10 22l9-12h-6.5z',
   memory: 'M12 3 3 8l9 5 9-5zM3 12l9 5 9-5M3 16l9 5 9-5',
   mcp: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4',
+  sites: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18',
   schedule: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M12 7v5l3.5 2',
   keys: 'M8 11a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9M11.3 12.3 20 3.5M16 7.5l3 3',
   activity: 'M2.5 12H7l3-8 4 16 3-8h4.5',
@@ -365,6 +366,31 @@ const pages = {
     ];
   },
 
+  async sites() {
+    const s = await api('GET', '/sites');
+    const site = h('input', { placeholder: 'example.com', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' });
+    const device = h('input', { placeholder: '192.168.1.20:8123', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' });
+    const send = (path, body) => async () => { await api('POST', path, body()); dirty = false; await render(); };
+    const remove = (body, sure) => action('Remove', send('/sites/remove', () => body), { kind: 'plain', ok: 'Removed', sure });
+    return [
+      h('h1', null, 'Sites'),
+      s.open && h('div', { class: 'notice' }, h('p', null, 'Agents’ commands can contact any site, because config.toml has commands = "open". The list below only covers reading the web and the browser.')),
+      h('p', null, 'Your agents contact these without asking. A site you approve can receive anything an agent sends it.'),
+      list(s.approved.map((a) => h('div', { class: 'split' }, h('div', null, h('strong', null, a.site),
+        h('small', null, `${a.server ? `Only for the MCP server ${a.server}` : 'For all agents'}${a.by ? `. ${a.by === 'you' ? 'Added by you' : `Asked by ${a.by}`}` : ''}${a.on ? `, ${a.on}` : ''}`)),
+        remove({ site: a.site, server: a.server }, `Remove ${a.site}? Agents ask again before they contact it.`))), 'No sites yet. Press “Always allow” when an agent asks, or add one here.'),
+      field('Approve a site', site, 'This exact name. www.example.com is a different site.'),
+      action('Approve site', send('/sites', () => ({ site: site.value })), { kind: 'main', ok: 'Site approved' }),
+      h('h2', null, 'Devices at home'),
+      h('p', null, 'Agents can’t reach your home network, your tailnet or this machine, and can’t ask to. List a device here to let them.'),
+      list(s.local.map((l) => h('div', { class: 'split' }, h('strong', null, l), remove({ site: l, local: true }, `Remove ${l}?`))), 'None.'),
+      field('Allow a device', device, 'Address and port. Without a port, every port on it.'),
+      action('Allow device', send('/sites', () => ({ site: device.value, local: true })), { ok: 'Device allowed', sure: 'Let every agent use this device without asking?' }),
+      h('h2', null, 'Recently blocked'),
+      list(s.blocked.map((b) => h('div', null, h('strong', null, b.site), h('small', null, `${b.agent}, ${new Date(b.ts).toLocaleString()}: ${b.why}`))), 'Nothing was blocked lately.'),
+    ];
+  },
+
   async activity() {
     const a = await api('GET', '/activity'), when = (t) => new Date(t).toLocaleString();
     return [
@@ -419,7 +445,7 @@ const pages = {
 };
 
 const near = ['overview', 'agents', 'skills', 'memory']; // tabs on a phone; the rest is under More
-const names = { overview: 'Overview', agents: 'Agents', skills: 'Skills', mcp: 'MCP servers', memory: 'Memory', schedule: 'Schedule', keys: 'Keys', activity: 'Activity', settings: 'Settings' };
+const names = { overview: 'Overview', agents: 'Agents', skills: 'Skills', mcp: 'MCP servers', memory: 'Memory', sites: 'Sites', schedule: 'Schedule', keys: 'Keys', activity: 'Activity', settings: 'Settings' };
 const back = (to, text) => h('p', null, h('a', { class: 'back', href: to }, `Back to ${text[0].toLowerCase()}${text.slice(1)}`));
 const missing = (kind, to) => [h('h1', null, `This ${kind} doesn’t exist`), h('p', null, 'It may have been removed or renamed.'), h('a', { class: 'button', href: to }, 'Show all')];
 

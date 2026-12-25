@@ -90,6 +90,19 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
         format!("shell sandbox: {}", sandbox.name()),
         "`karta onboard system`; until then every shell command asks for approval",
     );
+    if sandbox.isolated() && sandbox.sockets().is_some() {
+        let fix =
+            "update Karta and run `karta onboard system`; until it is fixed, don't rely on approved sites";
+        match karta_tools::sandbox::find_ways_out(sandbox.as_ref()).await {
+            Ok(found) if found.is_empty() => {
+                r.add(true, Level::Fail, "commands reach the network only through Karta", "")
+            }
+            Ok(found) => {
+                r.add(false, Level::Fail, format!("commands get past Karta to {}", found.join(" and ")), fix)
+            }
+            Err(e) => r.add(false, Level::Warn, format!("couldn't test the commands' network: {e:#}"), fix),
+        };
+    }
     r.add(
         which("git").is_some(),
         Level::Warn,

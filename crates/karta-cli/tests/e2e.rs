@@ -902,6 +902,31 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
         400
     );
     ok("DELETE", &format!("/schedule/scout/{}", t["id"].as_str().unwrap()), NONE).await;
+    // Sites: approve, devices at home, remove, and what was blocked.
+    ok("POST", "/sites", json!({"site": "https://Example.com/some/page"})).await;
+    assert_eq!(me("POST", "/sites", json!({"site": "192.168.1.20:8123"})).await.0, 400, "a private address");
+    ok("POST", "/sites", json!({"site": "192.168.1.20:8123", "local": true})).await;
+    let audit = [
+        json!({"kind": "blocked", "ts": "2026-01-01T00:00:00Z", "agent": "scout", "site": "evil.com", "why": "denied by user"}),
+        json!({"kind": "action", "ts": "2026-01-01T00:00:01Z", "agent": "scout", "tool": "network", "allowed": false,
+            "summary": "connect to shop.invalid\n\nAddress: x", "why": "approval timed out"}),
+        json!({"kind": "action", "ts": "2026-01-01T00:00:02Z", "agent": "scout", "tool": "shell", "allowed": false, "summary": "rm", "why": "no"}),
+    ];
+    let lines: String = audit.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(e.home().join("state/audit.jsonl"), lines).unwrap();
+    let s = ok("GET", "/sites", NONE).await;
+    assert_eq!((&s["approved"][0]["site"], &s["approved"][0]["by"]), (&json!("example.com"), &json!("you")));
+    assert_eq!(s["local"], json!(["192.168.1.20:8123"]));
+    let blocked: Vec<&str> =
+        s["blocked"].as_array().unwrap().iter().map(|b| b["site"].as_str().unwrap()).collect();
+    assert_eq!(blocked, ["shop.invalid", "evil.com"]);
+    assert_eq!(ok("GET", "/activity", NONE).await["approvals"].as_array().unwrap().len(), 2);
+    ok("POST", "/sites/remove", json!({"site": "example.com"})).await;
+    ok("POST", "/sites/remove", json!({"site": "192.168.1.20:8123", "local": true})).await;
+    assert_eq!(me("POST", "/sites/remove", json!({"site": "example.com"})).await.0, 400);
+    let s = ok("GET", "/sites", NONE).await;
+    assert_eq!((&s["approved"], &s["local"]), (&json!([]), &json!([])));
+
     ok("PUT", "/keys", json!({"name": "github", "value": KEY, "scopes": ["shell"]})).await;
     ok("PUT", "/keys", json!({"name": "github", "scopes": ["browser"]})).await;
     let keys = ok("GET", "/keys", NONE).await.to_string();
