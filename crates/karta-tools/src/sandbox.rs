@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use karta_core::config::{Commands, NetworkConfig};
-use karta_net::command::{Asked, Connection, within};
+use karta_core::guard::{Action, Decision, Guard};
+use karta_net::command::{Asked, Caller, Connection, within};
+use karta_net::policy::Policy;
 use tokio::process::Command;
 
 pub trait Sandbox: Send + Sync {
@@ -100,6 +102,70 @@ pub async fn run(
         Some(r) => Ok(r?),
         None => bail!("command timed out after {}s (it was killed)", timeout.as_secs()),
     }
+}
+
+/// Try to get out of the sandbox, for `karta doctor`. Returns what a command can
+/// reach besides Karta's proxy; empty is good. Needs `sockets()`.
+pub async fn find_ways_out(sandbox: &dyn Sandbox) -> anyhow::Result<Vec<String>> {
+    struct No;
+    #[async_trait::async_trait]
+    impl Guard for No {
+        async fn check(&self, _: &Action) -> Decision {
+            Decision::Deny("this is only a test".into())
+        }
+    }
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = server.local_addr()?.port();
+    let caller = Caller { guard: Arc::new(No), agent: "doctor".into(), server: None, why: String::new() };
+    let asked = Asked::new(Policy::new(Arc::default()), caller);
+    let dir = std::env::temp_dir().join(format!("karta-doctor-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir(&dir)?;
+    // `.invalid` never exists, and the answer is no before anyone looks it up.
+    let script = format!(
+        r#"exec bash -c '
+v6() {{ [ -r /proc/net/ipv6_route ] && while read -r _ _ _ _ _ _ _ _ _ dev; do echo $dev; done < /proc/net/ipv6_route; }}
+echo "routes:" $( (tail -n +2 /proc/net/route | cut -f1; v6) | sort -u)
+try() {{ timeout 3 bash -c "exec 3<>/dev/tcp/$1/$2" 2>/dev/null && echo "reached: $3"; }}
+try 127.0.0.1 {port} "this machine"
+try 1.1.1.1 443 "the internet"
+exec 3<>/dev/tcp/127.0.0.1/{RELAY_PORT} && printf "CONNECT karta.invalid:443 HTTP/1.1\r\nHost: karta.invalid:443\r\n\r\n" >&3
+read -r -t 5 answer <&3; echo "proxy: $answer"'"#,
+        RELAY_PORT = karta_net::relay::PORT,
+    );
+    let out = run(
+        sandbox,
+        &script,
+        &dir,
+        &dir.canonicalize()?,
+        &BTreeMap::new(),
+        Duration::from_secs(20),
+        Some(&asked),
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = out?;
+    let visited = tokio::time::timeout(Duration::from_millis(50), server.accept()).await.is_ok();
+    ways_out(&String::from_utf8_lossy(&out.stdout), visited)
+}
+
+/// `visited`: something reached the server on this machine.
+fn ways_out(report: &str, visited: bool) -> anyhow::Result<Vec<String>> {
+    let line = |start: &'static str| report.lines().filter_map(move |l| l.strip_prefix(start)).map(str::trim);
+    // Not the devices: Linux puts unused tunnels (`tunl0`, `sit0`) in every new network.
+    let routes = line("routes:").next().context("the test command didn't run")?;
+    let mut found: Vec<String> = line("reached:").map(String::from).collect();
+    if visited && !found.iter().any(|f| f == "this machine") {
+        found.push("this machine".into());
+    }
+    let other: Vec<&str> = routes.split(' ').filter(|n| !n.is_empty() && *n != "lo").collect();
+    if !other.is_empty() {
+        found.push(format!("the network ({})", other.join(", ")));
+    }
+    // Otherwise a sandbox in which nothing works would look safe.
+    if found.is_empty() && !line("proxy:").any(|a| a.contains(" 403")) {
+        bail!("commands can't reach Karta's proxy either");
+    }
+    Ok(found)
 }
 
 pub struct Unconfined;
@@ -358,6 +424,19 @@ pub fn find_browser() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_doctor_reads_the_test_command() {
+        let good = "routes: lo\nproxy: HTTP/1.1 403 Forbidden\r\n";
+        assert!(ways_out(good, false).unwrap().is_empty());
+        assert_eq!(ways_out(good, true).unwrap(), ["this machine"]);
+        let open = "routes: eth0 lo tailscale0\nreached: this machine\nreached: the internet\nproxy: \n";
+        let found = ways_out(open, true).unwrap();
+        assert_eq!(found, ["this machine", "the internet", "the network (eth0, tailscale0)"]);
+        // Nothing works, or it didn't run: not a pass.
+        assert!(ways_out("routes:\nproxy: \n", false).is_err());
+        assert!(ways_out("", false).is_err());
+    }
 
     #[test]
     fn bwrap_binds_only_the_workspace_writable() {

@@ -15,7 +15,7 @@ use karta_core::Decision;
 use karta_core::guard::{Action, Guard};
 use karta_net::command::{Asked, Caller};
 use karta_net::policy::{Policy, Sites};
-use karta_tools::sandbox::{Network, Sandbox, detect_sandbox, prepare, run};
+use karta_tools::sandbox::{Network, Sandbox, detect_sandbox, find_ways_out, prepare, run};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Says yes to sites with this in their name, after a while.
@@ -405,4 +405,16 @@ async fn installing_from_pypi_asks_for_its_two_sites() {
     let o = t.sh("python3 -m pip download --no-cache-dir --no-deps -d /tmp/pip six 2>&1").await;
     assert!(o.status.success(), "{}", out(&o));
     assert_eq!(t.questions(), ["connect to pypi.org", "connect to files.pythonhosted.org"]);
+}
+
+/// What `karta doctor` runs. It must also notice when something is wrong.
+#[tokio::test]
+async fn the_doctor_finds_ways_out() {
+    let Some(t) = trial() else { return };
+    let found = find_ways_out(t.sandbox.as_ref()).await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+    let shared = detect(&t.dir.path().join("shared"), Network::Shared).unwrap();
+    let found = find_ways_out(shared.as_ref()).await.unwrap();
+    assert!(found.contains(&"this machine".to_string()), "{found:?}");
+    assert!(found.iter().any(|f| f.starts_with("the network (")), "{found:?}");
 }

@@ -43,7 +43,7 @@ impl WebFetch {
             }
             let site = Site::of(&url)?;
             let reach = if found || allowed.iter().any(|s| s.same(&site)) {
-                self.policy.open(&site)?
+                self.policy.open_for(ctx, &site)?
             } else {
                 let reach = self.policy.allow(ctx, &site, &format!("Address: {}", short(&url))).await?;
                 allowed.push(site);

@@ -172,7 +172,7 @@ impl Rule for Asked {
         }
         let name = site.to_string();
         // Nothing to ask about an address that is never allowed.
-        self.0.policy.open(site).map_err(|_| self.block(&name, "a private address"))?;
+        self.0.policy.open(site).map_err(|_| self.block(&name, crate::policy::PRIVATE))?;
         let Some(mut answer) = self.ask(site) else {
             return Err(self.block(&name, "too many new sites in one command"));
         };

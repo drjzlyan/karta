@@ -22,6 +22,9 @@ use crate::command::Questions;
 /// encryption, where nothing can check it.
 const BUILT_IN: &[&str] = &["registry.npmjs.org"];
 
+/// Why it was blocked, in the log.
+pub(crate) const PRIVATE: &str = "a private address";
+
 /// Nobody was asked about these.
 pub(crate) fn built_in(site: &Site) -> bool {
     site.usual_port() && BUILT_IN.contains(&site.host.as_str())
@@ -152,6 +155,48 @@ impl Sites {
         self.load().approved
     }
 
+    /// For the owner to see and change: approved sites, and devices at home.
+    pub fn all(&self) -> anyhow::Result<(Vec<Approved>, Vec<String>)> {
+        self.read().map(|f| (f.approved, f.local))
+    }
+
+    /// The owner lets agents reach a device at home, or this machine.
+    pub fn add_local(&self, device: &str) -> anyhow::Result<()> {
+        Site::parse(device, 80)?;
+        self.change(|f| {
+            if !f.local.iter().any(|l| l == device) {
+                f.local.push(device.into());
+            }
+        })
+    }
+
+    /// Ask about this site again. Returns false if it wasn't there.
+    pub fn remove(&self, site: &str, server: Option<&str>) -> anyhow::Result<bool> {
+        self.change(|f| {
+            let before = f.approved.len();
+            f.approved.retain(|a| !(a.site == site && a.server.as_deref() == server));
+            f.approved.len() < before
+        })
+    }
+
+    pub fn remove_local(&self, device: &str) -> anyhow::Result<bool> {
+        self.change(|f| {
+            let before = f.local.len();
+            f.local.retain(|l| l != device);
+            f.local.len() < before
+        })
+    }
+
+    fn change<T>(&self, f: impl FnOnce(&mut File) -> T) -> anyhow::Result<T> {
+        let file = self.file.as_ref().context("there is no list of sites")?;
+        let _one = self.writing.lock().expect("not poisoned");
+        // Not `load`: a file with a mistake must not be replaced.
+        let mut list = self.read()?;
+        let out = f(&mut list);
+        save(file, &list)?;
+        Ok(out)
+    }
+
     /// For a page's content policy: what it may load from besides itself.
     pub fn sources(&self) -> Vec<String> {
         let f = self.load();
@@ -163,17 +208,16 @@ impl Sites {
     }
 
     pub fn approve(&self, site: &Site, by: &str, server: Option<&str>) -> anyhow::Result<()> {
-        let Some(file) = &self.file else { return Ok(()) };
-        let _one = self.writing.lock().expect("not poisoned");
-        // Not `load`: a file with a mistake must not be replaced.
-        let mut f = self.read()?;
-        let name = site.to_string();
-        if f.approved.iter().any(|a| a.site == name && a.server.as_deref() == server) {
+        if self.file.is_none() {
             return Ok(());
         }
+        let name = site.to_string();
         let on = chrono::Local::now().format("%Y-%m-%d").to_string();
-        f.approved.push(Approved { site: name, server: server.map(Into::into), by: by.into(), on });
-        save(file, &f)
+        self.change(|f| {
+            if !f.approved.iter().any(|a| a.site == name && a.server.as_deref() == server) {
+                f.approved.push(Approved { site: name, server: server.map(Into::into), by: by.into(), on });
+            }
+        })
     }
 }
 
@@ -236,6 +280,15 @@ impl Policy {
         Ok(self.reach)
     }
 
+    /// [`open`](Self::open) for an agent's tool. What is refused goes in the log.
+    pub fn open_for(&self, ctx: &ToolCtx, site: &Site) -> anyhow::Result<Reach> {
+        self.open_logged(ctx.guard.as_ref(), &ctx.agent, site)
+    }
+
+    fn open_logged(&self, guard: &dyn Guard, agent: &str, site: &Site) -> anyhow::Result<Reach> {
+        self.open(site).inspect_err(|_| guard.blocked(agent, &shown(&site.to_string()), PRIVATE))
+    }
+
     /// `None`: the owner has to be asked. `server`: for this MCP server.
     pub fn known(&self, site: &Site, server: Option<&str>) -> Option<Reach> {
         let built_in = built_in(site);
@@ -265,7 +318,7 @@ impl Policy {
         if let Some(reach) = self.known(site, server) {
             return Ok(reach);
         }
-        let reach = self.open(site)?;
+        let reach = self.open_logged(guard, agent, site)?;
         let action = Action {
             agent: agent.into(),
             tool: "network".into(),
@@ -331,6 +384,54 @@ mod tests {
         for no in ["www.example.com", "example.com:8443", "db.example.com", "example.com.evil.com"] {
             assert_eq!(sites.approved(&site(no)), None, "{no}");
         }
+    }
+
+    #[test]
+    fn the_owner_edits_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sites.toml");
+        let sites = Sites::open(&file);
+        sites.approve(&site("example.com"), "scout", None).unwrap();
+        sites.approve(&site("example.com"), "docs", Some("docs")).unwrap();
+        // The team's approval goes, the server's own stays.
+        assert!(sites.remove("example.com", None).unwrap());
+        assert!(!sites.remove("example.com", None).unwrap());
+        assert_eq!(sites.approved(&site("example.com")), None);
+        assert_eq!(sites.approved_for(&site("example.com"), Some("docs")), Some(Reach::Public));
+
+        sites.add_local("192.168.1.20:8123").unwrap();
+        sites.add_local("192.168.1.20:8123").unwrap();
+        assert!(sites.add_local("not a device").is_err());
+        assert_eq!(sites.approved(&site("192.168.1.20:8123")), Some(Reach::Anything));
+        assert_eq!(sites.all().unwrap().1.len(), 1);
+        assert!(sites.remove_local("192.168.1.20:8123").unwrap());
+        assert_eq!(sites.approved(&site("192.168.1.20:8123")), None);
+
+        std::fs::write(&file, "local = [oops").unwrap();
+        assert!(sites.all().is_err() && sites.remove("example.com", Some("docs")).is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "local = [oops");
+    }
+
+    /// Keeps what was blocked.
+    #[derive(Default)]
+    struct Log(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl Guard for Log {
+        async fn check(&self, _: &Action) -> Decision {
+            Decision::Allow
+        }
+        fn blocked(&self, agent: &str, site: &str, why: &str) {
+            self.0.lock().unwrap().push(format!("{agent} {site} {why}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_private_addresses_are_logged() {
+        let p = Policy::new(Arc::default());
+        let log = Log::default();
+        assert!(p.ask(&log, "scout", None, &site("127.0.0.1:80"), "x").await.is_err());
+        assert!(p.ask(&log, "scout", None, &site("example.com"), "x").await.is_ok());
+        assert_eq!(*log.0.lock().unwrap(), ["scout 127.0.0.1 a private address"]);
     }
 
     #[test]
