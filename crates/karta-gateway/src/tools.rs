@@ -58,6 +58,10 @@ impl Tool for RequestSecret {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let name = s(&args, "name")?;
         let reason = s(&args, "reason")?;
@@ -122,6 +126,10 @@ impl Tool for ListSecrets {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, _ctx: &ToolCtx, _args: Value) -> anyhow::Result<String> {
         let list = self.gw.vault.list().await?;
         if list.is_empty() {
@@ -154,6 +162,10 @@ impl Tool for RevokeSecret {
             description: "Delete a secret from the vault (asks the owner first).".into(),
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -409,6 +421,10 @@ impl Tool for StopPreview {
             description: "Stop a running dev-server preview and remove its tailnet route.".into(),
             parameters: json!({"type": "object", "properties": {"preview_id": {"type": "string"}}, "required": ["preview_id"]}),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {

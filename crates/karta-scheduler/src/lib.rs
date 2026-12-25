@@ -201,6 +201,10 @@ impl Tool for ScheduleTask {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let prompt = args["prompt"].as_str().filter(|p| !p.trim().is_empty()).context("missing `prompt`")?;
         let cron = args["cron"].as_str().filter(|c| !c.is_empty()).map(String::from);
@@ -266,6 +270,10 @@ impl Tool for CancelScheduled {
             description: "Cancel one of your scheduled tasks by id.".into(),
             parameters: json!({"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {

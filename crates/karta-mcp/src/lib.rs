@@ -428,19 +428,17 @@ impl Tool for RunCode {
                 ));
             }
         }
-        let used_servers = !ns.is_empty();
         let bridge = Arc::new(Bridge { hub: self.0.clone(), ctx: ctx.clone() });
         let o = script::run(code.to_string(), ns, bridge, SCRIPT_CPU).await?;
         let result = match &o.result {
             Value::String(s) => s.clone(),
             v => v.to_string(),
         };
-        let out = if o.logs.is_empty() {
+        Ok(if o.logs.is_empty() {
             result
         } else {
             format!("Output:\n{}\nReturned: {result}", o.logs.trim_end())
-        };
-        Ok(if used_servers { karta_tools::web::untrusted("MCP servers", &out) } else { out })
+        })
     }
 }
 

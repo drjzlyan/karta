@@ -120,7 +120,7 @@ Back up both folders. If you sealed the vault key with `systemd-creds`, it only 
 - Everything goes through one port (8080), previews included, and only for logins you linked. Previewed apps share that address with the console, so the browser is told to treat them as strangers: they can't read the console's session. They also get no lasting storage, so an app forgets what it kept in `localStorage` when you reload it.
 - Pages and apps that agents show you can only load things from themselves, so an ordinary page can't quietly send data elsewhere. A web font or a script from another site won't load; the preview says so. This is not airtight: a page can still open another address, or use WebRTC, which browsers don't let Karta switch off. Be careful with links in a preview.
 - You see one running app at a time, at `/`. Open another preview's link to switch; `/home` lists them all.
-- Text from web pages, files and MCP servers is marked as data, but a model can still be fooled. The approvals are the real barrier.
+- Text from web pages, files, commands and MCP servers is marked as coming from outside. That helps the model, but it can still be fooled. The approvals are the real barrier.
 
 ## Development
 

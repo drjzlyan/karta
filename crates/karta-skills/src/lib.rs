@@ -195,6 +195,11 @@ impl Tool for UseSkill {
         }
     }
 
+    // The owner approved every skill, and the agent is meant to follow it.
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let name = args["name"].as_str().context("missing `name`")?;
         let skills = self.0.for_agent(&ctx.agent);
@@ -249,6 +254,10 @@ impl Tool for SaveSkill {
                 "required": ["name", "description", "instructions"]
             }),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {

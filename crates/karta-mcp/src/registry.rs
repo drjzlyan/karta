@@ -274,7 +274,7 @@ impl Tool for FindMcpServers {
             }
         }
         out.push_str("\nGet each needed key with request_secret first, using the server's `name` as scope.");
-        Ok(karta_tools::web::untrusted("the MCP registry", &out))
+        Ok(out)
     }
 }
 

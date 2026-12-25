@@ -2055,7 +2055,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "karta-core",
- "karta-tools",
  "reqwest 0.12.28",
  "secrecy",
  "serde",

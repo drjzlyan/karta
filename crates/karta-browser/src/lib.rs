@@ -28,7 +28,7 @@ use chromiumoxide::{Browser, Page};
 use futures::StreamExt;
 use karta_core::secret::parse_handle;
 use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
-use karta_tools::web::{Vision, untrusted};
+use karta_tools::web::Vision;
 use regex::Regex;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -187,7 +187,7 @@ impl Session {
                 "\n\nThe page showed a dialog:\n{dialogs}\n(To answer OK, repeat the click with accept_dialog=true.)"
             ));
         }
-        Ok(untrusted(url, &s))
+        Ok(format!("{url}\n{s}"))
     }
 
     async fn key(&self, key: &str) -> anyhow::Result<()> {
@@ -454,7 +454,7 @@ impl Tool for Shot {
             out.push(format!("saved {p}"));
         }
         if let Some(q) = args["question"].as_str().filter(|q| !q.is_empty()) {
-            out.push(untrusted("the screenshot", &self.1.ask(q, &png).await?));
+            out.push(self.1.ask(q, &png).await?);
         }
         if out.is_empty() {
             bail!("give `question`, `save_as` or both");
