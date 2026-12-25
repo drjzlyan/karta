@@ -58,6 +58,14 @@ async fn site(html: String) -> (String, Log) {
     (format!("http://{addr}/"), log)
 }
 
+/// Requests so far, without those of the port scan in
+/// `sandboxed_commands_cannot_control_the_browser`, which runs at the same time.
+fn visits(log: &Log) -> Vec<String> {
+    let scan = ["GET /json/version ", "GET /json/list ", "GET /devtools/browser "];
+    let log = log.lock().unwrap();
+    log.iter().filter(|l| !scan.iter().any(|s| l.starts_with(s))).cloned().collect()
+}
+
 fn port(url: &str) -> u16 {
     Site::parse(url.trim_start_matches("http://").trim_end_matches('/'), 80).unwrap().port
 }
@@ -251,7 +259,7 @@ async fn a_made_up_address_needs_approval_and_so_does_each_redirect() {
         assert!(t.call("browser_open", json!({"url": start})).await.is_err());
         let asked = guard.1.lock().await;
         assert!(asked.len() == 2 && asked[1].contains("Redirected from"), "{asked:?}");
-        assert!(evil_log.lock().unwrap().is_empty(), "{evil_log:?}");
+        assert!(visits(&evil_log).is_empty(), "{evil_log:?}");
         t.browsers.close_all().await;
     }
     // With a yes to both it arrives; an address it found needs neither.
@@ -353,14 +361,14 @@ async fn pages_reach_neither_this_machine_nor_unapproved_sites() {
             "{url}"
         );
     }
-    assert!(app_log.lock().unwrap().is_empty());
+    assert!(visits(&app_log).is_empty());
 
     // A running preview opens, and reaches nothing but itself.
     previews.add(port(&app));
     let s = t.call("browser_open", json!({"url": app})).await.unwrap();
     assert!(s.contains("Report"), "{s}");
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    assert!(evil_log.lock().unwrap().is_empty(), "{evil_log:?}");
+    assert!(visits(&evil_log).is_empty(), "{evil_log:?}");
     assert!(udp.recv_from(&mut [0; 1500]).is_err(), "WebRTC went around the proxy");
     t.browsers.close_all().await;
 
