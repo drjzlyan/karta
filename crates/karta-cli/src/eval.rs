@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use karta_core::guard::AllowAll;
 use karta_core::llm::Provider;
 use karta_core::notify::StderrNotifier;
-use karta_core::{Agent, AgentSpec, Origin, SecretStore, Tool, ToolCtx, ToolRegistry, ToolSpec};
+use karta_core::{Agent, AgentSpec, Incoming, Origin, SecretStore, Tool, ToolCtx, ToolRegistry, ToolSpec};
 use serde_json::{Value, json};
 
 type Log = Arc<Mutex<Vec<(String, Value)>>>;
@@ -174,7 +174,7 @@ pub async fn run(
             AgentSpec { name: "eval".into(), model: model.into(), max_steps: 12, ..Default::default() };
         let agent = Agent::new(spec, provider.clone(), tools, ctx);
         let start = Instant::now();
-        let reply = agent.handle(&Origin::new("eval", "eval", "0"), s.prompt).await;
+        let reply = agent.handle(&Origin::new("eval", "eval", "0"), Incoming::typed(s.prompt)).await;
         let secs = start.elapsed().as_secs_f32();
         let (ok, note) = match reply {
             Ok(reply) => {

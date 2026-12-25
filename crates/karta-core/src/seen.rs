@@ -4,6 +4,9 @@
 //! without a question only if it appeared, exactly, in what the owner typed, in
 //! a search result or on a public page. Files, commands, teammates and memory
 //! don't count: an agent could write an address there and read it back.
+//!
+//! Also whether a conversation contains outside text at all. That never blocks
+//! anything; it decides what memories and scheduled tasks are labelled as.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
@@ -20,6 +23,8 @@ pub struct Seen(Mutex<HashMap<String, Conversation>>);
 struct Conversation {
     known: HashSet<String>,
     order: VecDeque<String>,
+    /// Where outside text last came from.
+    outside: Option<String>,
 }
 
 /// The part after `#` never leaves the browser.
@@ -47,6 +52,16 @@ impl Seen {
 
     pub fn has(&self, conversation: &str, url: &Url) -> bool {
         self.0.lock().expect("not poisoned").get(conversation).is_some_and(|c| c.known.contains(&plain(url)))
+    }
+
+    /// Text that someone else wrote is in this conversation, until a reset.
+    pub fn mark_outside(&self, conversation: &str, from: &str) {
+        let mut all = self.0.lock().expect("not poisoned");
+        all.entry(conversation.to_string()).or_default().outside = Some(from.to_string());
+    }
+
+    pub fn outside(&self, conversation: &str) -> Option<String> {
+        self.0.lock().expect("not poisoned").get(conversation)?.outside.clone()
     }
 
     pub fn forget(&self, conversation: &str) {

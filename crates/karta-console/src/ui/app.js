@@ -286,15 +286,21 @@ const pages = {
     const about = h('textarea', { value: text }), box = h('div'), q = h('input', { type: 'search', placeholder: 'Search memories', 'aria-label': 'Search memories' });
     const levels = [[1, 'Trivial'], [2, 'Minor'], [3, 'Normal'], [4, 'Important'], [5, 'Essential']];
     const level = (now) => h('select', { 'aria-label': 'Importance' }, levels.map(([v, t]) => option(v, t, Math.round(now))));
+    const source = (f) => {
+      if (f.source === 'outside') return h('small', { class: 'bad' }, `From outside text${f.origin ? ` (${f.origin})` : ''}. You haven’t confirmed it.`);
+      if (f.quote) return h('small', null, `You said: “${f.quote}”`);
+      return f.source === 'unknown' && h('small', null, 'Saved before Karta noted where memories come from.');
+    };
     const load = async () => {
       const r = await api('GET', `/memory?q=${seg(q.value)}`);
       box.replaceChildren(list(r.facts.map((f) => {
         const el = h('div', { class: 'split' }), who = f.agent || 'Everyone', when = new Date(f.created * 1000).toLocaleDateString();
-        const read = () => el.replaceChildren(h('div', null, f.text, h('small', null, `${who}, ${when}, used ${f.uses} times${f.faded ? ', faded' : ''}`)), h('button', { type: 'button', class: 'plain', onclick: edit }, 'Edit'));
+        const read = () => el.replaceChildren(h('div', null, f.text, h('small', null, `${who}, ${when}, used ${f.uses} times${f.faded ? ', faded' : ''}`), source(f)), h('button', { type: 'button', class: 'plain', onclick: edit }, 'Edit'));
         const edit = () => {
           const t = h('textarea', { class: 'short', value: f.text, 'aria-label': 'Memory' }), l = level(f.importance);
-          el.replaceChildren(h('div', null, t, h('div', { class: 'row' }, l,
-            action('Save', async () => { await api('PUT', `/memory/${f.id}`, { text: t.value, importance: Number(l.value) }); dirty = false; await load(); }, { kind: 'main', ok: 'Memory saved' }),
+          const save = (label, share, kind) => action(label, async () => { await api('PUT', `/memory/${f.id}`, { text: t.value, importance: Number(l.value), share }); dirty = false; await load(); }, { kind, ok: 'Memory saved' });
+          el.replaceChildren(h('div', null, t, f.source === 'outside' && h('small', null, 'Saving confirms that this is true.'), h('div', { class: 'row' }, l,
+            save('Save', false, 'main'), f.agent && save('Save and share with everyone', true, 'plain'),
             action('Forget', async () => { await api('DELETE', `/memory/${f.id}?agent=${seg(f.agent)}`); dirty = false; await load(); }, { kind: 'risky', ok: 'Forgotten', sure: 'Forget this for good?' }),
             h('button', { type: 'button', class: 'plain', onclick: read }, 'Cancel'))));
           t.focus();
@@ -326,7 +332,7 @@ const pages = {
     often.hidden = true;
     return [
       h('h1', null, 'Schedule'),
-      list(tasks.map((t) => h('div', { class: 'split' }, h('div', null, h('strong', null, t.next), t.prompt, h('small', null, `${t.agent}${t.cron ? `, repeats: ${t.cron}` : ', once'}`)),
+      list(tasks.map((t) => h('div', { class: 'split' }, h('div', null, h('strong', null, t.next), t.prompt, h('small', null, `${t.agent}${t.cron ? `, repeats: ${t.cron}` : ', once'}${t.outside ? `, set up after reading outside text (${t.outside})` : ''}`)),
         action('Cancel task', async () => { await api('DELETE', `/schedule/${seg(t.agent)}/${seg(t.id)}`); go('#/schedule'); }, { kind: 'plain', ok: 'Task cancelled', sure: 'Cancel this task?' }))), 'Nothing is scheduled.'),
       h('h2', null, 'Add a task'), field('Agent', who), field('What to do', what, 'The result comes to you on Telegram.'), field('When', how), once, often,
       action('Add task', async () => { await api('POST', '/schedule', { agent: who.value, prompt: what.value, ...(how.value === 'once' ? { at: at.value } : { cron: cron.value }) }); go('#/schedule'); }, { kind: 'main', ok: 'Task added' }),

@@ -22,7 +22,7 @@ use karta_core::config::{AgentDef, AgentFile, AutomationConfig, KartaConfig, Kar
 use karta_core::secret::parse_handle;
 use karta_gateway::Gateway;
 use karta_mcp::{McpHub, ServerConfig};
-use karta_memory::Memory;
+use karta_memory::{Memory, Provenance, Source};
 use karta_onboard::doctor::{self, Level};
 use karta_onboard::steps::TOOL_NAMES;
 use karta_providers::Backend;
@@ -649,7 +649,8 @@ async fn facts(State(c): Shared, Query(s): Query<Search>) -> Reply {
         "more": list.len() == MAX,
         "facts": list.iter().map(|(f, active)| json!({
             "id": f.id, "agent": f.agent, "text": f.text, "importance": f.importance, "uses": f.uses,
-            "created": f.created, "faded": !active,
+            "created": f.created, "faded": !active, "source": f.from.source.name(), "origin": f.from.origin,
+            "quote": f.from.quote,
         })).collect::<Vec<_>>(),
     })))
 }
@@ -661,6 +662,9 @@ struct FactIn {
     agent: String,
     text: String,
     importance: f64,
+    /// For a change: let the whole team know it.
+    #[serde(default)]
+    share: bool,
 }
 
 async fn add_fact(State(c): Shared, Json(b): Json<FactIn>) -> Reply {
@@ -671,7 +675,8 @@ async fn add_fact(State(c): Shared, Json(b): Json<FactIn>) -> Reply {
     if !b.agent.is_empty() {
         c.agent(&b.agent)?;
     }
-    c.memory.remember(&b.agent, text, b.importance, vec![], b.agent.is_empty()).await?;
+    let from = Provenance { source: Source::Owner, ..Default::default() };
+    c.memory.remember(&b.agent, text, b.importance, vec![], b.agent.is_empty(), from).await?;
     done()
 }
 
@@ -679,7 +684,7 @@ async fn put_fact(State(c): Shared, Path(id): Path<i64>, Json(b): Json<FactIn>) 
     if b.text.trim().is_empty() {
         bail_with("the text is empty; use Forget to remove it")?;
     }
-    if !c.memory.edit(id, b.text.trim(), b.importance).await? {
+    if !c.memory.edit(id, b.text.trim(), b.importance, b.share).await? {
         bail_with("this memory is gone")?;
     }
     done()
@@ -717,7 +722,7 @@ async fn put_profile(State(c): Shared, Json(b): Json<TextIn>) -> Reply {
 // ---- schedule -------------------------------------------------------------
 
 fn task_json(t: &Task) -> Value {
-    json!({"id": t.id, "agent": t.agent, "prompt": t.prompt, "cron": t.cron,
+    json!({"id": t.id, "agent": t.agent, "prompt": t.prompt, "cron": t.cron, "outside": t.outside,
         "next": t.next.format("%a %d %b %Y, %H:%M").to_string()})
 }
 
@@ -749,7 +754,7 @@ async fn add_task(State(c): Shared, Json(b): Json<TaskIn>) -> Reply {
     }
     let id = uuid::Uuid::new_v4().simple().to_string()[..6].to_string();
     // "console" is no chat id, so the reply goes to the owner's own chat.
-    let t = Task { id, agent: b.agent, chat: "console".into(), prompt: b.prompt, cron, next };
+    let t = Task { id, agent: b.agent, chat: "console".into(), prompt: b.prompt, cron, next, outside: None };
     Ok(Json(task_json(&c.scheduler.add(t)?)))
 }
 

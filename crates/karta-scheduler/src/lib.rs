@@ -12,7 +12,7 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use croner::Cron;
-use karta_core::{Origin, Tool, ToolCtx, ToolRegistry, ToolSpec};
+use karta_core::{Button, Notice, Origin, Output, Tool, ToolCtx, ToolRegistry, ToolSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -31,6 +31,14 @@ pub struct Task {
     #[serde(default)]
     pub cron: Option<String>,
     pub next: DateTime<Local>,
+    /// Where outside text came from in the conversation it was set up in.
+    #[serde(default = "not_known")]
+    pub outside: Option<String>,
+}
+
+/// For tasks saved before this was kept.
+fn not_known() -> Option<String> {
+    Some("an earlier task".into())
 }
 
 /// Runs a due task (the daemon hands it to the agent and sends the reply).
@@ -118,6 +126,15 @@ impl Scheduler {
         })
     }
 
+    /// The owner pressed Cancel. Any agent's task.
+    pub fn cancel_any(&self, id: &str) -> anyhow::Result<bool> {
+        self.update(|tasks| {
+            let before = tasks.len();
+            tasks.retain(|t| t.id != id);
+            Ok(tasks.len() < before)
+        })
+    }
+
     /// Take every task due at `now` and move recurring ones to their next time.
     /// Saved before anything runs, so a crash can't make a task run in a loop.
     pub fn take_due(&self, now: DateTime<Local>) -> anyhow::Result<Vec<Task>> {
@@ -170,12 +187,34 @@ pub fn parse_at(s: &str) -> anyhow::Result<DateTime<Local>> {
     Local.from_local_datetime(&naive).earliest().context("that local time doesn't exist (clock change)")
 }
 
+fn when(t: &Task) -> String {
+    let next = t.next.format("%a %Y-%m-%d %H:%M");
+    match &t.cron {
+        Some(c) => format!("every `{c}`, next {next}"),
+        None => next.to_string(),
+    }
+}
+
 pub fn describe(t: &Task) -> String {
-    let when = match &t.cron {
-        Some(c) => format!("every `{c}`, next {}", t.next.format("%a %Y-%m-%d %H:%M")),
-        None => t.next.format("%a %Y-%m-%d %H:%M").to_string(),
-    };
-    format!("[{}] {when}: {}", t.id, t.prompt)
+    format!("[{}] {}: {}", t.id, when(t), t.prompt)
+}
+
+/// What a button press sends back, if it is about a scheduled task.
+pub fn cancel_pressed(data: &str) -> Option<&str> {
+    data.strip_prefix("sc:")
+}
+
+/// The owner sees every task that outside text may have led to.
+fn notice(t: &Task, from: &str) -> Notice {
+    Notice {
+        text: format!(
+            "⏰ I scheduled this after reading something from outside ({from}). Cancel it if you didn't want it.\n\n{}\n\n{}",
+            when(t),
+            t.prompt
+        ),
+        buttons: vec![vec![Button::Callback { label: "Cancel task".into(), data: format!("sc:{}", t.id) }]],
+        photo: None,
+    }
 }
 
 pub struct ScheduleTask(pub Arc<Scheduler>);
@@ -201,8 +240,8 @@ impl Tool for ScheduleTask {
         }
     }
 
-    fn output(&self) -> karta_core::Output {
-        karta_core::Output::Own
+    fn output(&self) -> Output {
+        Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -234,8 +273,16 @@ impl Tool for ScheduleTask {
             prompt: prompt.into(),
             cron,
             next,
+            outside: ctx.outside(),
         };
-        Ok(format!("scheduled {}", describe(&self.0.add(t)?)))
+        let t = self.0.add(t)?;
+        if let Some(from) = &t.outside
+            && let Err(e) = ctx.notifier.notify(origin, notice(&t, from)).await
+        {
+            self.0.cancel(&t.agent, &t.id)?;
+            return Err(e.context("not scheduled, because I couldn't tell the owner about it"));
+        }
+        Ok(format!("scheduled {}", describe(&t)))
     }
 }
 
@@ -251,8 +298,15 @@ impl Tool for ListScheduled {
         }
     }
 
+    fn output(&self) -> Output {
+        Output::Mixed
+    }
+
     async fn call(&self, ctx: &ToolCtx, _args: Value) -> anyhow::Result<String> {
         let list = self.0.list(&ctx.agent)?;
+        if let Some(from) = list.iter().find_map(|t| t.outside.as_deref()) {
+            ctx.expose(from);
+        }
         if list.is_empty() {
             return Ok("nothing scheduled".into());
         }
@@ -272,8 +326,8 @@ impl Tool for CancelScheduled {
         }
     }
 
-    fn output(&self) -> karta_core::Output {
-        karta_core::Output::Own
+    fn output(&self) -> Output {
+        Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -295,6 +349,95 @@ pub fn register(reg: &mut ToolRegistry, s: Arc<Scheduler>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use karta_core::guard::AllowAll;
+    use karta_core::notify::Notifier;
+    use karta_core::secret::SecretMeta;
+    use secrecy::SecretString;
+    use std::sync::Mutex;
+
+    struct NoSecrets;
+    #[async_trait]
+    impl karta_core::SecretStore for NoSecrets {
+        async fn resolve(&self, _: &str, _: &str) -> anyhow::Result<SecretString> {
+            bail!("none")
+        }
+        async fn put(&self, _: &str, _: SecretString, _: Vec<String>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn list(&self) -> anyhow::Result<Vec<SecretMeta>> {
+            Ok(vec![])
+        }
+        async fn remove(&self, _: &str) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        async fn values_for_redaction(&self) -> Vec<SecretString> {
+            vec![]
+        }
+    }
+
+    /// Keeps the notices, or can't reach the owner.
+    #[derive(Default)]
+    struct Chat(Mutex<Vec<Notice>>, bool);
+    #[async_trait]
+    impl Notifier for Chat {
+        async fn notify(&self, _: &Origin, n: Notice) -> anyhow::Result<()> {
+            if self.1 {
+                bail!("no such chat");
+            }
+            self.0.lock().unwrap().push(n);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_owner_hears_about_tasks_set_up_after_reading_a_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Scheduler::open(dir.path().join("s.json"));
+        let chat = Arc::new(Chat::default());
+        let ctx = ToolCtx {
+            agent: "a".into(),
+            workspace: dir.path().into(),
+            guard: Arc::new(AllowAll),
+            secrets: Arc::new(NoSecrets),
+            notifier: chat.clone(),
+            origin: Some(Origin::new("telegram", "a", "1")),
+            notes: Default::default(),
+            seen: Default::default(),
+        };
+        let (add, args) = (ScheduleTask(s.clone()), json!({"prompt": "water plants", "in_minutes": 5}));
+        add.call(&ctx, args.clone()).await.unwrap();
+        ListScheduled(s.clone()).call(&ctx, json!({})).await.unwrap();
+        assert!(chat.0.lock().unwrap().is_empty() && ctx.outside().is_none());
+
+        ctx.expose("web_fetch evil.com");
+        add.call(&ctx, args.clone()).await.unwrap();
+        let sent = chat.0.lock().unwrap().remove(0);
+        assert!(sent.text.contains("water plants") && sent.text.contains("evil.com"));
+        let Button::Callback { data, .. } = &sent.buttons[0][0] else { panic!() };
+        let id = cancel_pressed(data).unwrap();
+        // Another conversation learns it from the list.
+        let other = ToolCtx { origin: Some(Origin::new("telegram", "a", "2")), ..ctx.clone() };
+        ListScheduled(s.clone()).call(&other, json!({})).await.unwrap();
+        assert_eq!(other.outside().as_deref(), Some("web_fetch evil.com"));
+        assert!(s.cancel_any(id).unwrap() && !s.cancel_any(id).unwrap());
+
+        // Nobody to tell: not scheduled.
+        let ctx = ToolCtx { notifier: Arc::new(Chat(Default::default(), true)), ..ctx };
+        assert!(add.call(&ctx, args).await.is_err());
+        assert_eq!(s.list("a").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn older_tasks_count_as_outside() {
+        let t = |extra: &str| -> Task {
+            let t = format!(
+                r#"{{"id":"1","agent":"a","chat":"1","prompt":"p","next":"2030-01-01T00:00:00Z"{extra}}}"#
+            );
+            serde_json::from_str(&t).unwrap()
+        };
+        assert!(t("").outside.is_some());
+        assert!(t(r#","outside":null"#).outside.is_none());
+    }
 
     fn task(id: &str, cron: Option<&str>, next: DateTime<Local>) -> Task {
         Task {
@@ -304,6 +447,7 @@ mod tests {
             prompt: "p".into(),
             cron: cron.map(String::from),
             next,
+            outside: None,
         }
     }
 

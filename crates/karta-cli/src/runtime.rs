@@ -347,6 +347,14 @@ mod tests {
                 "write_file",
             ]
         );
+        // These decide themselves whether a conversation now has outside text.
+        let mixed: Vec<String> = rt
+            .tools
+            .names()
+            .into_iter()
+            .filter(|n| rt.tools.get(n).unwrap().output() == karta_core::tool::Output::Mixed)
+            .collect();
+        assert_eq!(mixed, ["delegate", "list_scheduled", "recall"]);
     }
 
     #[tokio::test]

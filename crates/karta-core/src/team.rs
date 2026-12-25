@@ -10,10 +10,10 @@ use std::sync::{Arc, OnceLock, RwLock};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Incoming};
 use crate::llm::ToolSpec;
 use crate::notify::Origin;
-use crate::tool::{Tool, ToolCtx};
+use crate::tool::{Output, Tool, ToolCtx};
 
 /// Told about every handoff, so the owner can follow the team's work.
 #[async_trait]
@@ -91,6 +91,11 @@ impl Tool for Delegate {
         }
     }
 
+    /// Outside text if the teammate has read any.
+    fn output(&self) -> Output {
+        Output::Mixed
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let to = args["to"].as_str().unwrap_or_default();
         let task = args["task"].as_str().unwrap_or_default();
@@ -110,7 +115,13 @@ impl Tool for Delegate {
         let mut found = crate::seen::urls_in(task, false);
         found.retain(|u| ctx.has_seen(u));
         agent.may_open(&sub, found);
-        let reply = agent.handle(&sub, &format!("[Task from {}]\n{task}", ctx.agent)).await;
+        let text = format!("[Task from {}]\n{task}", ctx.agent);
+        let reply =
+            agent.handle(&sub, Incoming { outside: ctx.outside(), ..Incoming::automatic(text) }).await;
+        // Also when it failed: the error can quote what it read.
+        if let Some(from) = agent.outside(&sub) {
+            ctx.expose(&from);
+        }
         let news = match &reply {
             Ok(r) => r.clone(),
             Err(e) => format!("⚠️ I couldn't do it: {e:#}"),
