@@ -211,7 +211,7 @@ impl Tool for FindSkills {
             .iter()
             .map(|f| format!("- {} — id {}, installed {} times", f.name, f.id, f.installs))
             .collect();
-        Ok(karta_tools::web::untrusted("the skills directory", &lines.join("\n")))
+        Ok(lines.join("\n"))
     }
 }
 

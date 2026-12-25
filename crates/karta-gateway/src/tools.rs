@@ -12,7 +12,8 @@ use karta_tools::Sandbox;
 use karta_tools::fs::confine;
 use serde_json::{Value, json};
 
-use crate::preview::{render_diff, screenshot};
+use crate::preview::render_diff;
+use crate::screenshot::{Page, take};
 use crate::{Artifact, Gateway, TOKEN_TTL};
 
 pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) {
@@ -55,6 +56,10 @@ impl Tool for RequestSecret {
                 "required": ["name", "reason"]
             }),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -121,6 +126,10 @@ impl Tool for ListSecrets {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, _ctx: &ToolCtx, _args: Value) -> anyhow::Result<String> {
         let list = self.gw.vault.list().await?;
         if list.is_empty() {
@@ -153,6 +162,10 @@ impl Tool for RevokeSecret {
             description: "Delete a secret from the vault (asks the owner first).".into(),
             parameters: json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -261,6 +274,8 @@ impl ShowPreview {
         let origin = ctx.origin()?.clone();
         let base = self.gw.base_url();
 
+        let mut blocked = Vec::new();
+        let mut unseen = false;
         let (id, url, photo, extra, stoppable) = match kind {
             "file" => {
                 if !target.exists() {
@@ -274,12 +289,11 @@ impl ShowPreview {
                     format!("{base}/a/{id}/")
                 };
                 let ext = target.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                let index = target.join("index.html");
                 let photo = match ext.as_str() {
                     "png" | "jpg" | "jpeg" | "webp" => tokio::fs::read(&target).await.ok(),
-                    "html" | "htm" | "svg" => screenshot(&format!("file://{}", target.display())).await,
-                    _ if target.join("index.html").is_file() => {
-                        screenshot(&format!("file://{}", target.join("index.html").display())).await
-                    }
+                    "html" | "htm" | "svg" => picture(Page::File(&target), &mut blocked, &mut unseen).await,
+                    _ if index.is_file() => picture(Page::File(&index), &mut blocked, &mut unseen).await,
                     _ => None,
                 };
                 (id, url, photo, String::new(), false)
@@ -319,7 +333,7 @@ impl ShowPreview {
                 let id = again.map_or_else(|| slug(title), String::from);
                 let info =
                     self.gw.previews.start(&id, title, command, &target, port, self.sandbox.as_ref()).await?;
-                let photo = screenshot(&info.local_url).await;
+                let photo = picture(Page::Port(info.dev_port), &mut blocked, &mut unseen).await;
                 (id, info.url, photo, format!("\nLogs: {base}/p/{}/logs", info.id), true)
             }
             other => bail!("unknown kind `{other}` (server, diff, file)"),
@@ -327,13 +341,45 @@ impl ShowPreview {
 
         self.gw.made.lock().await.insert(id.clone(), args.clone());
         let note = if note.is_empty() { String::new() } else { format!("\n{note}") };
-        let text = format!("{} {title}{note}{extra}", if again.is_some() { "🔄" } else { "👀" });
+        let warning = blocked_note(&blocked).unwrap_or_default();
+        let text = format!("{} {title}{note}{extra}{warning}", if again.is_some() { "🔄" } else { "👀" });
         ctx.notifier
             .notify(&origin, Notice { text, buttons: feedback_buttons(&id, &url, stoppable), photo })
             .await
             .context("could not send the preview")?;
-        Ok(json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"}).to_string())
+        let mut answer = json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"});
+        if !blocked.is_empty() {
+            answer["blocked_sites"] = json!(blocked.iter().take(NAMED).collect::<Vec<_>>());
+            answer["hint"] = json!("save what the page needs next to it");
+        }
+        if unseen {
+            answer["screenshot"] =
+                json!("none could be taken, so check yourself that the page needs no other sites");
+        }
+        Ok(answer.to_string())
     }
+}
+
+async fn picture(page: Page<'_>, blocked: &mut Vec<String>, unseen: &mut bool) -> Option<Vec<u8>> {
+    let (png, sites) = take(page).await.map_or((None, vec![]), |shot| (shot.png, shot.blocked));
+    *blocked = sites;
+    *unseen = png.is_none();
+    png
+}
+
+/// Blocked sites to name; a page can ask for any number.
+const NAMED: usize = 5;
+
+fn blocked_note(sites: &[String]) -> Option<String> {
+    if sites.is_empty() {
+        return None;
+    }
+    let names = sites.iter().take(NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let more = match sites.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" …and {n} more"),
+    };
+    Some(format!("\nNot loaded, other sites are blocked: {names}{more}"))
 }
 
 /// `update_preview`: the same preview and link, after more work.
@@ -381,6 +427,10 @@ impl Tool for StopPreview {
             description: "Stop a running dev-server preview and remove its tailnet route.".into(),
             parameters: json!({"type": "object", "properties": {"preview_id": {"type": "string"}}, "required": ["preview_id"]}),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, _ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
@@ -530,6 +580,20 @@ mod tests {
         assert_eq!(n.buttons[1].len(), 2);
         assert!(tool.call(&ctx, json!({"kind": "file", "target": "../etc", "title": "x"})).await.is_err());
 
+        // A page that needs another site: the owner and the agent hear about it.
+        if karta_tools::find_browser().is_some() {
+            std::fs::write(dir.path().join("p.html"), "<img src='http://cdn.example/x.png'>").unwrap();
+            let args = json!({"kind": "file", "target": "p.html", "title": "Page"});
+            let page: Value = serde_json::from_str(&tool.call(&ctx, args).await.unwrap()).unwrap();
+            assert_eq!(page["blocked_sites"], json!(["cdn.example"]));
+            let n = owner.seen.lock().await.pop().unwrap();
+            assert!(
+                n.photo.is_some() && n.text.ends_with("other sites are blocked: cdn.example"),
+                "{}",
+                n.text
+            );
+        }
+
         // Refreshing keeps the link and tells the owner what changed.
         let update = UpdatePreview(tool);
         let again =
@@ -537,5 +601,14 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&again).unwrap()["url"], out["url"]);
         assert!(owner.seen.lock().await[1].text.contains("🔄 Report\nnew title"));
         assert!(update.call(&ctx, json!({"preview_id": "gone"})).await.is_err());
+    }
+
+    #[test]
+    fn names_a_few_blocked_sites() {
+        let sites = |n: usize| (1..=n).map(|i| format!("{i}.com")).collect::<Vec<_>>();
+        assert_eq!(blocked_note(&[]), None);
+        let start = "\nNot loaded, other sites are blocked: 1.com, 2.com";
+        assert_eq!(blocked_note(&sites(2)).unwrap(), start);
+        assert_eq!(blocked_note(&sites(7)).unwrap(), format!("{start}, 3.com, 4.com, 5.com …and 2 more"));
     }
 }

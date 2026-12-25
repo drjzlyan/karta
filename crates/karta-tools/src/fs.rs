@@ -118,6 +118,10 @@ impl Tool for WriteFile {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let path = confine(&ctx.workspace, arg_str(&args, "path")?)?;
         let content = arg_str(&args, "content")?;
@@ -150,6 +154,10 @@ impl Tool for EditFile {
                 "required": ["path", "old_text", "new_text"]
             }),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {

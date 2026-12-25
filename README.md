@@ -118,8 +118,9 @@ Back up both folders. If you sealed the vault key with `systemd-creds`, it only 
 - Sandboxed commands can use the network and reach other services on this machine's localhost, so anything there without a password is open to them. They can't see your home folder or the vault, and they can't control the browser.
 - Without a working bubblewrap, every shell command asks first.
 - Everything goes through one port (8080), previews included, and only for logins you linked. Previewed apps share that address with the console, so the browser is told to treat them as strangers: they can't read the console's session. They also get no lasting storage, so an app forgets what it kept in `localStorage` when you reload it.
+- Pages and apps that agents show you can only load things from themselves, so an ordinary page can't quietly send data elsewhere. A web font or a script from another site won't load; the preview names the sites if a screenshot could be taken. This is not airtight, because browsers have no rule for the rest: a page can still go to another address by itself, have the browser fetch one ahead of time, or use WebRTC. So don't open a preview you don't trust. Without Tailscale, a running app opens directly on this machine, without these limits.
 - You see one running app at a time, at `/`. Open another preview's link to switch; `/home` lists them all.
-- Text from web pages, files and MCP servers is marked as data, but a model can still be fooled. The approvals are the real barrier.
+- Text from web pages, files, commands and MCP servers is marked as coming from outside. That helps the model, but it can still be fooled. The approvals are the real barrier.
 
 ## Development
 

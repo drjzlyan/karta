@@ -47,6 +47,10 @@ impl Tool for Remember {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let fact = redact(text(&args, "fact")?, &ctx.secrets.values_for_redaction().await);
         let entities = args["entities"]
@@ -108,6 +112,10 @@ impl Tool for Forget {
         }
     }
 
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
+    }
+
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let id = args["id"].as_i64().context("missing `id`")?;
         if !self.0.db().delete(&ctx.agent, id)? {
@@ -134,6 +142,10 @@ impl Tool for UpdateProfile {
                 "required": ["file", "content"]
             }),
         }
+    }
+
+    fn output(&self) -> karta_core::Output {
+        karta_core::Output::Own
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {

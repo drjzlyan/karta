@@ -296,6 +296,38 @@ mod tests {
         assert_eq!(rt.tools.names(), karta_onboard::steps::TOOL_NAMES);
     }
 
+    /// A new tool counts as outside until someone decides otherwise.
+    #[tokio::test]
+    async fn only_these_tools_speak_for_karta() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = runtime(dir.path(), "name = \"a\"\n").await;
+        let own: Vec<String> = rt
+            .tools
+            .names()
+            .into_iter()
+            .filter(|n| rt.tools.get(n).unwrap().output() == karta_core::tool::Output::Own)
+            .collect();
+        assert_eq!(
+            own,
+            [
+                "cancel_scheduled",
+                "edit_file",
+                "forget",
+                "list_secrets",
+                "remember",
+                "request_secret",
+                "revoke_secret",
+                "save_skill",
+                "schedule_task",
+                "send_message",
+                "stop_preview",
+                "update_profile",
+                "use_skill",
+                "write_file",
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn allowlists_keep_base_tools_and_drop_the_rest() {
         let dir = tempfile::tempdir().unwrap();

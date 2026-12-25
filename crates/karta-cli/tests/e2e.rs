@@ -1361,7 +1361,7 @@ async fn every_agent_can_show_a_preview() {
 
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     e.say_in_group(OWNER, &format!("@scout_bot show the server {port}"), None);
-    e.expect("tool said: error").await;
+    e.expect("\nerror: ").await;
 
     // The lead has every tool. Without a sandbox (not Linux) it asks first.
     e.say(OWNER, &format!("show the server {port}"));

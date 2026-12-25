@@ -45,11 +45,24 @@ impl ToolCtx {
     }
 }
 
+/// Who wrote what a tool returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// Possibly someone else: a web page, a file, a command, another agent.
+    Outside,
+    /// Karta itself, and nothing in it was copied from elsewhere.
+    Own,
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
-    /// Run the tool. The returned string goes back to the model verbatim
-    /// (after secret redaction), so keep it compact and informative.
+    /// The agent marks everything that isn't `Own` as outside text.
+    fn output(&self) -> Output {
+        Output::Outside
+    }
+    /// Run the tool. The returned string goes back to the model
+    /// (after secret redaction, and marked as [`Tool::output`] says), so keep it compact and informative.
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String>;
 }
 

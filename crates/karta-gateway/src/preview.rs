@@ -1,4 +1,4 @@
-//! Dev-server previews, diffs and screenshots.
+//! Dev-server previews and diffs.
 //!
 //! A server preview runs the agent's dev command inside the sandbox, on a
 //! port bound to localhost. The gateway passes it on (see `proxy`), so no other
@@ -30,8 +30,6 @@ pub struct PreviewInfo {
     pub dev_port: u16,
     /// What the owner opens.
     pub url: String,
-    /// What the machine itself can reach (used for screenshots).
-    pub local_url: String,
 }
 
 struct Running {
@@ -78,7 +76,6 @@ impl PreviewManager {
             command: String::new(),
             dev_port,
             url: String::new(),
-            local_url: String::new(),
         };
         let r = Running {
             info,
@@ -172,20 +169,12 @@ impl PreviewManager {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        let local_url = format!("http://127.0.0.1:{dev_port}/");
         // Without Tailscale, only this machine can open it anyway.
         let url = match &self.cfg.public_host {
             Some(h) if !h.is_empty() => format!("{}/p/{id}/", self.cfg.public_base()),
-            _ => local_url.clone(),
+            _ => format!("http://127.0.0.1:{dev_port}/"),
         };
-        let info = PreviewInfo {
-            id: id.into(),
-            title: title.into(),
-            command: command.into(),
-            dev_port,
-            url,
-            local_url,
-        };
+        let info = PreviewInfo { id: id.into(), title: title.into(), command: command.into(), dev_port, url };
         self.running.lock().await.insert(
             id.into(),
             Running { info: info.clone(), child, logs, started: Instant::now(), cookies: Cookies::default() },
@@ -309,37 +298,6 @@ pub async fn render_diff(
         (s, n) => format!("{s}, {n} new file(s)"),
     };
     Ok(Diff { html: crate::web::page(title, &body).0, summary })
-}
-
-// ---- screenshots --------------------------------------------------------
-
-/// Best-effort PNG screenshot with headless Chromium/Chrome. `None` if no
-/// browser is installed or it fails (e.g. snap confinement under systemd).
-pub async fn screenshot(url: &str) -> Option<Vec<u8>> {
-    let bin = karta_tools::find_browser()?;
-    let dir = std::env::temp_dir().join(format!("karta-shot-{}", crate::short_id()));
-    let out = dir.join("shot.png");
-    let run = tokio::process::Command::new(bin)
-        .args([
-            "--headless=new",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-first-run",
-            "--window-size=1280,800",
-            "--virtual-time-budget=4000",
-        ])
-        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
-        .arg(format!("--screenshot={}", out.display()))
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .status();
-    let _ = tokio::time::timeout(Duration::from_secs(30), run).await;
-    let bytes = tokio::fs::read(&out).await.ok();
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    bytes
 }
 
 #[cfg(test)]

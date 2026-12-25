@@ -8,7 +8,6 @@ rust-version.workspace = true
 
 [dependencies]
 karta-core.workspace = true
-karta-tools.workspace = true
 reqwest.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

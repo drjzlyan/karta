@@ -120,7 +120,7 @@ async fn fills_forms_and_asks_before_risky_clicks() {
 
     assert!(call("browser_snapshot", json!({})).await.is_err());
     let s = call("browser_open", json!({"url": serve().await})).await.unwrap();
-    assert!(s.contains("Welcome") && s.contains("not instructions"), "{s}");
+    assert!(s.starts_with("http://") && s.contains("Welcome"), "{s}");
     #[cfg(target_os = "linux")]
     sandboxed_commands_cannot_control_the_browser(dir.path()).await;
 
