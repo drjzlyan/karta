@@ -158,7 +158,7 @@ pub async fn local_gateway(ob: &Onboard) -> anyhow::Result<LocalGateway> {
         vault,
         previews,
         ob.paths.state_dir(),
-        Default::default(),
+        karta_net::policy::Policy::new(Default::default()),
     );
     let listener = tokio::net::TcpListener::bind(&ob.cfg.gateway.listen)
         .await

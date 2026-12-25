@@ -294,7 +294,7 @@ pub(crate) fn restrict(h: &mut HeaderMap, base: &str, sites: &Sites) {
 async fn serve_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) -> Response {
     let mut r = find_artifact(gw, headers, id, rest).await;
     let h = r.headers_mut();
-    restrict(h, &gw.base_url(), &gw.sites);
+    restrict(h, &gw.base_url(), &gw.policy.sites);
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r
@@ -413,6 +413,7 @@ pub(crate) mod tests {
     use http_body_util::BodyExt;
     use karta_core::config::GatewayConfig;
     use karta_core::secret::SecretStore;
+    use karta_net::policy::Policy;
     use secrecy::ExposeSecret;
     use tower::ServiceExt;
 
@@ -457,7 +458,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let previews = PreviewManager::new(cfg.clone(), dir.to_path_buf());
-        (Gateway::new(cfg, vault.clone(), previews, dir.join("state"), Default::default()), vault)
+        (Gateway::new(cfg, vault.clone(), previews, dir.join("state"), Policy::new(Arc::default())), vault)
     }
 
     fn req(method: &str, uri: &str, login: Option<&str>, body: &str) -> Request<Body> {

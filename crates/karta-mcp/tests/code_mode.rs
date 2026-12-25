@@ -74,6 +74,7 @@ async fn scripts_call_a_real_server_through_the_guard() {
         dir.path().join("ws"),
         Arc::new(Unconfined),
         Arc::new(Vault),
+        karta_net::policy::Policy::new(Arc::default()),
     );
     let ok = Arc::new(Recorder::default());
     let c = ctx(ok.clone(), dir.path());
@@ -144,7 +145,13 @@ async fn remote_servers_get_the_key_from_the_vault() {
     let config = dir.path().join("mcp.toml");
     std::fs::write(&config, format!("[servers.notes]\nurl = \"{url}\"\nauth = \"secret://notes-key\"\n"))
         .unwrap();
-    let hub = McpHub::new(&config, dir.path(), Arc::new(Unconfined), Arc::new(Vault));
+    let hub = McpHub::new(
+        &config,
+        dir.path(),
+        Arc::new(Unconfined),
+        Arc::new(Vault),
+        karta_net::policy::Policy::new(Arc::default()),
+    );
     assert_eq!(*hub.warm_up().await["notes"].as_ref().unwrap(), 1);
     let args = json!({"code": "return await notes.ping({})"});
     let out = RunCode(hub).call(&ctx(Arc::default(), dir.path()), args).await.unwrap();

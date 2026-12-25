@@ -326,8 +326,15 @@ async fn secret(paths: &KartaPaths, cmd: SecretCmd) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn terminal_guard() -> Arc<ApprovalGuard> {
+    let broker = ApprovalBroker::new();
+    let approver = Arc::new(TerminalApprover { broker: broker.clone() });
+    Arc::new(ApprovalGuard::new(broker, approver, Duration::from_secs(300)))
+}
+
 async fn mcp(paths: KartaPaths) -> anyhow::Result<()> {
     let rt = Runtime::load(paths).await?;
+    rt.ask_about_servers(terminal_guard());
     let results = rt.mcp.warm_up().await;
     if results.is_empty() {
         println!(
@@ -387,12 +394,8 @@ impl Approver for TerminalApprover {
 async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
     let rt = Runtime::load(paths).await?;
     let def = rt.find_agent(agent.as_deref())?;
-    let broker = ApprovalBroker::new();
-    let guard = Arc::new(ApprovalGuard::new(
-        broker.clone(),
-        Arc::new(TerminalApprover { broker }),
-        Duration::from_secs(300),
-    ));
+    let guard = terminal_guard();
+    rt.ask_about_servers(guard.clone());
     // Build the whole team so `delegate` works; talk to the chosen one.
     for other in rt.agents.iter().filter(|a| a.file.name != def.file.name) {
         rt.build_agent(other, guard.clone(), Arc::new(karta_core::notify::StderrNotifier))?;

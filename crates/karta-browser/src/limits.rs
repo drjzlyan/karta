@@ -39,7 +39,7 @@ impl Rule for Connections {
         match self.kind {
             Kind::Web => self.policy.open(site),
             Kind::Preview if self.previews.has(site) => Ok(Reach::Anything),
-            Kind::Preview => self.policy.known(site).ok_or_else(|| {
+            Kind::Preview => self.policy.known(site, None).ok_or_else(|| {
                 anyhow::anyhow!("{site} is not an approved site; a preview can't load it. Use browser_open")
             }),
         }
@@ -68,7 +68,7 @@ impl Watch {
     }
 
     pub fn may(&self, site: &Site) -> bool {
-        self.policy.known(site).is_some()
+        self.policy.known(site, None).is_some()
             || self.once.lock().expect("not poisoned").iter().any(|s| s.same(site))
     }
 

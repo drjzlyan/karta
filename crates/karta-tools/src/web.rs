@@ -390,7 +390,7 @@ mod tests {
         page(&server, "/search", format!("No results for <a href='{leak}'>{leak}</a>")).await;
         let (ctx, _, t, _dir) = setup(no());
         let search = Url::parse_with_params(&format!("{}/search", server.uri()), [("q", &leak)]).unwrap();
-        t.policy.sites.approve(&Site::of(&search).unwrap(), "a").unwrap();
+        t.policy.sites.approve(&Site::of(&search).unwrap(), "a", None).unwrap();
         t.call(&ctx, json!({"url": search.as_str()})).await.unwrap();
         assert!(t.call(&ctx, json!({"url": leak})).await.is_err());
         assert!(evil.received_requests().await.unwrap().is_empty());
@@ -405,7 +405,7 @@ mod tests {
 
         // An open redirect on an approved site is no way out.
         let (ctx, owner, t, _dir) = setup(no());
-        t.policy.sites.approve(&Site::of(&go).unwrap(), "a").unwrap();
+        t.policy.sites.approve(&Site::of(&go).unwrap(), "a", None).unwrap();
         assert!(t.call(&ctx, json!({"url": go.as_str()})).await.is_err());
         assert_eq!(owner.1.lock().unwrap().len(), 1);
         assert!(other.received_requests().await.unwrap().is_empty());

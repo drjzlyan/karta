@@ -28,9 +28,12 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
+use karta_core::guard::{Action, Decision, Guard};
 use karta_core::hooks::PromptSection;
 use karta_core::secret::{SecretStore, parse_handle};
 use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
+use karta_net::command::{Asked, Caller, Connection, within};
+use karta_net::policy::Policy;
 use karta_tools::Sandbox;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::RunningService;
@@ -100,6 +103,20 @@ pub fn load_config(path: &Path) -> anyhow::Result<BTreeMap<String, ServerConfig>
 struct Conn {
     client: RunningService<RoleClient, ()>,
     tools: Vec<ToolInfo>,
+    /// Questions about sites a local server contacts.
+    asked: Asked,
+    /// Its way out; it ends with the server.
+    _connection: Option<Connection>,
+}
+
+/// Until Karta has a chat to ask in.
+struct Nobody;
+
+#[async_trait]
+impl Guard for Nobody {
+    async fn check(&self, _: &Action) -> Decision {
+        Decision::Deny("there is nobody to ask here".into())
+    }
 }
 
 /// One server's connection, locked separately from the others.
@@ -113,6 +130,10 @@ pub struct McpHub {
     conns: Mutex<BTreeMap<String, Slot>>,
     /// Server → its tool names, for the prompt (filled once connected).
     known: RwLock<BTreeMap<String, Vec<String>>>,
+    policy: Arc<Policy>,
+    /// Asks the owner about sites. Servers outlive any one conversation, so
+    /// this isn't an agent's guard.
+    guard: RwLock<Arc<dyn Guard>>,
 }
 
 impl McpHub {
@@ -121,6 +142,7 @@ impl McpHub {
         workspace: impl Into<PathBuf>,
         sandbox: Arc<dyn Sandbox>,
         secrets: Arc<dyn SecretStore>,
+        policy: Arc<Policy>,
     ) -> Arc<Self> {
         Arc::new(Self {
             config: config.into(),
@@ -129,7 +151,14 @@ impl McpHub {
             secrets,
             conns: Mutex::default(),
             known: RwLock::default(),
+            policy,
+            guard: RwLock::new(Arc::new(Nobody)),
         })
+    }
+
+    /// Who to ask when a local server contacts a new site. Set it before connecting.
+    pub fn ask_through(&self, guard: Arc<dyn Guard>) {
+        *self.guard.write().expect("lock") = guard;
     }
 
     pub fn servers(&self) -> anyhow::Result<BTreeMap<String, ServerConfig>> {
@@ -165,12 +194,22 @@ impl McpHub {
             .servers()?
             .remove(name)
             .with_context(|| format!("no MCP server `{name}` in {}", self.config.display()))?;
-        let c = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(name, &cfg))
+        let caller = Caller {
+            guard: self.guard.read().expect("lock").clone(),
+            agent: format!("the MCP server {name}"),
+            server: Some(name.into()),
+            why: "An approval is only for this server. Karta can't see what is sent there.".into(),
+        };
+        let asked = Asked::new(self.policy.clone(), caller);
+        let c = within(CONNECT_TIMEOUT, Some(&asked), self.connect(name, &cfg, &asked))
             .await
             .with_context(|| {
                 format!("MCP server `{name}` did not answer within {}s", CONNECT_TIMEOUT.as_secs())
             })?
-            .with_context(|| format!("connecting to MCP server `{name}`"))?;
+            .with_context(|| {
+                let sites = asked.report().iter().map(|r| format!("; {r}")).collect::<String>();
+                format!("connecting to MCP server `{name}`{sites}")
+            })?;
         let c = Arc::new(c);
         self.known
             .write()
@@ -187,7 +226,8 @@ impl McpHub {
         }
     }
 
-    async fn connect(&self, name: &str, cfg: &ServerConfig) -> anyhow::Result<Conn> {
+    async fn connect(&self, name: &str, cfg: &ServerConfig, asked: &Asked) -> anyhow::Result<Conn> {
+        let mut connection = None;
         let client = match (&cfg.url, &cfg.command) {
             (Some(url), None) => {
                 let mut t = StreamableHttpClientTransportConfig::with_uri(url.as_str());
@@ -208,10 +248,12 @@ impl McpHub {
                     .map(|a| format!("'{}'", a.replace('\'', r"'\''")))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let mut cmd = self.sandbox.command(&format!("exec {script}"), &ws, &ws);
-                karta_tools::sandbox::clean_env(&mut cmd, &ws, &env);
+                let (sandbox, script) = (self.sandbox.as_ref(), format!("exec {script}"));
+                let job = karta_tools::sandbox::prepare(sandbox, &script, &ws, &ws, &env, Some(asked), None)
+                    .await?;
+                connection = job.connection;
                 let (transport, _) =
-                    TokioChildProcess::builder(cmd).stderr(std::process::Stdio::null()).spawn()?;
+                    TokioChildProcess::builder(job.command).stderr(std::process::Stdio::null()).spawn()?;
                 ().serve(transport).await?
             }
             _ => bail!("set exactly one of `url` or `command`"),
@@ -228,7 +270,7 @@ impl McpHub {
                 read_only: t.annotations.as_ref().and_then(|a| a.read_only_hint).unwrap_or(false),
             })
             .collect();
-        Ok(Conn { client, tools })
+        Ok(Conn { client, tools, asked: asked.clone(), _connection: connection })
     }
 
     pub async fn api(&self, name: &str) -> anyhow::Result<String> {
@@ -250,9 +292,9 @@ impl McpHub {
         if let Value::Object(m) = args {
             req = req.with_arguments(m);
         }
-        let r = tokio::time::timeout(CALL_TIMEOUT, conn.client.call_tool(req))
-            .await
-            .with_context(|| format!("{server}.{tool} timed out"))??;
+        let r = within(CALL_TIMEOUT, Some(&conn.asked), conn.client.call_tool(req)).await;
+        conn.asked.report().into_iter().for_each(|line| ctx.note(format!("{server}: {line}")));
+        let r = r.with_context(|| format!("{server}.{tool} timed out"))??;
         simplify(serde_json::to_value(r)?)
     }
 

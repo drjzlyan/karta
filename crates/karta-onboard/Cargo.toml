@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 karta-core.workspace = true
+karta-net.workspace = true
 karta-vault.workspace = true
 karta-providers.workspace = true
 karta-tools.workspace = true

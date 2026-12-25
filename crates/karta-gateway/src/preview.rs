@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use karta_core::config::GatewayConfig;
+use karta_net::command::{Asked, Connection};
 use karta_net::policy::Previews;
 use karta_tools::Sandbox;
 use serde::Serialize;
@@ -39,6 +40,8 @@ struct Running {
     logs: Arc<Mutex<VecDeque<String>>>,
     started: Instant,
     cookies: Cookies,
+    /// Its sockets; `None` where commands share this machine's network.
+    connection: Option<Connection>,
 }
 
 /// Older versions gave every preview a tailnet port of its own. Close those a
@@ -86,6 +89,7 @@ impl PreviewManager {
             logs: Default::default(),
             started: Instant::now(),
             cookies: Cookies::default(),
+            connection: None,
         };
         self.running.lock().await.insert(id.into(), r);
     }
@@ -106,6 +110,7 @@ impl PreviewManager {
     }
 
     /// Start (or restart, if `id` exists) a dev server and publish it.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         &self,
         id: &str,
@@ -114,6 +119,7 @@ impl PreviewManager {
         cwd: &Path,
         dev_port: u16,
         sandbox: &dyn Sandbox,
+        asked: &Asked,
     ) -> anyhow::Result<PreviewInfo> {
         self.stop(id).await.ok();
         // Otherwise the readiness check below would find whatever is already
@@ -123,14 +129,22 @@ impl PreviewManager {
         }
 
         let ws = self.workspace.canonicalize()?;
-        let mut cmd = sandbox.command(command, &ws, cwd);
         let env = [
             ("PORT".to_string(), dev_port.to_string()),
             ("HOST".to_string(), "127.0.0.1".to_string()),
             ("BROWSER".to_string(), "none".to_string()),
         ];
-        karta_tools::sandbox::clean_env(&mut cmd, &ws, &env.into());
-        let mut child = cmd.spawn().with_context(|| format!("starting `{command}`"))?;
+        let mut job = karta_tools::sandbox::prepare(
+            sandbox,
+            command,
+            &ws,
+            cwd,
+            &env.into(),
+            Some(asked),
+            Some(dev_port),
+        )
+        .await?;
+        let mut child = job.command.spawn().with_context(|| format!("starting `{command}`"))?;
 
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_LINES)));
         for stream in [
@@ -154,9 +168,14 @@ impl PreviewManager {
         }
 
         // Wait for the port to accept connections (or the process to die).
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let listening = async || match &job.connection {
+            Some(c) => c.ready().await,
+            None => tokio::net::TcpStream::connect(("127.0.0.1", dev_port)).await.is_ok(),
+        };
+        let mut left = Duration::from_secs(90);
         loop {
-            if tokio::net::TcpStream::connect(("127.0.0.1", dev_port)).await.is_ok() {
+            let since = Instant::now();
+            if listening().await {
                 break;
             }
             if let Some(status) = child.try_wait()? {
@@ -166,10 +185,14 @@ impl PreviewManager {
                     tail.join("\n")
                 );
             }
-            if Instant::now() > deadline {
+            if left.is_zero() {
                 bail!("`{command}` did not start listening on 127.0.0.1:{dev_port} within 90s");
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
+            // The time the owner takes to answer doesn't count.
+            if !asked.waiting() {
+                left = left.saturating_sub(since.elapsed());
+            }
         }
 
         // Without Tailscale, only this machine can open it anyway.
@@ -181,7 +204,14 @@ impl PreviewManager {
         self.ports.add(dev_port);
         self.running.lock().await.insert(
             id.into(),
-            Running { info: info.clone(), child, logs, started: Instant::now(), cookies: Cookies::default() },
+            Running {
+                info: info.clone(),
+                child,
+                logs,
+                started: Instant::now(),
+                cookies: Cookies::default(),
+                connection: job.connection,
+            },
         );
         Ok(info)
     }
@@ -190,6 +220,10 @@ impl PreviewManager {
         let Some(mut r) = self.running.lock().await.remove(id) else { bail!("no preview `{id}`") };
         self.ports.remove(r.info.dev_port);
         let _ = r.child.kill().await;
+        // Its port must be free again when this returns: a restart takes the same one.
+        if let Some(c) = r.connection.take() {
+            c.close().await;
+        }
         Ok(())
     }
 
@@ -229,9 +263,16 @@ pub struct Diff {
 async fn git(sandbox: &dyn Sandbox, ws: &Path, dir: &Path, args: &[&str]) -> anyhow::Result<String> {
     let quoted: Vec<String> = args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
     let script = format!("git -c core.fsmonitor=false -c safe.directory='*' {}", quoted.join(" "));
-    let out =
-        karta_tools::sandbox::run(sandbox, &script, ws, dir, &Default::default(), Duration::from_secs(60))
-            .await?;
+    let out = karta_tools::sandbox::run(
+        sandbox,
+        &script,
+        ws,
+        dir,
+        &Default::default(),
+        Duration::from_secs(60),
+        None,
+    )
+    .await?;
     if !out.status.success() {
         bail!("git {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -308,6 +349,8 @@ pub async fn render_diff(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use karta_net::command::Caller;
+    use karta_net::policy::Policy;
 
     #[tokio::test]
     async fn diff_lists_changes_and_new_files() {
@@ -352,11 +395,18 @@ mod tests {
         let pm = PreviewManager::new(cfg, ws.clone());
         let cmd = format!("python3 -m http.server {port} --bind 127.0.0.1");
         let sandbox = karta_tools::sandbox::Unconfined;
-        let info = pm.start("app", "App", &cmd, &ws, port, &sandbox).await.unwrap();
+        let caller = Caller {
+            guard: Arc::new(karta_core::guard::AllowAll),
+            agent: "a".into(),
+            server: None,
+            why: String::new(),
+        };
+        let asked = Asked::new(Policy::new(Arc::default()), caller);
+        let info = pm.start("app", "App", &cmd, &ws, port, &sandbox, &asked).await.unwrap();
         assert_eq!(info.url, "https://box.tail1.ts.net:8080/p/app/");
         assert_eq!(pm.address("app").await.unwrap().0, port);
         // A second preview must not adopt a port something else is using.
-        let e = pm.start("b", "B", "true", &ws, port, &sandbox).await.unwrap_err();
+        let e = pm.start("b", "B", "true", &ws, port, &sandbox, &asked).await.unwrap_err();
         assert!(e.to_string().contains("already in use"));
         pm.stop("app").await.unwrap();
         assert!(pm.list().await.is_empty() && pm.address("app").await.is_none());

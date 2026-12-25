@@ -1,13 +1,14 @@
 //! The proxy between a program and the network. It asks a [`Rule`] about each
 //! site, looks the name up only afterwards, and connects to the address it checked.
 //!
-//! It can't see into encrypted connections: it knows the site, not what is sent.
+//! It can't see into encrypted connections: it knows the site they start with,
+//! not what is sent.
 
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use async_trait::async_trait;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::{Bytes, Incoming};
@@ -15,11 +16,12 @@ use hyper::header::{CONNECTION, HOST, HeaderName, HeaderValue, UPGRADE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
 use crate::address::{self, Reach};
+use crate::hello::{self, First};
 use crate::policy::Site;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -28,6 +30,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 #[async_trait]
 pub trait Rule: Send + Sync {
     async fn check(&self, site: &Site) -> anyhow::Result<Reach>;
+    /// Whether an encrypted connection may carry a second, hidden name.
+    fn allows_hidden_names(&self, _site: &Site) -> bool {
+        true
+    }
+    /// It was allowed, but then asked for something else.
+    fn misused(&self, _site: &Site, _why: &anyhow::Error) {}
+    /// It was allowed, but the connection failed.
+    fn failed(&self, _site: &Site, _why: &anyhow::Error) {}
 }
 
 pub type Answer = Response<BoxBody<Bytes, hyper::Error>>;
@@ -49,7 +59,7 @@ pub async fn serve_tcp(listener: TcpListener, rule: Arc<dyn Rule>) {
 pub async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, rule: Arc<dyn Rule>) {
     let answer = service_fn(move |req| {
         let rule = rule.clone();
-        async move { Ok::<_, Infallible>(handle(req, rule.as_ref()).await) }
+        async move { Ok::<_, Infallible>(handle(req, rule).await) }
     });
     let _ = hyper::server::conn::http1::Builder::new()
         .preserve_header_case(true)
@@ -59,7 +69,7 @@ pub async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
 }
 
 /// Answer one request made to a proxy: `CONNECT site:443` or `GET http://site/`.
-pub async fn handle(req: Request<Incoming>, rule: &dyn Rule) -> Answer {
+pub async fn handle(req: Request<Incoming>, rule: Arc<dyn Rule>) -> Answer {
     let tunnel = req.method() == Method::CONNECT;
     let site = match req.uri().authority() {
         Some(a) if tunnel || req.uri().scheme_str() == Some("http") => {
@@ -78,14 +88,18 @@ pub async fn handle(req: Request<Incoming>, rule: &dyn Rule) -> Answer {
     let stream = match connect(&site, reach).await {
         Ok(s) => s,
         Err(e) => {
+            rule.failed(&site, &e);
             return text(StatusCode::BAD_GATEWAY, format!("Karta could not connect to {site}: {e:#}\n"));
         }
     };
     if tunnel {
         tokio::spawn(async move {
-            if let Ok(client) = hyper::upgrade::on(req).await {
-                let mut stream = stream;
-                let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(client), &mut stream).await;
+            let Ok(client) = hyper::upgrade::on(req).await else { return };
+            let hidden = rule.allows_hidden_names(&site);
+            match pass(TokioIo::new(client), stream, &site, hidden).await {
+                // A lost connection is nothing to report.
+                Err(e) if !e.is::<std::io::Error>() => rule.misused(&site, &e),
+                _ => {}
             }
         });
         return text(StatusCode::OK, String::new());
@@ -94,6 +108,43 @@ pub async fn handle(req: Request<Incoming>, rule: &dyn Rule) -> Answer {
         Ok(r) => r,
         Err(e) => text(StatusCode::BAD_GATEWAY, format!("Karta lost the connection to {site}: {e:#}\n")),
     }
+}
+
+/// Pass bytes both ways, once the client has shown that it wants this site.
+/// The site's bytes aren't held back: with some protocols it speaks first.
+async fn pass(
+    client: impl AsyncRead + AsyncWrite,
+    site: TcpStream,
+    name: &Site,
+    allow_hidden: bool,
+) -> anyhow::Result<()> {
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_site, mut to_site) = site.into_split();
+    let there = async {
+        let mut sent = Vec::new();
+        loop {
+            match hello::read(&sent)? {
+                First::Hello(h) => break hello::check(&h, &name.host, allow_hidden)?,
+                // Unencrypted, it could name any site.
+                First::Plain if name.usual_port() => bail!("the connection isn't encrypted"),
+                First::Plain => break,
+                First::Part => {}
+            }
+            if from_client.read_buf(&mut sent).await? == 0 {
+                return Ok(());
+            }
+        }
+        to_site.write_all(&sent).await?;
+        tokio::io::copy(&mut from_client, &mut to_site).await?;
+        to_site.shutdown().await?;
+        anyhow::Ok(())
+    };
+    let back = async {
+        tokio::io::copy(&mut from_site, &mut to_client).await?;
+        to_client.shutdown().await?;
+        Ok(())
+    };
+    tokio::try_join!(there, back).map(|_| ())
 }
 
 /// Connect to an address that `reach` allows, trying each in turn.
@@ -145,8 +196,6 @@ pub fn text(status: StatusCode, body: String) -> Answer {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
 
@@ -233,6 +282,27 @@ mod tests {
         let r = say(p, "CONNECT evil.example:443 HTTP/1.1\r\n\r\n").await;
         assert!(r.starts_with("HTTP/1.1 403") && r.contains("the owner said no"), "{r}");
         assert!(say(p, "GET / HTTP/1.1\r\nHost: x\r\n\r\n").await.starts_with("HTTP/1.1 400"));
+    }
+
+    /// Two sites on one hosting network share addresses.
+    #[tokio::test]
+    async fn a_tunnel_is_only_for_its_site() {
+        let site = site_here().await;
+        let (p, _) = proxy(&["localhost"], Reach::Anything).await;
+        for (name, passes) in [("localhost", true), ("other.example", false)] {
+            let mut c = TcpStream::connect(("127.0.0.1", p)).await.unwrap();
+            c.write_all(format!("CONNECT localhost:{site} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+            let mut buf = vec![0; 4096];
+            let n = c.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"HTTP/1.1 200"));
+            let hello = crate::hello::tests::hello_for(name);
+            let (one, two) = hello.split_at(20);
+            c.write_all(one).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c.write_all(two).await.unwrap();
+            let n = c.read(&mut buf).await.unwrap_or(0);
+            assert_eq!(n > 0, passes, "{name}: {:?}", String::from_utf8_lossy(&buf[..n]));
+        }
     }
 
     #[tokio::test]

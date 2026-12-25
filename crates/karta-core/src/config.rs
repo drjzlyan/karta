@@ -46,6 +46,25 @@ impl KartaPaths {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    #[serde(default)]
+    pub commands: Commands,
+}
+
+/// What agents' shell commands, previews and local MCP servers can reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Commands {
+    /// Approved sites only.
+    #[default]
+    Approved,
+    /// Every site, and this machine's own services. For when something can't
+    /// work through a proxy.
+    Open,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(default = "default_provider_kind")]
@@ -238,6 +257,8 @@ pub struct KartaConfig {
     pub gateway: GatewayConfig,
     #[serde(default)]
     pub automation: AutomationConfig,
+    #[serde(default)]
+    pub network: NetworkConfig,
 }
 
 fn default_workspace() -> String {
@@ -253,6 +274,7 @@ impl Default for KartaConfig {
             telegram: TelegramConfig::default(),
             gateway: GatewayConfig::default(),
             automation: AutomationConfig::default(),
+            network: NetworkConfig::default(),
         }
     }
 }

@@ -20,6 +20,7 @@ use karta_net::policy::{Policy, Sites};
 use karta_providers::Backend;
 use karta_scheduler::Scheduler;
 use karta_skills::SkillStore;
+use karta_tools::sandbox::Network;
 use karta_tools::web::Vision;
 use karta_vault::FileVault;
 
@@ -106,18 +107,27 @@ impl Runtime {
         let state = paths.state_dir();
 
         let sites = Sites::open(paths.sites_file());
-        let policy = Policy::new(sites.clone());
+        let policy = Policy::new(sites);
         let previews = PreviewManager::new(config.gateway.clone(), projects.clone());
         let ports = previews.ports.clone();
-        let gateway = Gateway::new(config.gateway.clone(), vault.clone(), previews, state.clone(), sites);
+        let gateway =
+            Gateway::new(config.gateway.clone(), vault.clone(), previews, state.clone(), policy.clone());
 
-        let sandbox = karta_tools::detect_sandbox(&state, std::slice::from_ref(&skills_dir));
+        let sandbox = {
+            let network = Network::from_config(&config.network)?;
+            if matches!(network, Network::Shared) {
+                tracing::warn!(
+                    "agents' commands can contact any site (`commands = \"open\"` in config.toml)"
+                );
+            }
+            karta_tools::detect_sandbox(&state, std::slice::from_ref(&skills_dir), network)
+        };
         let vision = Arc::new(Vision { provider: provider.clone(), model: config.models.resolve("vision") });
         let skills = SkillStore::new(
             &skills_dir,
             agents.iter().map(|a| (a.file.name.clone(), a.file.skills.clone())).collect(),
         );
-        let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone());
+        let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone(), policy.clone());
         let souls: BTreeMap<_, _> =
             agents.iter().map(|a| (a.file.name.clone(), a.dir.join("SOUL.md"))).collect();
         let embedding = config.models.resolve("embedding");
@@ -178,6 +188,11 @@ impl Runtime {
             browsers,
             scheduler,
         })
+    }
+
+    /// Who to ask when a local MCP server contacts a new site.
+    pub fn ask_about_servers(&self, guard: Arc<dyn Guard>) {
+        self.mcp.ask_through(Arc::new(AuditGuard::new(guard, self.audit.clone())));
     }
 
     /// Build a live agent with the given guard.

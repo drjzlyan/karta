@@ -389,7 +389,7 @@ async fn pages_reach_neither_this_machine_nor_unapproved_sites() {
 async fn sandboxed_commands_cannot_control_the_browser(dir: &std::path::Path) {
     let ws = dir.join("ws");
     std::fs::create_dir_all(&ws).unwrap();
-    let sb = karta_tools::detect_sandbox(dir, &[]);
+    let sb = karta_tools::detect_sandbox(dir, &[], karta_tools::sandbox::Network::Shared);
     let script = r#"
 for hex in $(awk '$4 == "0A" {split($2, a, ":"); print a[2]}' /proc/net/tcp /proc/net/tcp6 | sort -u); do
   port=$((0x$hex)); echo "checked $port"
@@ -398,7 +398,7 @@ done"#;
     let env = Default::default();
     let cwd = ws.canonicalize().unwrap();
     let limit = std::time::Duration::from_secs(40);
-    let out = karta_tools::sandbox::run(sb.as_ref(), script, &ws, &cwd, &env, limit).await.unwrap();
+    let out = karta_tools::sandbox::run(sb.as_ref(), script, &ws, &cwd, &env, limit, None).await.unwrap();
     let out = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.contains("checked"), "found no ports at all: {out}");
     assert!(!out.contains("webSocketDebuggerUrl"), "Chrome can be controlled from the sandbox:\n{out}");

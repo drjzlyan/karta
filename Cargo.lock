@@ -1957,6 +1957,7 @@ dependencies = [
  "async-trait",
  "axum",
  "karta-core",
+ "karta-net",
  "karta-tools",
  "reqwest 0.12.28",
  "rmcp",
@@ -2008,6 +2009,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2022,6 +2024,7 @@ dependencies = [
  "karta-channels",
  "karta-core",
  "karta-gateway",
+ "karta-net",
  "karta-providers",
  "karta-tailscale",
  "karta-tools",

@@ -4,9 +4,8 @@
 //!   namespaces with no capabilities, a read-only system, the workspace as the
 //!   only writable directory, a private `/tmp`, and a seccomp filter that blocks
 //!   kernel interfaces no build tool needs. `~/.karta` (vault, config) is not
-//!   mounted, so commands can't see it. Network is shared so dev servers and
-//!   package installs work; that means commands can also reach services on
-//!   localhost.
+//!   mounted, so commands can't see it. They have no network of their own: all
+//!   they reach is Karta's proxy, which asks the owner about new sites.
 //! - Anywhere else: [`Unconfined`]. It only sets the working directory, so
 //!   callers must ask for approval before every command.
 
@@ -17,14 +16,56 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
+use karta_core::config::{Commands, NetworkConfig};
+use karta_net::command::{Asked, Connection, within};
 use tokio::process::Command;
 
 pub trait Sandbox: Send + Sync {
     fn name(&self) -> &'static str;
     /// True if the sandbox actually isolates the filesystem.
     fn isolated(&self) -> bool;
+    /// Where to put the sockets of commands, if those have no network of their own.
+    fn sockets(&self) -> Option<&Path> {
+        None
+    }
     /// Build a command that runs `script` with `/bin/sh -c` inside the sandbox.
-    fn command(&self, script: &str, workspace: &Path, cwd: &Path) -> Command;
+    fn command(&self, script: &str, workspace: &Path, cwd: &Path, link: Option<&Link>) -> Command;
+}
+
+/// A command's only way out of a sandbox without a network.
+#[derive(Debug, Clone)]
+pub struct Link {
+    /// A folder for this command alone, where Karta listens (see `karta_net::command`).
+    pub sockets: PathBuf,
+    /// The port of a server in the command that Karta passes visitors to.
+    pub inbound: Option<u16>,
+}
+
+/// A command ready to start. Keep `connection` for as long as it runs.
+pub struct Job {
+    pub command: Command,
+    pub connection: Option<Connection>,
+}
+
+/// Prepare `script`. `asked` decides what it may reach; without it, nothing.
+/// (Where commands share this machine's network, that can't be enforced.)
+pub async fn prepare(
+    sandbox: &dyn Sandbox,
+    script: &str,
+    workspace: &Path,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    asked: Option<&Asked>,
+    inbound: Option<u16>,
+) -> anyhow::Result<Job> {
+    let connection = match (sandbox.sockets(), asked) {
+        (Some(base), Some(asked)) => Some(Connection::open(base, asked.clone(), inbound).await?),
+        _ => None,
+    };
+    let link = connection.as_ref().map(|c| Link { sockets: c.dir().into(), inbound });
+    let mut command = sandbox.command(script, workspace, cwd, link.as_ref());
+    clean_env(&mut command, workspace, env);
+    Ok(Job { command, connection })
 }
 
 /// Give a sandboxed command a clean environment: nothing from the daemon leaks in.
@@ -41,7 +82,8 @@ pub fn clean_env(cmd: &mut Command, home: &Path, env: &BTreeMap<String, String>)
         .kill_on_drop(true);
 }
 
-/// Run `script` to completion inside the sandbox.
+/// Run `script` to completion inside the sandbox. Time the owner takes to answer
+/// a question about a site doesn't count.
 pub async fn run(
     sandbox: &dyn Sandbox,
     script: &str,
@@ -49,14 +91,14 @@ pub async fn run(
     cwd: &Path,
     env: &BTreeMap<String, String>,
     timeout: Duration,
+    asked: Option<&Asked>,
 ) -> anyhow::Result<std::process::Output> {
     let ws = workspace.canonicalize()?;
-    let mut cmd = sandbox.command(script, &ws, cwd);
-    clean_env(&mut cmd, &ws, env);
-    let child = cmd.spawn().with_context(|| format!("spawning via {}", sandbox.name()))?;
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Ok(r) => Ok(r?),
-        Err(_) => bail!("command timed out after {}s (it was killed)", timeout.as_secs()),
+    let mut job = prepare(sandbox, script, &ws, cwd, env, asked, None).await?;
+    let child = job.command.spawn().with_context(|| format!("spawning via {}", sandbox.name()))?;
+    match within(timeout, asked, child.wait_with_output()).await {
+        Some(r) => Ok(r?),
+        None => bail!("command timed out after {}s (it was killed)", timeout.as_secs()),
     }
 }
 
@@ -69,7 +111,7 @@ impl Sandbox for Unconfined {
     fn isolated(&self) -> bool {
         false
     }
-    fn command(&self, script: &str, _workspace: &Path, cwd: &Path) -> Command {
+    fn command(&self, script: &str, _workspace: &Path, cwd: &Path, _link: Option<&Link>) -> Command {
         let mut c = Command::new("/bin/sh");
         c.arg("-c").arg(script).current_dir(cwd);
         c
@@ -79,20 +121,21 @@ impl Sandbox for Unconfined {
 /// What a sandboxed command can reach.
 #[derive(Debug, Clone, Default)]
 pub enum Network {
-    /// Everything this machine can reach.
+    /// Only what the owner approves, through Karta. Holds the `karta` binary,
+    /// which runs as the relay inside the sandbox.
+    Approved { relay: PathBuf },
+    /// Everything this machine can reach (`commands = "open"` in config.toml).
     #[default]
     Shared,
-    /// Only Karta, through `out.sock` in `sockets`.
-    Private {
-        /// The `karta` binary, which runs as the relay inside the sandbox.
-        relay: PathBuf,
-        /// A directory for this command alone: Karta listens on `out.sock`, the relay on `in.sock`.
-        /// The command can replace `in.sock`, also with a link to another socket on this
-        /// machine, so Karta must not simply connect to that path.
-        sockets: PathBuf,
-        /// The port of a server in the command that Karta may reach through `in.sock`.
-        inbound: Option<u16>,
-    },
+}
+
+impl Network {
+    pub fn from_config(cfg: &NetworkConfig) -> anyhow::Result<Self> {
+        Ok(match cfg.commands {
+            Commands::Approved => Self::Approved { relay: std::env::current_exe()? },
+            Commands::Open => Self::Shared,
+        })
+    }
 }
 
 const RELAY: &str = "/run/karta/relay";
@@ -109,11 +152,13 @@ pub struct Bubblewrap {
     /// `--disable-userns` (bwrap 0.8+): no nested user namespaces.
     pub disable_userns: bool,
     pub network: Network,
+    /// Where commands' sockets go.
+    pub sockets: PathBuf,
 }
 
 impl Bubblewrap {
     /// The bwrap arguments, separate so they can be tested on any OS.
-    pub fn args(&self, workspace: &Path, cwd: &Path) -> Vec<String> {
+    pub fn args(&self, workspace: &Path, cwd: &Path, link: Option<&Link>) -> Vec<String> {
         let mut a = ["--die-with-parent", "--new-session", "--unshare-all"].map(String::from).to_vec();
         if matches!(self.network, Network::Shared) {
             a.push("--share-net".into());
@@ -152,9 +197,10 @@ impl Bubblewrap {
         let ws = workspace.display().to_string();
         a.extend(["--bind".into(), ws.clone(), ws.clone()]);
         a.extend(["--setenv".into(), "HOME".into(), ws]);
-        if let Network::Private { relay, sockets, .. } = &self.network {
+        if let (Network::Approved { relay }, Some(link)) = (&self.network, link) {
             a.extend(["--ro-bind".into(), relay.display().to_string(), RELAY.into()]);
-            a.extend(["--bind".into(), sockets.display().to_string(), SOCKETS.into()]);
+            // Read-only, or the command could put a link to another program's socket there.
+            a.extend(["--ro-bind".into(), link.sockets.display().to_string(), SOCKETS.into()]);
             let proxy = format!("http://127.0.0.1:{}", karta_net::relay::PORT);
             for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
                 a.extend(["--setenv".into(), name.into(), proxy.clone()]);
@@ -167,12 +213,18 @@ impl Bubblewrap {
     }
 
     /// Program and arguments that run `argv` inside the sandbox.
-    fn argv(&self, workspace: &Path, cwd: &Path, argv: &[&str]) -> (PathBuf, Vec<String>) {
-        let mut inner = self.args(workspace, cwd);
+    fn argv(
+        &self,
+        workspace: &Path,
+        cwd: &Path,
+        argv: &[&str],
+        link: Option<&Link>,
+    ) -> (PathBuf, Vec<String>) {
+        let mut inner = self.args(workspace, cwd, link);
         inner.push("--".into());
-        if let Network::Private { inbound, .. } = &self.network {
+        if let (Network::Approved { .. }, Some(link)) = (&self.network, link) {
             inner.extend([RELAY, "sandbox-relay"].map(String::from));
-            if let Some(port) = inbound {
+            if let Some(port) = link.inbound {
                 inner.extend(["--inbound".into(), port.to_string()]);
             }
             inner.push("--".into());
@@ -197,7 +249,10 @@ impl Bubblewrap {
     #[cfg(target_os = "linux")]
     fn probe(&self) -> anyhow::Result<()> {
         let dir = std::env::temp_dir();
-        let (prog, args) = self.argv(&dir, &dir, &["/bin/true"]);
+        // With the relay too: it is part of what has to work.
+        std::fs::create_dir_all(&self.sockets)?;
+        let link = Link { sockets: self.sockets.clone(), inbound: None };
+        let (prog, args) = self.argv(&dir, &dir, &["/bin/true"], Some(&link));
         let out = std::process::Command::new(prog).args(args).output()?;
         if !out.status.success() {
             bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -213,8 +268,11 @@ impl Sandbox for Bubblewrap {
     fn isolated(&self) -> bool {
         true
     }
-    fn command(&self, script: &str, workspace: &Path, cwd: &Path) -> Command {
-        let (prog, args) = self.argv(workspace, cwd, &["/bin/sh", "-c", script]);
+    fn sockets(&self) -> Option<&Path> {
+        matches!(self.network, Network::Approved { .. }).then_some(&self.sockets)
+    }
+    fn command(&self, script: &str, workspace: &Path, cwd: &Path, link: Option<&Link>) -> Command {
+        let (prog, args) = self.argv(workspace, cwd, &["/bin/sh", "-c", script], link);
         let mut c = Command::new(prog);
         c.args(args);
         c
@@ -228,9 +286,11 @@ impl Sandbox for Bubblewrap {
 /// once with the real arguments, dropping optional hardening that this
 /// version or kernel doesn't support.
 ///
-/// `state_dir` is where the compiled seccomp filter is written.
+/// `state_dir` is where the compiled seccomp filter and commands' sockets go.
+/// If `network` can't be set up there is no sandbox at all: falling back to a
+/// shared network would open every site without anyone noticing.
 #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf]) -> Arc<dyn Sandbox> {
+pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf], network: Network) -> Arc<dyn Sandbox> {
     #[cfg(target_os = "linux")]
     if let Some(bwrap) = which("bwrap") {
         let seccomp = match crate::seccomp::write_filter(&state_dir.join("seccomp.bpf")) {
@@ -245,8 +305,10 @@ pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf]) -> Arc<dyn Sandbo
             read_only: read_only.to_vec(),
             seccomp,
             disable_userns: true,
-            network: Network::Shared,
+            network,
+            sockets: state_dir.join("net").join(std::process::id().to_string()),
         };
+        remove_old_sockets(&state_dir.join("net"));
         let candidates = [
             full.clone(),
             Bubblewrap { disable_userns: false, ..full.clone() },
@@ -267,6 +329,17 @@ pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf]) -> Arc<dyn Sandbo
         tracing::warn!("bubblewrap found but not usable ({last}); shell commands will need approval");
     }
     Arc::new(Unconfined)
+}
+
+/// Folders of processes that are gone. `karta doctor` runs next to the service,
+/// so each process has its own.
+#[cfg(target_os = "linux")]
+fn remove_old_sockets(all: &Path) {
+    for dir in std::fs::read_dir(all).into_iter().flatten().flatten() {
+        if !Path::new("/proc").join(dir.file_name()).exists() {
+            let _ = std::fs::remove_dir_all(dir.path());
+        }
+    }
 }
 
 pub fn which(bin: &str) -> Option<PathBuf> {
@@ -295,35 +368,38 @@ mod tests {
             disable_userns: true,
             ..Default::default()
         };
-        let a = b.args(Path::new("/w/projects"), Path::new("/w/projects/p")).join(" ");
+        let a = b.args(Path::new("/w/projects"), Path::new("/w/projects/p"), None).join(" ");
         assert_eq!(a.matches("--bind ").count(), 1);
         assert!(a.contains("--bind /w/projects /w/projects"));
         assert!(a.contains("--ro-bind-try /w/skills /w/skills"));
         assert!(a.contains("--chdir /w/projects/p") && a.contains("--unshare-all"));
-        let (prog, argv) = b.argv(Path::new("/w"), Path::new("/w"), &["/bin/true"]);
+        let (prog, argv) = b.argv(Path::new("/w"), Path::new("/w"), &["/bin/true"], None);
         assert_eq!(prog, Path::new("/bin/sh"));
         assert_eq!(argv[2], "/s/f.bpf");
         assert_eq!(argv.last().unwrap(), "/bin/true");
     }
 
     #[test]
-    fn a_private_network_starts_the_relay() {
+    fn the_relay_is_the_only_way_out() {
         let b = Bubblewrap {
             bwrap: "/usr/bin/bwrap".into(),
-            network: Network::Private {
-                relay: "/opt/karta".into(),
-                sockets: "/s/run1".into(),
-                inbound: Some(5173),
-            },
+            network: Network::Approved { relay: "/opt/karta".into() },
             ..Default::default()
         };
-        let (_, argv) = b.argv(Path::new("/w"), Path::new("/w"), &["/bin/true"]);
-        let a = argv.join(" ");
+        let line = |b: &Bubblewrap, link: Option<&Link>| {
+            b.argv(Path::new("/w"), Path::new("/w"), &["/bin/true"], link).1.join(" ")
+        };
+        let link = Link { sockets: "/s/run1".into(), inbound: Some(5173) };
+        let a = line(&b, Some(&link));
         assert!(!a.contains("--share-net"));
         assert!(a.contains("--ro-bind /opt/karta /run/karta/relay"));
-        assert!(a.contains("--bind /s/run1 /run/karta/sockets"));
+        assert!(a.contains("--ro-bind /s/run1 /run/karta/sockets"));
         assert!(a.contains("--setenv HTTPS_PROXY http://127.0.0.1:61080"));
         assert!(a.ends_with("-- /run/karta/relay sandbox-relay --inbound 5173 -- /bin/true"));
+        // No link: nothing to reach at all. Shared: only when the owner chose it.
+        let a = line(&b, None);
+        assert!(!a.contains("--share-net") && !a.contains("relay"));
+        assert!(line(&Bubblewrap::default(), None).contains("--share-net"));
     }
 
     /// Runs only where bubblewrap works (the Linux CI container, your server).
@@ -335,7 +411,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("vault.key"), "k").unwrap();
-        let sb = detect_sandbox(&home, &[]);
+        let sb = detect_sandbox(&home, &[], Network::Shared);
         if !sb.isolated() {
             assert!(std::env::var_os("KARTA_REQUIRE_SANDBOX").is_none(), "bubblewrap must work here");
             return;
@@ -348,6 +424,7 @@ mod tests {
                 &ws.canonicalize().unwrap(),
                 &BTreeMap::new(),
                 Duration::from_secs(20),
+                None,
             )
             .await
             .unwrap();

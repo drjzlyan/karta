@@ -427,6 +427,11 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
         .map(|(d, b)| (d.file.name.clone(), b.clone()));
     let Some((lead, lead_bot)) = lead else { bail!("no agent has a usable Telegram bot token") };
 
+    // Servers start without a chat, so this goes to the owners through the lead's bot.
+    let approver =
+        Arc::new(TelegramApprover { bot: lead_bot.clone(), fallback: None, owners: owners.clone() });
+    rt.ask_about_servers(Arc::new(ApprovalGuard::new(broker.clone(), approver, timeout)));
+
     let commands = Arc::new(Commands::default());
     let inbox = rt.config.workspace_dir().join("projects").join("inbox");
     let mut members = BTreeMap::new();
