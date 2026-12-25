@@ -149,18 +149,19 @@ async fn a_page_loads_its_own_files_but_not_hidden_ones() {
     std::fs::write(site.join("my pic.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
     std::fs::write(site.join("style.css"), "h1 { color: red }").unwrap();
     std::os::unix::fs::symlink(dir.path().join("outside.txt"), site.join("link.txt")).unwrap();
+    std::os::unix::fs::symlink(site.join(".env"), site.join("env.txt")).unwrap();
     let index = site.join("index.html");
     std::fs::write(
         &index,
         r#"<!doctype html><link rel=stylesheet href=style.css><img src="my pic.svg"><script>
-        for (const p of [".env", "../outside.txt", "..%2foutside.txt", "link.txt"]) fetch(p)</script><h1>Hi</h1>"#,
+        for (const p of [".env", "../outside.txt", "..%2foutside.txt", "link.txt", "env.txt"]) fetch(p)</script><h1>Hi</h1>"#,
     )
     .unwrap();
     let (shot, served) = take_logged(Page::File(&index)).await.unwrap();
     for wanted in ["200 /index.html", "200 /my pic.svg", "200 /style.css"] {
         assert!(served.iter().any(|l| l == wanted), "{wanted}: {served:?}");
     }
-    for refused in [".env", "outside", "link.txt"] {
+    for refused in [".env", "outside", "link.txt", "env.txt"] {
         assert!(served.iter().any(|l| l.contains(refused)), "never tried {refused}: {served:?}");
         assert!(!served.iter().any(|l| l.contains(refused) && l.starts_with("200")), "{served:?}");
     }
@@ -226,4 +227,16 @@ async fn an_app_may_call_itself_localhost() {
     assert_eq!(shot.blocked, Vec::<String>::new());
     assert!(shot.png.is_some());
     assert_eq!(app.requests().iter().filter(|r| r.starts_with("GET / ")).count(), 2);
+}
+
+#[tokio::test]
+async fn a_page_may_have_a_hidden_name_itself() {
+    if no_chrome() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".draft.html");
+    std::fs::write(&file, "<h1>Hi</h1>").unwrap();
+    let (shot, served) = take_logged(Page::File(&file)).await.unwrap();
+    assert!(shot.png.is_some() && served.contains(&"200 /.draft.html".into()), "{served:?}");
 }

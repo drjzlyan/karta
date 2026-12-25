@@ -56,6 +56,15 @@ pub fn confine(workspace: &Path, p: &str) -> anyhow::Result<PathBuf> {
     Ok(real)
 }
 
+/// A file in `folder`, unless it or a folder on the way is hidden (`.env`,
+/// `.git`), also when a link with a harmless name leads there.
+pub fn visible(folder: &Path, name: &str) -> Option<PathBuf> {
+    let file = confine(folder, name).ok().filter(|f| f.is_file())?;
+    let real = file.strip_prefix(folder.canonicalize().ok()?).ok()?;
+    let hidden = |p: &Path| p.components().any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."));
+    (!hidden(Path::new(name)) && !hidden(real)).then_some(file)
+}
+
 fn rel(ws: &Path, p: &Path) -> String {
     let ws = ws.canonicalize().unwrap_or_else(|_| ws.to_path_buf());
     p.strip_prefix(&ws).map(|r| r.display().to_string()).unwrap_or_else(|_| p.display().to_string())

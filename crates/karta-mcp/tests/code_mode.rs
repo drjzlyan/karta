@@ -60,6 +60,7 @@ fn ctx(guard: Arc<Recorder>, ws: &std::path::Path) -> ToolCtx {
         secrets: Arc::new(Vault),
         notifier: Arc::new(karta_core::notify::StderrNotifier),
         origin: None,
+        notes: Default::default(),
     }
 }
 

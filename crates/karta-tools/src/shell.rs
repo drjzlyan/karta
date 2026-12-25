@@ -221,6 +221,7 @@ pub(crate) mod tests {
             secrets: Arc::new(Vault),
             notifier: Arc::new(karta_core::notify::StderrNotifier),
             origin: None,
+            notes: Default::default(),
         };
         let sh = Shell::new(Arc::new(Unconfined), ShellOptions::default());
 

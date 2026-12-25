@@ -190,6 +190,7 @@ impl Runtime {
             secrets: self.vault.clone(),
             notifier,
             origin: None,
+            notes: Default::default(),
         };
         let spec = AgentSpec {
             name: def.file.name.clone(),

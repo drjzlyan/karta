@@ -341,8 +341,8 @@ impl ShowPreview {
 
         self.gw.made.lock().await.insert(id.clone(), args.clone());
         let note = if note.is_empty() { String::new() } else { format!("\n{note}") };
-        let warning = blocked_note(&blocked).unwrap_or_default();
-        let text = format!("{} {title}{note}{extra}{warning}", if again.is_some() { "🔄" } else { "👀" });
+        let warning = blocked_note(&blocked).unwrap_or_default(); // early, so a long caption keeps it
+        let text = format!("{} {title}{warning}{note}{extra}", if again.is_some() { "🔄" } else { "👀" });
         ctx.notifier
             .notify(&origin, Notice { text, buttons: feedback_buttons(&id, &url, stoppable), photo })
             .await
@@ -350,11 +350,10 @@ impl ShowPreview {
         let mut answer = json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"});
         if !blocked.is_empty() {
             answer["blocked_sites"] = json!(blocked.iter().take(NAMED).collect::<Vec<_>>());
-            answer["hint"] = json!("save what the page needs next to it");
+            ctx.note("save what the page needs next to it");
         }
         if unseen {
-            answer["screenshot"] =
-                json!("none could be taken, so check yourself that the page needs no other sites");
+            ctx.note("no screenshot could be taken, so check yourself that the page needs no other sites");
         }
         Ok(answer.to_string())
     }
@@ -533,6 +532,7 @@ mod tests {
             secrets: vault.clone(),
             notifier: owner.clone(),
             origin: Some(Origin::new("telegram", "forge", "42")),
+            notes: Default::default(),
         };
         let tool = RequestSecret { gw: gw.clone() };
         let out = tool.call(&ctx, json!({"name": "github", "reason": "push the repo"})).await.unwrap();
@@ -565,6 +565,7 @@ mod tests {
             secrets: vault,
             notifier: owner.clone(),
             origin: Some(Origin::new("telegram", "a", "42")),
+            notes: Default::default(),
         };
         let tool = ShowPreview { gw, sandbox: Arc::new(karta_tools::sandbox::Unconfined), servers: true };
         let out: Value = serde_json::from_str(

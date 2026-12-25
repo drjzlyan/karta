@@ -247,7 +247,7 @@ impl Tool for FindMcpServers {
         }
     }
 
-    async fn call(&self, _ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let found = self.0.find(args["query"].as_str().context("missing `query`")?).await?;
         if found.is_empty() {
             return Ok("no servers found; try the name of the app or service".into());
@@ -273,7 +273,7 @@ impl Tool for FindMcpServers {
                 None => out.push_str(&format!("can't be used: {}\n", o.note)),
             }
         }
-        out.push_str("\nGet each needed key with request_secret first, using the server's `name` as scope.");
+        ctx.note("get each needed key with request_secret first, using the server's `name` as scope");
         Ok(out)
     }
 }

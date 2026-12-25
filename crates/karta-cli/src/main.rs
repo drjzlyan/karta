@@ -123,7 +123,11 @@ async fn main() -> anyhow::Result<()> {
         use karta_net::relay::{IN, Inbound, OUT, run};
         let sockets = std::path::Path::new(karta_tools::sandbox::SOCKETS);
         let inbound = inbound.map(|port| Inbound { socket: sockets.join(IN), port });
-        std::process::exit(run(&sockets.join(OUT), inbound, argv).await?);
+        std::process::exit(run(&sockets.join(OUT), inbound, argv).await.unwrap_or_else(|e| {
+            // Its own code, so it doesn't look like the command failed.
+            eprintln!("karta sandbox: {e:#}");
+            125
+        }));
     }
     let paths = KartaPaths::discover();
     // These run agent tools or MCP servers, which must never happen as root.

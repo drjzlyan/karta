@@ -48,7 +48,7 @@ pub async fn take_logged(page: Page<'_>) -> Option<(Shot, Vec<String>)> {
     let bin = karta_tools::find_browser()?;
     let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
     let ours = listener.local_addr().ok()?.port();
-    let server = Arc::new(Server { secret: crate::short_id(), ..Server::for_page(&page)? });
+    let server = Arc::new(Server::for_page(&page));
     let (url, port) = match page {
         Page::Port(port) => (format!("http://127.0.0.1:{port}/"), port),
         Page::File(file) => {
@@ -121,7 +121,8 @@ async fn chrome(bin: &Path, url: &str, proxy: u16, page: u16) -> Option<Option<V
 /// Serves the page's folder, and is the proxy that refuses everything else.
 #[derive(Default)]
 struct Server {
-    folder: Option<PathBuf>,
+    /// It can load what is next to it.
+    page: Option<PathBuf>,
     /// First part of every address, so other programs here can't read the folder.
     secret: String,
     blocked: Mutex<BTreeSet<String>>,
@@ -129,12 +130,12 @@ struct Server {
 }
 
 impl Server {
-    fn for_page(page: &Page<'_>) -> Option<Self> {
-        let folder = match page {
-            Page::File(file) => Some(file.parent()?.to_path_buf()),
+    fn for_page(page: &Page<'_>) -> Self {
+        let page = match page {
+            Page::File(file) => Some(file.to_path_buf()),
             Page::Port(_) => None,
         };
-        Some(Self { folder, ..Default::default() })
+        Self { page, secret: crate::short_id(), ..Default::default() }
     }
 
     async fn serve(self: Arc<Self>, listener: TcpListener) {
@@ -165,8 +166,8 @@ impl Server {
         let path = percent_decode_str(req.uri().path()).decode_utf8_lossy().into_owned();
         let rest =
             path.strip_prefix('/').and_then(|p| p.strip_prefix(&self.secret)).filter(|r| r.starts_with('/'));
-        let found = match (&self.folder, rest) {
-            (Some(folder), Some(rest)) => read(folder, &rest[1..]).await,
+        let found = match (&self.page, rest) {
+            (Some(page), Some(rest)) => read(page, &rest[1..]).await,
             _ => None,
         };
         let status = if found.is_some() { StatusCode::OK } else { StatusCode::NOT_FOUND };
@@ -195,12 +196,9 @@ fn site(uri: &Uri) -> Option<String> {
     })
 }
 
-async fn read(folder: &Path, name: &str) -> Option<(String, Vec<u8>)> {
-    // Hidden files (.env, .git), and `..`.
-    if name.split('/').any(|part| part.starts_with('.')) {
-        return None;
-    }
-    let file = karta_tools::fs::confine(folder, name).ok().filter(|f| f.is_file())?;
+async fn read(page: &Path, name: &str) -> Option<(String, Vec<u8>)> {
+    let itself = page.file_name().is_some_and(|n| n == name);
+    let file = if itself { page.to_path_buf() } else { karta_tools::fs::visible(page.parent()?, name)? };
     let bytes = tokio::fs::read(&file).await.ok()?;
     Some((mime_guess::from_path(&file).first_or_octet_stream().to_string(), bytes))
 }

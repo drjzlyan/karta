@@ -1,5 +1,8 @@
 //! Which addresses agents may open: the public internet, never this machine,
 //! the home network or the tailnet.
+//!
+//! One gap: a rented server behind its provider's address translation doesn't
+//! know its own public address, so neither does this.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -50,6 +53,47 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     }
 }
 
+/// An address of this machine, and the size of the network it is in.
+struct Net {
+    ip: IpAddr,
+    prefix: u8,
+}
+
+/// Read each time, because laptops and leases move.
+fn own_nets() -> Vec<Net> {
+    match if_addrs::get_if_addrs() {
+        Ok(found) => found
+            .into_iter()
+            .map(|i| match i.addr {
+                if_addrs::IfAddr::V4(a) => Net { ip: a.ip.into(), prefix: a.prefixlen },
+                if_addrs::IfAddr::V6(a) => Net { ip: a.ip.into(), prefix: a.prefixlen },
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("can't list this machine's addresses: {e}");
+            vec![]
+        }
+    }
+}
+
+/// This machine under a public address, which may get past its firewall, or a
+/// device in the same IPv6 network, as at home. The IPv4 neighbours of a rented
+/// server are other people's, so those are fine.
+fn is_near(ip: IpAddr, own: &[Net]) -> bool {
+    let ip = ip.to_canonical();
+    own.iter().any(|n| match (n.ip, ip) {
+        (IpAddr::V6(own), IpAddr::V6(ip)) => {
+            let host_bits = 128 - u32::from(n.prefix.min(128));
+            (own.to_bits() ^ ip.to_bits()).checked_shr(host_bits).unwrap_or(0) == 0
+        }
+        (own, ip) => own == ip,
+    })
+}
+
+fn allowed(ip: IpAddr, reach: Reach) -> bool {
+    reach == Reach::Anything || (is_public(ip) && !is_near(ip, &own_nets()))
+}
+
 fn refused(host: &str) -> anyhow::Error {
     anyhow::anyhow!("{host} is a private address; agents can't open those")
 }
@@ -62,7 +106,7 @@ pub fn check(url: &Url, reach: Reach) -> anyhow::Result<()> {
         Some(Host::Ipv6(ip)) => ip.into(),
         _ => return Ok(()),
     };
-    if reach == Reach::Public && !is_public(ip) {
+    if !allowed(ip, reach) {
         return Err(refused(&ip.to_string()));
     }
     Ok(())
@@ -70,7 +114,7 @@ pub fn check(url: &Url, reach: Reach) -> anyhow::Result<()> {
 
 /// The addresses of a name that may be used.
 fn keep(found: Vec<SocketAddr>, reach: Reach) -> anyhow::Result<Vec<SocketAddr>> {
-    let ok: Vec<_> = found.into_iter().filter(|a| reach == Reach::Anything || is_public(a.ip())).collect();
+    let ok: Vec<_> = found.into_iter().filter(|a| allowed(a.ip(), reach)).collect();
     if ok.is_empty() {
         bail!("only private addresses");
     }
@@ -169,6 +213,20 @@ mod tests {
             assert!(check(&Url::parse(u).unwrap(), Reach::Public).is_err(), "{u}");
         }
         assert!(check(&Url::parse("https://example.com/").unwrap(), Reach::Public).is_ok());
+    }
+
+    #[test]
+    fn this_machines_public_addresses_are_not_public() {
+        let net = |ip: &str, prefix| Net { ip: ip.parse().unwrap(), prefix };
+        // A rented server, and a home where every device has a global IPv6 address.
+        let own = [net("203.1.2.3", 24), net("2a01:4f8:1:2::1", 64), net("2a02::5", 128)];
+        let near = |ip: &str| is_near(ip.parse().unwrap(), &own);
+        assert!(near("203.1.2.3") && near("::ffff:203.1.2.3"));
+        assert!(near("2a01:4f8:1:2::1") && near("2a01:4f8:1:2:abcd::9") && near("2a02::5"));
+        // The neighbours of a rented IPv4 address are strangers' websites.
+        assert!(!near("203.1.2.4") && !near("2a01:4f8:1:3::1") && !near("2a02::6"));
+        // The real list includes at least loopback.
+        assert!(own_nets().iter().any(|n| n.ip.is_loopback()));
     }
 
     #[test]

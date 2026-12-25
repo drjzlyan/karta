@@ -95,6 +95,8 @@ async fn reaches_the_socket() {
     assert_eq!(String::from_utf8_lossy(&o.stdout), "via karta", "{o:?}");
 }
 
+// This and `no_dns` also pass on a machine without internet; `no_host_localhost`
+// is the one that shows the difference to a shared network.
 #[tokio::test]
 async fn no_direct_connection() {
     let Some(t) = trial(None) else { return };

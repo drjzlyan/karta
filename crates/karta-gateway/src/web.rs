@@ -306,7 +306,6 @@ async fn find_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) 
         None => err(StatusCode::NOT_FOUND, "No such preview."),
         Some(Artifact::Html { html, .. }) => Html(html).into_response(),
         Some(Artifact::Path { path, title }) => {
-            let mut path = path;
             if path.is_file() {
                 if rest.is_empty() || path.file_name().is_some_and(|n| n == rest) {
                     return file_response(&path).await;
@@ -314,13 +313,9 @@ async fn find_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) 
                 // The page asks for its own styles, scripts and images. They
                 // are next to it; hidden files (.env, .git) are none of those.
                 let page = path.extension().is_some_and(|e| e == "html" || e == "htm");
-                let hidden = rest.split('/').any(|part| part.starts_with('.'));
-                let Some(folder) = path.parent().filter(|_| page && !hidden) else {
-                    return err(StatusCode::NOT_FOUND, "Not found.");
-                };
-                path = match karta_tools::fs::confine(folder, rest) {
-                    Ok(p) if p.is_file() => folder.to_path_buf(),
-                    _ => return err(StatusCode::NOT_FOUND, "Not found."),
+                return match path.parent().filter(|_| page).and_then(|f| karta_tools::fs::visible(f, rest)) {
+                    Some(file) => file_response(&file).await,
+                    None => err(StatusCode::NOT_FOUND, "Not found."),
                 };
             }
             let target = match karta_tools::fs::confine(&path, if rest.is_empty() { "." } else { rest }) {
