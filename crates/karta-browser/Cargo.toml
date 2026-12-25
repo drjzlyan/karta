@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 karta-core.workspace = true
+karta-net.workspace = true
+url.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true

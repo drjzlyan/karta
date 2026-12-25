@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use karta_core::config::GatewayConfig;
+use karta_net::policy::Previews;
 use karta_tools::Sandbox;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -59,11 +60,13 @@ pub struct PreviewManager {
     cfg: GatewayConfig,
     workspace: PathBuf,
     running: Mutex<HashMap<String, Running>>,
+    /// Ports of the running ones, for the agents' browser.
+    pub ports: Previews,
 }
 
 impl PreviewManager {
     pub fn new(cfg: GatewayConfig, workspace: PathBuf) -> Self {
-        Self { cfg, workspace, running: Mutex::new(HashMap::new()) }
+        Self { cfg, workspace, running: Mutex::new(HashMap::new()), ports: Previews::default() }
     }
 
     /// Pretend something already listening is a preview.
@@ -175,6 +178,7 @@ impl PreviewManager {
             _ => format!("http://127.0.0.1:{dev_port}/"),
         };
         let info = PreviewInfo { id: id.into(), title: title.into(), command: command.into(), dev_port, url };
+        self.ports.add(dev_port);
         self.running.lock().await.insert(
             id.into(),
             Running { info: info.clone(), child, logs, started: Instant::now(), cookies: Cookies::default() },
@@ -184,6 +188,7 @@ impl PreviewManager {
 
     pub async fn stop(&self, id: &str) -> anyhow::Result<()> {
         let Some(mut r) = self.running.lock().await.remove(id) else { bail!("no preview `{id}`") };
+        self.ports.remove(r.info.dev_port);
         let _ = r.child.kill().await;
         Ok(())
     }

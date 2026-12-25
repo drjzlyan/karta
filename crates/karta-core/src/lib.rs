@@ -15,6 +15,7 @@ pub mod llm;
 pub mod notify;
 pub mod outside;
 pub mod secret;
+pub mod seen;
 pub mod team;
 pub mod tool;
 

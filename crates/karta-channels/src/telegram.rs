@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use karta_core::Agent;
-use karta_core::guard::{Action, ApprovalBroker, Approver};
+use karta_core::guard::{Action, Answer, ApprovalBroker, Approver};
 use karta_core::notify::{Button, Notice, Notifier, Origin};
 use teloxide::net::Download;
 use teloxide::prelude::*;
@@ -231,19 +231,19 @@ impl Approver for TelegramApprover {
         if owners.is_empty() {
             anyhow::bail!("no paired owner to ask (run `karta pair`)");
         }
-        let notice = Notice {
-            text: format!(
-                "🔐 {} wants to run {}:\n\n{}\n\nAllow?",
-                action.agent,
-                action.tool,
-                shorten(&action.summary, 3_000)
-            ),
-            buttons: vec![vec![
-                Button::Callback { label: "✅ Approve".into(), data: format!("ap:{id}:1") },
-                Button::Callback { label: "❌ Deny".into(), data: format!("ap:{id}:0") },
-            ]],
-            photo: None,
+        let summary = shorten(&action.summary, 3_000);
+        let button = |label: &str, answer: u8| Button::Callback {
+            label: label.into(),
+            data: format!("ap:{id}:{answer}"),
         };
+        let (text, buttons) = if action.offer_always {
+            let buttons = vec![button("Allow once", 1), button("Always allow", 2), button("❌ No", 0)];
+            (format!("🌐 {} wants to {summary}", action.agent), buttons)
+        } else {
+            let buttons = vec![button("✅ Approve", 1), button("❌ Deny", 0)];
+            (format!("🔐 {} wants to run {}:\n\n{summary}\n\nAllow?", action.agent, action.tool), buttons)
+        };
+        let notice = Notice { text, buttons: vec![buttons], photo: None };
         let mut sent = false;
         for o in owners {
             let chat = ChatId(o as i64);
@@ -407,6 +407,9 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
     }
 
     let origin = origin_for(&ctx, msg.chat.id);
+    if let Some(typed) = msg.text().or(msg.caption()) {
+        ctx.agent.owner_typed(&origin, typed);
+    }
     if let Some(rest) = text.strip_prefix('/') {
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         // In groups Telegram sends `/status@my_bot`.
@@ -537,12 +540,17 @@ async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
     if let Some(rest) = data.strip_prefix("ap:") {
         let mut it = rest.rsplitn(2, ':');
         let (ans, id) = (it.next().unwrap_or("0"), it.next().unwrap_or(""));
-        let approved = ans == "1";
-        let ok = ctx.broker.resolve(id, approved).await;
-        let note = match (ok, approved) {
+        let answer = match ans {
+            "1" => Answer::Once,
+            "2" => Answer::Always,
+            _ => Answer::No,
+        };
+        let ok = ctx.broker.resolve(id, answer).await;
+        let note = match (ok, answer) {
             (false, _) => "This request already expired or was answered.",
-            (true, true) => "Approved ✅",
-            (true, false) => "Denied ❌",
+            (true, Answer::Once) => "Approved ✅",
+            (true, Answer::Always) => "Always allowed ✅",
+            (true, Answer::No) => "Denied ❌",
         };
         bot.answer_callback_query(q.id.clone()).text(note).await?;
         if let Some(m) = &q.message {

@@ -153,7 +153,13 @@ pub async fn local_gateway(ob: &Onboard) -> anyhow::Result<LocalGateway> {
     let ws = ob.cfg.workspace_dir().join("projects");
     std::fs::create_dir_all(&ws)?;
     let previews = karta_gateway::PreviewManager::new(ob.cfg.gateway.clone(), ws);
-    let gw = karta_gateway::Gateway::new(ob.cfg.gateway.clone(), vault, previews, ob.paths.state_dir());
+    let gw = karta_gateway::Gateway::new(
+        ob.cfg.gateway.clone(),
+        vault,
+        previews,
+        ob.paths.state_dir(),
+        Default::default(),
+    );
     let listener = tokio::net::TcpListener::bind(&ob.cfg.gateway.listen)
         .await
         .map_err(|e| anyhow::anyhow!("gateway port {} busy: {e}", ob.cfg.gateway.listen))?;

@@ -37,6 +37,10 @@ impl KartaPaths {
     pub fn vault_file(&self) -> PathBuf {
         self.home.join("vault.enc")
     }
+    /// Sites agents may contact. Outside the workspace, so they can't change it.
+    pub fn sites_file(&self) -> PathBuf {
+        self.home.join("sites.toml")
+    }
     pub fn state_dir(&self) -> PathBuf {
         self.home.join("state")
     }

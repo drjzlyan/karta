@@ -21,13 +21,14 @@ pub fn register_builtin(
     sandbox: Arc<dyn Sandbox>,
     search: Arc<dyn WebSearch>,
     vision: Arc<web::Vision>,
+    policy: Arc<karta_net::policy::Policy>,
 ) {
     reg.register(Arc::new(fs::ReadFile));
     reg.register(Arc::new(fs::WriteFile));
     reg.register(Arc::new(fs::EditFile));
     reg.register(Arc::new(fs::ListDir));
     reg.register(Arc::new(shell::Shell::new(sandbox, shell::ShellOptions::default())));
-    reg.register(Arc::new(web::WebFetch::default()));
+    reg.register(Arc::new(web::WebFetch::new(policy)));
     reg.register(Arc::new(web::WebSearchTool { backend: search }));
     reg.register(Arc::new(web::LookAtImage { vision }));
     reg.register(Arc::new(web::SendMessage));
@@ -48,5 +49,6 @@ pub(crate) fn test_ctx(workspace: std::path::PathBuf) -> karta_core::ToolCtx {
         notifier: Arc::new(karta_core::notify::StderrNotifier),
         origin: None,
         notes: Default::default(),
+        seen: Default::default(),
     }
 }

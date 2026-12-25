@@ -47,6 +47,11 @@ const FLAGS: &[&str] = &[
     "--password-store=basic",
     "--use-mock-keychain",
     "--lang=en_US",
+    // Ways around the proxy: WebRTC, looking up a name, and localhost.
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", // its name in older versions
+    "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+    "--proxy-bypass-list=<-loopback>",
 ];
 
 type Reader = Box<dyn AsyncRead + Send + Unpin>;
@@ -59,7 +64,7 @@ pub struct Chrome {
 }
 
 impl Chrome {
-    pub async fn start(bin: &Path, profile: &Path) -> anyhow::Result<Self> {
+    pub async fn start(bin: &Path, profile: &Path, proxy: u16) -> anyhow::Result<Self> {
         let log = std::fs::File::create(profile.join("chrome.log"))?;
         // Chrome reads commands on fd 3 and answers on fd 4. The shell moves
         // our pipes there and is then replaced by Chrome.
@@ -67,6 +72,7 @@ impl Chrome {
             .args(["-c", r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#])
             .arg(bin)
             .args(FLAGS)
+            .arg(format!("--proxy-server=http://127.0.0.1:{proxy}"))
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg("about:blank")
             .stdin(Stdio::piped())

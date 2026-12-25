@@ -102,10 +102,12 @@ async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Ori
         .add_artifact(karta_gateway::Artifact::Path { path: dir.clone(), title: "Karta hello".into() })
         .await;
     let link = format!("{}/a/{id}/", gw.base_url());
-    let photo =
-        karta_gateway::screenshot::take(karta_gateway::screenshot::Page::File(&dir.join("index.html")))
-            .await
-            .and_then(|shot| shot.png);
+    let photo = karta_gateway::screenshot::take(
+        karta_gateway::screenshot::Page::File(&dir.join("index.html")),
+        &gw.sites,
+    )
+    .await
+    .and_then(|shot| shot.png);
     let had_photo = photo.is_some();
     notifier
         .notify(

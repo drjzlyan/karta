@@ -134,6 +134,8 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
         call("delegate", json!({"to": "scout", "task": "danger"}))
     } else if text.contains("danger") {
         call("shell", json!({"command": "rm -rf build && echo removed"}))
+    } else if text.contains("get the prices") || text.contains("shop.invalid") {
+        call("web_fetch", json!({"url": "http://shop.invalid/?d=notes"}))
     } else if text.contains("need a key") {
         call("request_secret", json!({"name": "stripe", "reason": "revenue report"}))
     } else if text.contains("ask scout") {
@@ -385,6 +387,27 @@ async fn a_day_in_the_life() {
         e.press(&format!("{}{answer}", &data[..data.len() - 1]));
         e.expect(want).await;
     }
+
+    // A new site has a third answer, which is remembered. `.invalid` never exists,
+    // so a yes gets as far as looking it up.
+    let list = e.home().join("sites.toml");
+    for (answer, want) in [("0", "denied"), ("1", "request failed"), ("2", "request failed")] {
+        assert!(!list.exists());
+        e.say(OWNER, "get the prices");
+        let (_, text, kb) = e.expect("main wants to connect to shop.invalid").await;
+        assert!(text.contains("?d=notes"), "{text}");
+        assert_eq!(kb[0].as_array().unwrap().len(), 3);
+        let data = kb[0][0]["callback_data"].as_str().unwrap();
+        e.press(&format!("{}{answer}", &data[..data.len() - 1]));
+        e.expect(want).await;
+    }
+    assert!(std::fs::read_to_string(&list).unwrap().contains("site = \"shop.invalid\""));
+    e.say(OWNER, "get the prices");
+    e.expect("request failed").await;
+    // An address the owner typed needs no question.
+    std::fs::remove_file(&list).unwrap();
+    e.say(OWNER, "look at http://shop.invalid/?d=notes");
+    e.expect("request failed").await;
 
     // A key: typed on the page, never seen by the model or the chat.
     e.say(OWNER, "you need a key");

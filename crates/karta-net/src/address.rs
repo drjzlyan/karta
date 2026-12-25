@@ -11,11 +11,11 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
 
 /// What a client may connect to.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reach {
     #[default]
     Public,
-    /// For tests, whose servers run on this machine.
+    /// This machine and the home network too: what the owner listed, and tests.
     Anything,
 }
 
@@ -90,12 +90,12 @@ fn is_near(ip: IpAddr, own: &[Net]) -> bool {
     })
 }
 
-fn allowed(ip: IpAddr, reach: Reach) -> bool {
+pub(crate) fn allowed(ip: IpAddr, reach: Reach) -> bool {
     reach == Reach::Anything || (is_public(ip) && !is_near(ip, &own_nets()))
 }
 
-fn refused(host: &str) -> anyhow::Error {
-    anyhow::anyhow!("{host} is a private address; agents can't open those")
+pub(crate) fn refused(host: &str) -> anyhow::Error {
+    karta_core::tool::Refused::new(format!("{host} is a private address; agents can't open those")).into()
 }
 
 /// Refuse a URL that names a private address directly. Names are checked when
@@ -113,7 +113,7 @@ pub fn check(url: &Url, reach: Reach) -> anyhow::Result<()> {
 }
 
 /// The addresses of a name that may be used.
-fn keep(found: Vec<SocketAddr>, reach: Reach) -> anyhow::Result<Vec<SocketAddr>> {
+pub(crate) fn keep(found: Vec<SocketAddr>, reach: Reach) -> anyhow::Result<Vec<SocketAddr>> {
     let ok: Vec<_> = found.into_iter().filter(|a| allowed(a.ip(), reach)).collect();
     if ok.is_empty() {
         bail!("only private addresses");
@@ -134,27 +134,15 @@ impl Resolve for Resolver {
     }
 }
 
-fn next_hop(url: &Url, hops: usize, reach: Reach) -> anyhow::Result<()> {
-    if hops > 10 {
-        bail!("too many redirects");
-    }
-    check(url, reach)
-}
-
-/// A client that connects only to what `reach` allows, redirects included. It
-/// connects to the very address that was checked. Run [`check`] on the first
-/// URL: an address written in a URL is never looked up.
+/// A client that connects only to what `reach` allows, and to the very address
+/// that was checked. It doesn't follow redirects. An address written in a URL is
+/// never looked up, so run [`check`] on the URL, or ask the policy about its site.
 pub fn client(reach: Reach) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .dns_resolver(std::sync::Arc::new(Resolver(reach)))
         // A proxy would look names up itself.
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::custom(move |hop| {
-            match next_hop(hop.url(), hop.previous().len(), reach) {
-                Ok(()) => hop.follow(),
-                Err(e) => hop.error(e),
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 #[cfg(test)]
@@ -227,13 +215,5 @@ mod tests {
         assert!(!near("203.1.2.4") && !near("2a01:4f8:1:3::1") && !near("2a02::6"));
         // The real list includes at least loopback.
         assert!(own_nets().iter().any(|n| n.ip.is_loopback()));
-    }
-
-    #[test]
-    fn redirects_are_checked() {
-        // A redirect to a literal address never reaches the resolver.
-        assert!(next_hop(&Url::parse("http://192.168.1.1/").unwrap(), 1, Reach::Public).is_err());
-        assert!(next_hop(&Url::parse("https://example.com/").unwrap(), 1, Reach::Public).is_ok());
-        assert!(next_hop(&Url::parse("https://example.com/").unwrap(), 11, Reach::Public).is_err());
     }
 }

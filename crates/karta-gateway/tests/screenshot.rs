@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use karta_gateway::screenshot::{Page, take, take_logged};
 use karta_gateway::web::page_policy;
+use karta_net::policy::{Site, Sites};
 
 fn no_chrome() -> bool {
     let missing = karta_tools::find_browser().is_none();
@@ -99,7 +100,7 @@ async fn a_file_cannot_send_anything_out() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("my report.html");
     std::fs::write(&file, leaky(&evil, udp)).unwrap();
-    let shot = take(Page::File(&file)).await.unwrap();
+    let shot = take(Page::File(&file), &Default::default()).await.unwrap();
     assert!(shot.png.unwrap().starts_with(b"\x89PNG"));
     assert_eq!((evil.requests(), packets.load(Ordering::SeqCst)), (vec![], 0));
     assert_eq!(shot.blocked, vec![evil.host()]);
@@ -117,7 +118,7 @@ async fn a_form_cannot_send_anything_out() {
         r#"<form action="http://EVIL/form" id=f></form><script>setTimeout(() => f.submit(), 500)</script>"#;
     std::fs::write(&file, page.replace("EVIL", &evil.host())).unwrap();
     // Chrome sometimes takes no picture of a page that leaves by itself.
-    assert_eq!(take(Page::File(&file)).await.unwrap().blocked, vec![evil.host()]);
+    assert_eq!(take(Page::File(&file), &Default::default()).await.unwrap().blocked, vec![evil.host()]);
     assert_eq!(evil.requests(), Vec::<String>::new());
 }
 
@@ -129,7 +130,7 @@ async fn an_app_cannot_send_anything_out() {
     let evil = Server::start(String::new());
     let (udp, packets) = udp_watcher();
     let app = Server::start(leaky(&evil, udp));
-    let shot = take(Page::Port(app.port)).await.unwrap();
+    let shot = take(Page::Port(app.port), &Default::default()).await.unwrap();
     assert!(shot.png.unwrap().starts_with(b"\x89PNG"));
     assert!(app.requests().iter().any(|r| r.starts_with("GET / ")));
     assert_eq!((evil.requests(), packets.load(Ordering::SeqCst)), (vec![], 0));
@@ -157,7 +158,7 @@ async fn a_page_loads_its_own_files_but_not_hidden_ones() {
         for (const p of [".env", "../outside.txt", "..%2foutside.txt", "link.txt", "env.txt"]) fetch(p)</script><h1>Hi</h1>"#,
     )
     .unwrap();
-    let (shot, served) = take_logged(Page::File(&index)).await.unwrap();
+    let (shot, served) = take_logged(Page::File(&index), &Default::default()).await.unwrap();
     for wanted in ["200 /index.html", "200 /my pic.svg", "200 /style.css"] {
         assert!(served.iter().any(|l| l == wanted), "{wanted}: {served:?}");
     }
@@ -170,7 +171,34 @@ async fn a_page_loads_its_own_files_but_not_hidden_ones() {
 
 /// How the gateway sends pages to the owner's browser.
 fn with_policy(page: String) -> Server {
-    Server::with_header(page, format!("Content-Security-Policy: {}\r\n", page_policy("http://box.test")))
+    Server::with_header(
+        page,
+        format!("Content-Security-Policy: {}\r\n", page_policy("http://box.test", &Sites::default())),
+    )
+}
+
+#[tokio::test]
+async fn approved_sites_load() {
+    if no_chrome() {
+        return;
+    }
+    let (font, evil) = (Server::start(String::new()), Server::start(String::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let list = dir.path().join("sites.toml");
+    // Both are on this machine, so they can only be listed as local.
+    std::fs::write(&list, format!("local = [\"{}\"]", font.host())).unwrap();
+    let sites = Sites::open(&list);
+    let page =
+        format!(r#"<img src="http://{}/ok"><img src="http://{}/no"><h1>Hi</h1>"#, font.host(), evil.host());
+    let policy = format!("Content-Security-Policy: {}\r\n", page_policy("http://box.test", &sites));
+    let app = Server::with_header(page.clone(), policy);
+    take(Page::Port(app.port), &sites).await.unwrap();
+    assert_eq!((font.requests().len(), evil.requests().len()), (1, 0), "the page policy");
+    let shot = take(Page::Port(Server::start(page).port), &sites).await.unwrap();
+    assert_eq!((font.requests().len(), evil.requests().len()), (2, 0), "the proxy");
+    assert_eq!(shot.blocked, vec![evil.host()]);
+    sites.approve(&Site::parse("fonts.example", 443).unwrap(), "a").unwrap();
+    assert!(page_policy("http://box.test", &sites).contains(" https://fonts.example "));
 }
 
 #[tokio::test]
@@ -182,7 +210,7 @@ async fn an_app_still_works_under_the_page_policy() {
         r#"<script>fetch("/api"); new WebSocket("ws://" + location.host + "/live")</script><script src="/app.js"></script>"#
             .into(),
     );
-    take(Page::Port(app.port)).await.unwrap();
+    take(Page::Port(app.port), &Default::default()).await.unwrap();
     for wanted in ["GET /api", "GET /live", "GET /app.js"] {
         assert!(app.requests().iter().any(|r| r.starts_with(wanted)), "{wanted}: {:?}", app.requests());
     }
@@ -195,7 +223,7 @@ async fn the_page_policy_alone_stops_requests() {
     }
     let evil = Server::start(String::new());
     let app = with_policy(leaky(&evil, 9));
-    let shot = take(Page::Port(app.port)).await.unwrap();
+    let shot = take(Page::Port(app.port), &Default::default()).await.unwrap();
     // Nothing even got as far as our refusing proxy.
     assert_eq!((shot.blocked, evil.requests()), (vec![], vec![]));
 }
@@ -211,7 +239,7 @@ async fn blocked_sites_are_named_even_without_a_picture() {
     }
     let evil = Server::start(String::new());
     let app = Server::start(redirect(&format!("http://{}/", evil.host())));
-    let shot = take(Page::Port(app.port)).await.unwrap();
+    let shot = take(Page::Port(app.port), &Default::default()).await.unwrap();
     assert_eq!((shot.blocked, evil.requests()), (vec![evil.host()], vec![]));
 }
 
@@ -223,7 +251,7 @@ async fn an_app_may_call_itself_localhost() {
     // The server can't know its port beforehand, so the page sends itself there.
     let page = r#"<script>if (location.hostname != "localhost") location.hostname = "localhost"</script><h1>Hi</h1>"#;
     let app = Server::start(page.into());
-    let shot = take(Page::Port(app.port)).await.unwrap();
+    let shot = take(Page::Port(app.port), &Default::default()).await.unwrap();
     assert_eq!(shot.blocked, Vec::<String>::new());
     assert!(shot.png.is_some());
     assert_eq!(app.requests().iter().filter(|r| r.starts_with("GET / ")).count(), 2);
@@ -237,6 +265,6 @@ async fn a_page_may_have_a_hidden_name_itself() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(".draft.html");
     std::fs::write(&file, "<h1>Hi</h1>").unwrap();
-    let (shot, served) = take_logged(Page::File(&file)).await.unwrap();
+    let (shot, served) = take_logged(Page::File(&file), &Default::default()).await.unwrap();
     assert!(shot.png.is_some() && served.contains(&"200 /.draft.html".into()), "{served:?}");
 }

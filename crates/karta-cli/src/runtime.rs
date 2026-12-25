@@ -16,6 +16,7 @@ use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
 use karta_memory::{BuiltIn, Memory};
+use karta_net::policy::{Policy, Sites};
 use karta_providers::Backend;
 use karta_scheduler::Scheduler;
 use karta_skills::SkillStore;
@@ -104,8 +105,11 @@ impl Runtime {
         std::fs::create_dir_all(&skills_dir)?;
         let state = paths.state_dir();
 
+        let sites = Sites::open(paths.sites_file());
+        let policy = Policy::new(sites.clone());
         let previews = PreviewManager::new(config.gateway.clone(), projects.clone());
-        let gateway = Gateway::new(config.gateway.clone(), vault.clone(), previews, state.clone());
+        let ports = previews.ports.clone();
+        let gateway = Gateway::new(config.gateway.clone(), vault.clone(), previews, state.clone(), sites);
 
         let sandbox = karta_tools::detect_sandbox(&state, std::slice::from_ref(&skills_dir));
         let vision = Arc::new(Vision { provider: provider.clone(), model: config.models.resolve("vision") });
@@ -142,12 +146,12 @@ impl Runtime {
             let memory = memory.clone();
             tokio::spawn(async move { memory.fill_in().await });
         }
-        let browsers = Browsers::new(state.join("browser"));
+        let browsers = Browsers::new(state.join("browser"), policy.clone(), ports);
         let scheduler = Scheduler::open(state.join("schedule.json"));
         let directory = AgentDirectory::new();
 
         let mut tools = ToolRegistry::new();
-        karta_tools::register_builtin(&mut tools, sandbox.clone(), provider.clone(), vision.clone());
+        karta_tools::register_builtin(&mut tools, sandbox.clone(), provider.clone(), vision.clone(), policy);
         karta_gateway::tools::register(&mut tools, gateway.clone(), sandbox.clone());
         karta_skills::register(&mut tools, skills.clone());
         karta_mcp::register(&mut tools, mcp.clone());
@@ -191,6 +195,7 @@ impl Runtime {
             notifier,
             origin: None,
             notes: Default::default(),
+            seen: Default::default(),
         };
         let spec = AgentSpec {
             name: def.file.name.clone(),

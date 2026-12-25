@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use karta_channels::Owners;
 use karta_core::SecretStore;
 use karta_core::config::{KartaConfig, KartaPaths, load_agents};
-use karta_core::guard::{Action, ApprovalBroker, ApprovalGuard, Approver};
+use karta_core::guard::{Action, Answer, ApprovalBroker, ApprovalGuard, Approver};
 use karta_vault::{FileVault, KeySource};
 use secrecy::SecretString;
 
@@ -356,17 +356,28 @@ impl Approver for TerminalApprover {
         let (broker, id, prompt) = (
             self.broker.clone(),
             id.to_string(),
-            format!(
-                "\n🔐 {} wants to run {}:\n   {}\nAllow? [y/N] ",
-                action.agent, action.tool, action.summary
-            ),
+            if action.offer_always {
+                format!(
+                    "\n🌐 {} wants to {}\nAllow? [y = once, a = always, N] ",
+                    action.agent, action.summary
+                )
+            } else {
+                format!(
+                    "\n🔐 {} wants to run {}:\n   {}\nAllow? [y/N] ",
+                    action.agent, action.tool, action.summary
+                )
+            },
         );
         tokio::task::spawn_blocking(move || {
             eprint!("{prompt}");
             let _ = std::io::stderr().flush();
             let mut ans = String::new();
             let _ = std::io::stdin().lock().read_line(&mut ans);
-            let yes = matches!(ans.trim(), "y" | "Y" | "yes");
+            let yes = match ans.trim() {
+                "y" | "Y" | "yes" => Answer::Once,
+                "a" | "A" | "always" => Answer::Always,
+                _ => Answer::No,
+            };
             tokio::runtime::Handle::current().block_on(broker.resolve(&id, yes));
         });
         Ok(())
@@ -420,6 +431,7 @@ async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
             println!("(cleared)");
             continue;
         }
+        agent.owner_typed(&origin, text);
         match agent.handle(&origin, text).await {
             Ok(r) => println!("\n{r}"),
             Err(e) => println!("\n⚠️ {e:#}"),

@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 karta-core.workspace = true
+karta-net.workspace = true
 karta-tools.workspace = true
 karta-tailscale.workspace = true
 anyhow.workspace = true
