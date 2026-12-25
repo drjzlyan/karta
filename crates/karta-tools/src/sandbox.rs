@@ -76,6 +76,29 @@ impl Sandbox for Unconfined {
     }
 }
 
+/// What a sandboxed command can reach.
+#[derive(Debug, Clone, Default)]
+pub enum Network {
+    /// Everything this machine can reach.
+    #[default]
+    Shared,
+    /// Only Karta, through `out.sock` in `sockets`.
+    Private {
+        /// The `karta` binary, which runs as the relay inside the sandbox.
+        relay: PathBuf,
+        /// A directory for this command alone: Karta listens on `out.sock`, the relay on `in.sock`.
+        /// The command can replace `in.sock`, also with a link to another socket on this
+        /// machine, so Karta must not simply connect to that path.
+        sockets: PathBuf,
+        /// The port of a server in the command that Karta may reach through `in.sock`.
+        inbound: Option<u16>,
+    },
+}
+
+const RELAY: &str = "/run/karta/relay";
+/// Where `sockets` is inside the sandbox.
+pub const SOCKETS: &str = "/run/karta/sockets";
+
 #[derive(Debug, Clone, Default)]
 pub struct Bubblewrap {
     pub bwrap: PathBuf,
@@ -85,15 +108,17 @@ pub struct Bubblewrap {
     pub seccomp: Option<PathBuf>,
     /// `--disable-userns` (bwrap 0.8+): no nested user namespaces.
     pub disable_userns: bool,
+    pub network: Network,
 }
 
 impl Bubblewrap {
     /// The bwrap arguments, separate so they can be tested on any OS.
     pub fn args(&self, workspace: &Path, cwd: &Path) -> Vec<String> {
-        let mut a: Vec<String> =
-            ["--die-with-parent", "--new-session", "--unshare-all", "--share-net", "--cap-drop", "ALL"]
-                .map(String::from)
-                .to_vec();
+        let mut a = ["--die-with-parent", "--new-session", "--unshare-all"].map(String::from).to_vec();
+        if matches!(self.network, Network::Shared) {
+            a.push("--share-net".into());
+        }
+        a.extend(["--cap-drop", "ALL"].map(String::from));
         if self.disable_userns {
             a.extend(["--unshare-user".into(), "--disable-userns".into()]);
         }
@@ -127,6 +152,16 @@ impl Bubblewrap {
         let ws = workspace.display().to_string();
         a.extend(["--bind".into(), ws.clone(), ws.clone()]);
         a.extend(["--setenv".into(), "HOME".into(), ws]);
+        if let Network::Private { relay, sockets, .. } = &self.network {
+            a.extend(["--ro-bind".into(), relay.display().to_string(), RELAY.into()]);
+            a.extend(["--bind".into(), sockets.display().to_string(), SOCKETS.into()]);
+            let proxy = format!("http://127.0.0.1:{}", karta_net::relay::PORT);
+            for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+                a.extend(["--setenv".into(), name.into(), proxy.clone()]);
+            }
+            a.extend(["--setenv", "NODE_USE_ENV_PROXY", "1"].map(String::from));
+            a.extend(["--setenv", "NO_PROXY", "localhost,127.0.0.1"].map(String::from));
+        }
         a.extend(["--chdir".into(), cwd.display().to_string()]);
         a
     }
@@ -134,9 +169,16 @@ impl Bubblewrap {
     /// Program and arguments that run `argv` inside the sandbox.
     fn argv(&self, workspace: &Path, cwd: &Path, argv: &[&str]) -> (PathBuf, Vec<String>) {
         let mut inner = self.args(workspace, cwd);
-        let Some(filter) = &self.seccomp else {
+        inner.push("--".into());
+        if let Network::Private { inbound, .. } = &self.network {
+            inner.extend([RELAY, "sandbox-relay"].map(String::from));
+            if let Some(port) = inbound {
+                inner.extend(["--inbound".into(), port.to_string()]);
+            }
             inner.push("--".into());
-            inner.extend(argv.iter().map(|s| s.to_string()));
+        }
+        inner.extend(argv.iter().map(|s| s.to_string()));
+        let Some(filter) = &self.seccomp else {
             return (self.bwrap.clone(), inner);
         };
         // bwrap reads the filter from an inherited fd; a tiny shell opens it.
@@ -149,8 +191,6 @@ impl Bubblewrap {
             "9".into(),
         ];
         full.append(&mut inner);
-        full.push("--".into());
-        full.extend(argv.iter().map(|s| s.to_string()));
         ("/bin/sh".into(), full)
     }
 
@@ -200,7 +240,13 @@ pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf]) -> Arc<dyn Sandbo
                 None
             }
         };
-        let full = Bubblewrap { bwrap, read_only: read_only.to_vec(), seccomp, disable_userns: true };
+        let full = Bubblewrap {
+            bwrap,
+            read_only: read_only.to_vec(),
+            seccomp,
+            disable_userns: true,
+            network: Network::Shared,
+        };
         let candidates = [
             full.clone(),
             Bubblewrap { disable_userns: false, ..full.clone() },
@@ -247,6 +293,7 @@ mod tests {
             read_only: vec!["/w/skills".into()],
             seccomp: Some("/s/f.bpf".into()),
             disable_userns: true,
+            ..Default::default()
         };
         let a = b.args(Path::new("/w/projects"), Path::new("/w/projects/p")).join(" ");
         assert_eq!(a.matches("--bind ").count(), 1);
@@ -257,6 +304,26 @@ mod tests {
         assert_eq!(prog, Path::new("/bin/sh"));
         assert_eq!(argv[2], "/s/f.bpf");
         assert_eq!(argv.last().unwrap(), "/bin/true");
+    }
+
+    #[test]
+    fn a_private_network_starts_the_relay() {
+        let b = Bubblewrap {
+            bwrap: "/usr/bin/bwrap".into(),
+            network: Network::Private {
+                relay: "/opt/karta".into(),
+                sockets: "/s/run1".into(),
+                inbound: Some(5173),
+            },
+            ..Default::default()
+        };
+        let (_, argv) = b.argv(Path::new("/w"), Path::new("/w"), &["/bin/true"]);
+        let a = argv.join(" ");
+        assert!(!a.contains("--share-net"));
+        assert!(a.contains("--ro-bind /opt/karta /run/karta/relay"));
+        assert!(a.contains("--bind /s/run1 /run/karta/sockets"));
+        assert!(a.contains("--setenv HTTPS_PROXY http://127.0.0.1:61080"));
+        assert!(a.ends_with("-- /run/karta/relay sandbox-relay --inbound 5173 -- /bin/true"));
     }
 
     /// Runs only where bubblewrap works (the Linux CI container, your server).

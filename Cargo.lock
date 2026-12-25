@@ -1844,6 +1844,7 @@ dependencies = [
  "karta-gateway",
  "karta-mcp",
  "karta-memory",
+ "karta-net",
  "karta-onboard",
  "karta-providers",
  "karta-scheduler",
@@ -1973,6 +1974,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "karta-net"
+version = "0.1.0-rc.7"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "karta-onboard"
 version = "0.1.0-rc.7"
 dependencies = [
@@ -2073,6 +2084,7 @@ dependencies = [
  "base64 0.22.1",
  "html2text",
  "karta-core",
+ "karta-net",
  "libc",
  "regex",
  "reqwest 0.12.28",

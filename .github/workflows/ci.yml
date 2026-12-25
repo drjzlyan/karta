@@ -40,3 +40,10 @@ jobs:
           sudo apparmor_parser -r /etc/apparmor.d/karta-bwrap
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns
       - run: cargo test --locked --workspace --no-fail-fast
+      - name: The private network works inside the service
+        run: |
+          bin=$(cargo test --locked -p karta-cli --test private_network --no-run --message-format=json \
+            | jq -r 'select(.executable and .target.name == "private_network") | .executable')
+          # The same restrictions `karta onboard` gives the service.
+          sudo systemd-run --wait --pipe --collect -p User="$USER" -p NoNewPrivileges=yes \
+            -p ProtectSystem=strict -p PrivateTmp=yes -p UMask=0077 -E KARTA_REQUIRE_SANDBOX=1 "$bin"
