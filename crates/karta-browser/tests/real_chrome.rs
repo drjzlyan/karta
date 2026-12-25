@@ -111,6 +111,7 @@ async fn fills_forms_and_asks_before_risky_clicks() {
         secrets: Arc::new(Vault),
         notifier: Arc::new(karta_core::notify::StderrNotifier),
         origin: None,
+        notes: Default::default(),
     };
     let b = Browsers::new(dir.path().join("profiles"));
     let mut reg = ToolRegistry::new();

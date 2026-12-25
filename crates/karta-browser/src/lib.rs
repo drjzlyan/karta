@@ -165,7 +165,7 @@ impl Session {
         }
     }
 
-    async fn snapshot(&self) -> anyhow::Result<String> {
+    async fn snapshot(&self, ctx: &ToolCtx) -> anyhow::Result<String> {
         let raw = self.js(&format!("__karta.snapshot({MAX_TEXT})")).await?;
         let v: Value = serde_json::from_str(raw.as_str().context("the page did not answer")?)?;
         let url = v["url"].as_str().unwrap_or_default();
@@ -183,9 +183,8 @@ impl Session {
         s.push_str(&format!("\n\nControls (seen {}% of the page):\n{}", v["scroll"], lines("items")));
         let dialogs = lines("dialogs");
         if !dialogs.is_empty() {
-            s.push_str(&format!(
-                "\n\nThe page showed a dialog:\n{dialogs}\n(To answer OK, repeat the click with accept_dialog=true.)"
-            ));
+            s.push_str(&format!("\n\nThe page showed a dialog:\n{dialogs}"));
+            ctx.note("to answer OK to the dialog, repeat the click with accept_dialog=true");
         }
         Ok(format!("{url}\n{s}"))
     }
@@ -275,7 +274,7 @@ impl Tool for Open {
         s.used = Instant::now();
         s.page.goto(url).await.with_context(|| format!("opening {url}"))?;
         s.settle().await;
-        s.snapshot().await
+        s.snapshot(ctx).await
     }
 }
 
@@ -294,7 +293,7 @@ impl Tool for Snapshot {
         let mut slot = slot.lock().await;
         let s = slot.as_mut().context(NOT_OPEN)?;
         s.used = Instant::now();
-        s.snapshot().await
+        s.snapshot(ctx).await
     }
 }
 
@@ -417,7 +416,7 @@ impl Tool for Act {
             _ => bail!("unknown action `{action}`"),
         }
         s.settle().await;
-        s.snapshot().await
+        s.snapshot(ctx).await
     }
 }
 

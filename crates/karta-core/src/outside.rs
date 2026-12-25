@@ -11,6 +11,28 @@ pub fn mark(tool: &str, text: &str) -> String {
     format!("<<outside {id} from {tool}>>\n{text}\n<<end outside {id}>>")
 }
 
+/// Cut `text`, and close the marks whose end was cut off.
+pub fn truncate(text: &str, max: usize) -> String {
+    let mut out = crate::agent::truncate(text, max);
+    if text.len() <= max {
+        return out;
+    }
+    let ids: Vec<String> = out
+        .split("<<outside ")
+        .skip(1)
+        .filter_map(|rest| rest.get(..12))
+        .filter(|id| id.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(String::from)
+        .collect();
+    for id in ids {
+        let end = format!("<<end outside {id}>>");
+        if !out.contains(&end) {
+            out.push_str(&format!("\n{end}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24,5 +46,18 @@ mod tests {
         assert!(a.ends_with(&format!("\n<<end outside {id}>>")));
         assert_eq!(a.matches(id).count(), 2);
         assert_ne!(mark("x", "t"), mark("x", "t"));
+    }
+
+    #[test]
+    fn cutting_keeps_the_end() {
+        let a = mark("web_fetch", &"x".repeat(100));
+        let end = a.lines().last().unwrap();
+        let cut = truncate(&a, 60);
+        assert!(cut.contains("[truncated") && cut.ends_with(end), "{cut}");
+        assert_eq!(truncate(&a, 10_000), a);
+        assert_eq!(truncate("plain text", 5), crate::agent::truncate("plain text", 5));
+        // Closed ones aren't closed again.
+        let two = format!("{a}\n{}", "y".repeat(100));
+        assert_eq!(truncate(&two, a.len() + 20).matches(end).count(), 1);
     }
 }

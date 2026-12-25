@@ -47,5 +47,6 @@ pub(crate) fn test_ctx(workspace: std::path::PathBuf) -> karta_core::ToolCtx {
         secrets: Arc::new(shell::tests::Vault),
         notifier: Arc::new(karta_core::notify::StderrNotifier),
         origin: None,
+        notes: Default::default(),
     }
 }

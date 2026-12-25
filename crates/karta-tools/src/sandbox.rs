@@ -160,7 +160,7 @@ impl Bubblewrap {
                 a.extend(["--setenv".into(), name.into(), proxy.clone()]);
             }
             a.extend(["--setenv", "NODE_USE_ENV_PROXY", "1"].map(String::from));
-            a.extend(["--setenv", "NO_PROXY", "localhost,127.0.0.1"].map(String::from));
+            a.extend(["--setenv", "NO_PROXY", "localhost,127.0.0.1,::1"].map(String::from));
         }
         a.extend(["--chdir".into(), cwd.display().to_string()]);
         a

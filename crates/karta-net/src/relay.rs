@@ -29,9 +29,13 @@ pub struct Inbound {
 
 /// Start `argv`, relay its connections while it runs, and return its exit code.
 pub async fn run(out: &Path, inbound: Option<Inbound>, argv: &[OsString]) -> anyhow::Result<i32> {
+    run_on(PORT, out, inbound, argv).await
+}
+
+async fn run_on(port: u16, out: &Path, inbound: Option<Inbound>, argv: &[OsString]) -> anyhow::Result<i32> {
     let (program, args) = argv.split_first().context("no command to run")?;
     // Listen before the command starts, so its first request can't come too early.
-    let l = TcpListener::bind(("127.0.0.1", PORT)).await.context("listening for the command")?;
+    let l = TcpListener::bind(("127.0.0.1", port)).await.context("listening for the command")?;
     let outbound = forward_tcp_to_unix(l, out.to_path_buf());
     let inbound = match inbound {
         Some(i) => {
@@ -110,9 +114,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.sock");
         let argv = ["/bin/sh", "-c", "exit 7"].map(OsString::from);
-        assert_eq!(run(&out, None, &argv).await.unwrap(), 7);
+        assert_eq!(run_on(0, &out, None, &argv).await.unwrap(), 7);
         let argv = ["/bin/sh", "-c", "kill -TERM $$"].map(OsString::from);
-        assert_eq!(run(&out, None, &argv).await.unwrap(), 128 + 15);
+        assert_eq!(run_on(0, &out, None, &argv).await.unwrap(), 128 + 15);
     }
 
     #[tokio::test]

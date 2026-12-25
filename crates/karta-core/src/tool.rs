@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -26,7 +26,21 @@ pub struct ToolCtx {
     pub notifier: Arc<dyn Notifier>,
     /// Set by the agent for each turn.
     pub origin: Option<Origin>,
+    /// See [`ToolCtx::note`]. New for each call.
+    pub notes: Arc<Mutex<Vec<String>>>,
 }
+
+/// The guard said no. The agent passes this on as Karta's own words.
+#[derive(Debug)]
+pub struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "action not allowed: {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 impl ToolCtx {
     /// The turn's origin, or an error for tools that need a chat to reply into.
@@ -40,8 +54,14 @@ impl ToolCtx {
             Action { agent: self.agent.clone(), tool: tool.to_string(), summary: summary.into(), risk };
         match self.guard.check(&action).await {
             Decision::Allow => Ok(()),
-            Decision::Deny(why) => anyhow::bail!("action not allowed: {why}"),
+            Decision::Deny(why) => Err(Refused(why).into()),
         }
+    }
+
+    /// Tell the model something from Karta itself, like how to read on. It goes
+    /// after the tool's output, outside the marks, so never put outside text in it.
+    pub fn note(&self, text: impl Into<String>) {
+        self.notes.lock().expect("not poisoned").push(text.into());
     }
 }
 

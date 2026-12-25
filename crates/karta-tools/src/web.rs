@@ -60,7 +60,7 @@ impl Tool for WebFetch {
         }
     }
 
-    async fn call(&self, _ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let url = arg_str(&args, "url")?;
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             bail!("only http(s) URLs can be fetched");
@@ -100,12 +100,10 @@ impl Tool for WebFetch {
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let page: String = text.chars().skip(offset).take(12_000).collect();
         let end = offset + page.chars().count();
-        let more = if end < total {
-            format!("\n…[{} more characters; continue with offset={end}]", total - end)
-        } else {
-            String::new()
-        };
-        Ok(format!("{url}\nHTTP {status}\n{page}{more}"))
+        if end < total {
+            ctx.note(format!("{} more characters; continue with offset={end}", total - end));
+        }
+        Ok(format!("{url}\nHTTP {status}\n{page}"))
     }
 }
 
@@ -261,7 +259,8 @@ mod tests {
         let t = WebFetch::new(Reach::Anything);
         let url = format!("{}/p", server.uri());
         let out = t.call(&ctx, json!({"url": url})).await.unwrap();
-        assert!(out.contains("Title") && out.contains("offset=12000") && !out.contains("evil()"), "{out}");
+        assert!(out.contains("Title") && !out.contains("evil()"), "{out}");
+        assert!(ctx.notes.lock().unwrap()[0].ends_with("continue with offset=12000"));
         assert!(t.call(&ctx, json!({"url": "file:///etc/passwd"})).await.is_err());
     }
 
