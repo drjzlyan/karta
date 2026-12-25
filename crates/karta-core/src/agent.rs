@@ -13,6 +13,7 @@ use crate::hooks::{JsonLog, MemoryHook, PromptSection, Said};
 use crate::llm::{ChatRequest, Message, Provider, Role};
 use crate::notify::Origin;
 use crate::secret::redact;
+use crate::seen::Seen;
 use crate::tool::{Output, Refused, ToolCtx, ToolRegistry};
 
 /// Max bytes of a single tool result fed back to the model.
@@ -181,8 +182,12 @@ impl Agent {
         p
     }
 
-    async fn conversation(&self, key: &str) -> Conversation {
-        self.conversations.lock().await.entry(key.to_string()).or_default().clone()
+    /// The history of a conversation and what was seen in it. A reset replaces
+    /// both at once, so a turn never has one without the other.
+    async fn conversation(&self, key: &str) -> (Conversation, Arc<Seen>) {
+        let mut all = self.conversations.lock().await;
+        let history = all.entry(key.to_string()).or_default().clone();
+        (history, self.ctx.seen.held(key))
     }
 
     /// Scrub any known secret value out of text bound for a human or a log.
@@ -192,8 +197,11 @@ impl Agent {
 
     /// Forget a conversation's history (long-term memories stay).
     pub async fn reset(&self, origin: &Origin) {
-        self.conversations.lock().await.insert(origin.key(), Arc::new(Mutex::new(Some(Vec::new()))));
-        self.ctx.seen.forget(&origin.key());
+        {
+            let mut all = self.conversations.lock().await;
+            all.insert(origin.key(), Arc::new(Mutex::new(Some(Vec::new()))));
+            self.ctx.seen.forget(&origin.key());
+        }
         if let Some(m) = &self.memory {
             m.cleared(&self.spec.name, &origin.key()).await;
         }
@@ -225,7 +233,7 @@ impl Agent {
     pub async fn handle(&self, origin: &Origin, msg: Incoming) -> anyhow::Result<String> {
         let started = Instant::now();
         let key = origin.key();
-        let conv = self.conversation(&key).await;
+        let (conv, seen) = self.conversation(&key).await;
         let mut slot = conv.lock().await;
         if slot.is_none() {
             *slot = Some(match &self.memory {
@@ -235,11 +243,11 @@ impl Agent {
             if let Some(m) = &self.memory
                 && let Some(from) = m.outside(&self.spec.name, &key).await
             {
-                self.ctx.seen.mark_outside(&key, &from);
+                seen.mark_outside(&key, &from);
             }
         }
         if let Some(from) = &msg.outside {
-            self.ctx.seen.mark_outside(&key, from);
+            seen.mark_outside(&key, from);
         }
         let history = slot.as_mut().expect("loaded above");
 
@@ -252,9 +260,9 @@ impl Agent {
             Some(m) => {
                 let c = m.context(&self.spec.name, &text).await;
                 if let Some(from) = &c.outside {
-                    self.ctx.seen.mark_outside(&key, from);
+                    seen.mark_outside(&key, from);
                 }
-                let outside = self.ctx.seen.outside(&key);
+                let outside = seen.outside(&key);
                 let said = Said {
                     role: Role::User,
                     text: &text,
@@ -270,7 +278,7 @@ impl Agent {
         history.push(Message::user(text));
 
         let mut stats = TurnStats::default();
-        let result = self.run_turn(origin, history, &memory, &mut stats).await;
+        let result = self.run_turn(origin, seen.clone(), history, &memory, &mut stats).await;
         let reply = match &result {
             Ok(r) => r.clone(),
             // Keep the history well-formed (user → assistant) for the next turn.
@@ -280,7 +288,7 @@ impl Agent {
             history.push(Message::assistant(reply.clone()));
         }
         if let Some(m) = &self.memory {
-            let outside = self.ctx.seen.outside(&key);
+            let outside = seen.outside(&key);
             let said = Said { role: Role::Assistant, text: &reply, typed: None, outside: outside.as_deref() };
             m.record(&self.spec.name, &key, said).await;
         }
@@ -300,11 +308,12 @@ impl Agent {
     async fn run_turn(
         &self,
         origin: &Origin,
+        seen: Arc<Seen>,
         history: &mut Vec<Message>,
         memory: &str,
         stats: &mut TurnStats,
     ) -> anyhow::Result<String> {
-        let ctx = ToolCtx { origin: Some(origin.clone()), ..self.ctx.clone() };
+        let ctx = ToolCtx { origin: Some(origin.clone()), seen, ..self.ctx.clone() };
         let tools = self.tools.specs();
         let system = Message::system(self.system_prompt(origin, memory));
         for step in 0..self.spec.max_steps {
@@ -938,6 +947,47 @@ mod tests {
         let turn = agent.handle(&o, Incoming::typed("go"));
         assert!(tokio::time::timeout(std::time::Duration::from_millis(200), turn).await.is_err());
         assert_eq!(agent.outside(&o).as_deref(), Some("page"));
+    }
+
+    /// Reads a page, waits for the test, and then looks at the mark.
+    struct Waits(tokio::sync::Notify, tokio::sync::Notify, StdMutex<Option<String>>);
+    #[async_trait]
+    impl Tool for Waits {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "waits".into(), description: String::new(), parameters: Value::Null }
+        }
+        fn output(&self) -> Output {
+            Output::Own
+        }
+        async fn call(&self, ctx: &ToolCtx, _: Value) -> anyhow::Result<String> {
+            self.0.notify_one();
+            self.1.notified().await;
+            *self.2.lock().unwrap() = ctx.outside();
+            Ok("ok".into())
+        }
+    }
+
+    /// Scheduled work runs in the owner's chat, and `/reset` doesn't stop it.
+    #[tokio::test]
+    async fn a_reset_does_not_clean_a_turn_that_is_still_running() {
+        let m = Arc::new(Notebook::default());
+        let waits = Arc::new(Waits(Default::default(), Default::default(), Default::default()));
+        let say = Message::assistant;
+        let replies = vec![uses("page", json!({})), uses("waits", json!({})), say("1"), say("2")];
+        let agent = with_memory("a", replies, m.clone(), vec![waits.clone()]);
+        let o = Origin::new("t", "a", "1");
+        let reset = async {
+            waits.0.notified().await;
+            agent.reset(&o).await;
+            waits.1.notify_one();
+        };
+        let (reply, ()) = tokio::join!(agent.handle(&o, Incoming::automatic("go")), reset);
+        reply.unwrap();
+        assert_eq!(waits.2.lock().unwrap().as_deref(), Some("page"));
+        assert_eq!(m.said.lock().unwrap()[1].2.as_deref(), Some("page"));
+        // The new conversation is clean.
+        agent.handle(&o, Incoming::typed("hi")).await.unwrap();
+        assert_eq!(m.said.lock().unwrap()[2].2, None);
     }
 
     #[tokio::test]

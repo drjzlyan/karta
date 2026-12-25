@@ -229,23 +229,16 @@ fn backup(path: &Path, version: usize) -> std::path::PathBuf {
     path.with_extension(format!("v{version}.db"))
 }
 
-fn remove_old_copies(path: &Path) {
-    for v in 0..MIGRATIONS.len() {
-        let copy = backup(path, v);
-        let age = std::fs::metadata(&copy).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-        if age.is_some_and(|a| a > KEEP_COPY) {
-            let _ = std::fs::remove_file(copy);
-        }
-    }
-}
-
-/// Did the owner say `quote` in one of the messages they typed? Spaces, line
-/// breaks and capitals don't matter.
+/// Did the owner say `quote` in one of the messages they typed? Only letters
+/// and digits count: phones type `’` where a model writes `'`.
 pub fn find_quote<'a>(quote: &str, typed: impl IntoIterator<Item = &'a str>) -> bool {
-    let plain = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let plain = |s: &str| {
+        let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        words.collect::<Vec<_>>().join(" ").to_lowercase()
+    };
     let quote = plain(quote);
     // Short answers count only as a whole: "in Berlin", but not any "in".
-    let enough = quote.chars().count() >= 10;
+    let enough = quote.len() >= 10;
     !quote.is_empty()
         && typed.into_iter().map(plain).any(|t| t == quote || enough && t.contains(quote.as_str()))
 }
@@ -260,8 +253,21 @@ impl Store {
         let existed = db.table_exists(None, "facts")?;
         db.execute_batch(SCHEMA)?;
         migrate(&mut db, path, existed)?;
-        remove_old_copies(path);
-        Ok(Self { db })
+        let store = Self { db };
+        store.remove_old_copies();
+        Ok(store)
+    }
+
+    /// Copies made before upgrades, once they are old.
+    pub fn remove_old_copies(&self) {
+        let Some(path) = self.db.path().filter(|p| !p.is_empty()) else { return };
+        for v in 0..MIGRATIONS.len() {
+            let copy = backup(Path::new(path), v);
+            let age = std::fs::metadata(&copy).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > KEEP_COPY) {
+                let _ = std::fs::remove_file(copy);
+            }
+        }
     }
 
     // ---- episodes ---------------------------------------------------------
@@ -515,6 +521,11 @@ impl Store {
     pub fn replace(&self, old: i64, new: i64) -> anyhow::Result<()> {
         self.db.execute("UPDATE facts SET status='replaced', replaced_by=? WHERE id=?", params![new, old])?;
         Ok(())
+    }
+
+    pub fn source(&self, id: i64) -> anyhow::Result<Source> {
+        let s = self.db.query_row("SELECT source FROM facts WHERE id=?", [id], |r| r.get::<_, String>(0));
+        Ok(Source::parse(&s?))
     }
 
     /// The same fact from a better source. `share` it with the team too?
@@ -830,10 +841,13 @@ INSERT INTO state VALUES('consolidated:a', '1');
 
     #[test]
     fn quotes_must_be_the_owners_words() {
-        let typed = ["Hi! I moved to\n Berlin last week.", "ok"];
+        let typed = ["Hi! I moved to\n Berlin last week. I’ve sold the car", "ok", "昨天我搬到了柏林"];
         let said = |q: &str| find_quote(q, typed);
-        assert!(said("i moved to Berlin") && said("OK"));
-        for no in ["", "  ", "o", "moved", "I moved to Paris", "ok ok"] {
+        for yes in ["i moved to Berlin", "OK", "I moved to Berlin.", "I've sold the car!", "我搬到了柏林"]
+        {
+            assert!(said(yes), "{yes}");
+        }
+        for no in ["", "  ", "o", "moved", "I moved to Paris", "ok ok", "...", "👍"] {
             assert!(!said(no), "{no}");
         }
     }

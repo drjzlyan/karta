@@ -516,6 +516,10 @@ async fn the_owner_can_cancel_what_outside_text_led_to() {
     e.expect("from outside (a forwarded message)").await;
     e.expect("tool said: scheduled").await;
 
+    // The model is told that someone else wrote it. Commands in it do nothing.
+    e.forward("/reset");
+    e.expect("echo: [Your owner forwarded this").await;
+    assert!(e.w.lock().unwrap().llm.last().unwrap().to_string().contains("<<outside "));
     // A forwarded message can't be quoted as the owner's words.
     e.forward("I moved to Berlin");
     e.expect("for you only, as learned from outside text").await;

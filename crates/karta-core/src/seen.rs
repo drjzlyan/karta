@@ -5,11 +5,11 @@
 //! a search result or on a public page. Files, commands, teammates and memory
 //! don't count: an agent could write an address there and read it back.
 //!
-//! Also whether a conversation contains outside text at all. That never blocks
-//! anything; it decides what memories and scheduled tasks are labelled as.
+//! Also whether a conversation contains outside text at all. That decides how
+//! memories and scheduled tasks are labelled, and which facts can be forgotten.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use url::Url;
 
@@ -17,7 +17,7 @@ use url::Url;
 const MAX: usize = 5_000;
 
 #[derive(Default)]
-pub struct Seen(Mutex<HashMap<String, Conversation>>);
+pub struct Seen(Mutex<HashMap<String, Arc<Mutex<Conversation>>>>);
 
 #[derive(Default)]
 struct Conversation {
@@ -35,9 +35,24 @@ fn plain(url: &Url) -> String {
 }
 
 impl Seen {
+    fn at(&self, conversation: &str) -> Arc<Mutex<Conversation>> {
+        self.0.lock().expect("not poisoned").entry(conversation.to_string()).or_default().clone()
+    }
+
+    fn find(&self, conversation: &str) -> Option<Arc<Mutex<Conversation>>> {
+        self.0.lock().expect("not poisoned").get(conversation).cloned()
+    }
+
+    /// For one turn: the same conversation, but [`Seen::forget`] doesn't reach
+    /// it, because a turn that is still running still has the old text.
+    pub fn held(&self, conversation: &str) -> Arc<Seen> {
+        let one = HashMap::from([(conversation.to_string(), self.at(conversation))]);
+        Arc::new(Seen(Mutex::new(one)))
+    }
+
     pub fn add(&self, conversation: &str, urls: impl IntoIterator<Item = Url>) {
-        let mut all = self.0.lock().expect("not poisoned");
-        let c = all.entry(conversation.to_string()).or_default();
+        let c = self.at(conversation);
+        let mut c = c.lock().expect("not poisoned");
         for url in urls.into_iter().filter(|u| matches!(u.scheme(), "http" | "https")) {
             let url = plain(&url);
             if c.known.insert(url.clone()) {
@@ -51,17 +66,16 @@ impl Seen {
     }
 
     pub fn has(&self, conversation: &str, url: &Url) -> bool {
-        self.0.lock().expect("not poisoned").get(conversation).is_some_and(|c| c.known.contains(&plain(url)))
+        self.find(conversation).is_some_and(|c| c.lock().expect("not poisoned").known.contains(&plain(url)))
     }
 
     /// Text that someone else wrote is in this conversation, until a reset.
     pub fn mark_outside(&self, conversation: &str, from: &str) {
-        let mut all = self.0.lock().expect("not poisoned");
-        all.entry(conversation.to_string()).or_default().outside = Some(from.to_string());
+        self.at(conversation).lock().expect("not poisoned").outside = Some(from.to_string());
     }
 
     pub fn outside(&self, conversation: &str) -> Option<String> {
-        self.0.lock().expect("not poisoned").get(conversation)?.outside.clone()
+        self.find(conversation)?.lock().expect("not poisoned").outside.clone()
     }
 
     pub fn forget(&self, conversation: &str) {

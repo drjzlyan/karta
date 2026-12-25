@@ -1,7 +1,7 @@
 //! The nightly "sleep": replay the day's conversations, keep what matters,
 //! merge duplicates, settle contradictions, and let unused facts fade.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use anyhow::Context;
 use karta_core::llm::{ChatRequest, Message, ToolSpec};
@@ -67,7 +67,7 @@ struct Extracted {
     quote: String,
 }
 
-/// Conversations with the same label, for one round of learning.
+/// Messages with the same label, for one round of learning.
 #[derive(Default)]
 struct Heard {
     transcript: String,
@@ -77,23 +77,15 @@ struct Heard {
     typed: Vec<String>,
 }
 
-/// The label of every conversation in here. Outside text anywhere in one
-/// counts for all of it.
-fn labels(episodes: &[Episode]) -> HashMap<&str, Provenance> {
-    let mut out: HashMap<&str, Provenance> = HashMap::new();
-    for e in episodes {
-        let (source, origin) = match e.outside.as_deref() {
-            Some("") => (Source::Owner, ""),
-            None => (Source::Unknown, ""),
-            Some(from) => (Source::Outside, from),
-        };
-        let new = Provenance { source, origin: origin.into(), quote: String::new() };
-        let now = out.entry(&e.conversation).or_insert_with(|| new.clone());
-        if source <= now.source {
-            *now = new;
-        }
-    }
-    out
+/// What a message counts as, by the conversation at that moment. Messages from
+/// before outside text came in can't repeat any of it.
+fn label(e: &Episode) -> Provenance {
+    let (source, origin) = match e.outside.as_deref() {
+        Some("") => (Source::Owner, ""),
+        None => (Source::Unknown, ""),
+        Some(from) => (Source::Outside, from),
+    };
+    Provenance { source, origin: origin.into(), quote: String::new() }
 }
 
 /// A new fact and a similar one that was there before.
@@ -146,13 +138,12 @@ impl Memory {
         let after: i64 = self.db().get_state(&key)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         let episodes = self.db().episodes_after(agent, after, MAX_EPISODES)?;
 
-        let labels = labels(&episodes);
         // The heartbeat talks to itself; there's nothing to learn from it.
         let quiet = |e: &Episode| e.conversation.starts_with("heartbeat:");
         let mut heard = Heard::default();
         for (i, e) in episodes.iter().enumerate() {
             if !quiet(e) {
-                heard.from = labels[e.conversation.as_str()].clone();
+                heard.from = label(e);
                 let text: String = e.text.chars().take(4_000).collect();
                 let who = match (&e.typed, e.role.as_str()) {
                     (Some(_), _) => "owner",
@@ -164,9 +155,9 @@ impl Memory {
                 heard.transcript.push_str(&format!("{who}: {text}\n"));
                 heard.typed.extend(e.typed.clone());
             }
-            // Text from outside never shares a round with a clean conversation.
-            let next = episodes[i + 1..].iter().find(|e| !quiet(e)).map(|e| &labels[e.conversation.as_str()]);
-            if heard.transcript.len() > CHUNK || next != Some(&heard.from) {
+            // Text from outside never shares a round with the owner's own.
+            let next = episodes[i + 1..].iter().find(|e| !quiet(e)).map(|e| label(e).source);
+            if heard.transcript.len() > CHUNK || next != Some(heard.from.source) {
                 if !heard.transcript.is_empty() {
                     self.learn(agent, &heard, &mut report).await?;
                 }
@@ -185,6 +176,7 @@ impl Memory {
     pub fn fade(&self) -> anyhow::Result<usize> {
         let now = crate::store::now();
         let db = self.db();
+        db.remove_old_copies();
         let last: i64 = db.get_state("faded_at")?.and_then(|s| s.parse().ok()).unwrap_or(now);
         db.set_state("faded_at", &now.to_string())?;
         db.fade((now - last) as f64 / 86_400.0)
@@ -294,7 +286,8 @@ impl Memory {
                 continue;
             }
             // What a web page says never replaces what the owner said.
-            if from.source < old.from.source {
+            // Read again: the owner may have confirmed it a moment ago.
+            if from.source < self.db().source(old.id)? {
                 if v.verdict == "outdated" {
                     report.kept.push((old.text.clone(), text.clone(), from.origin.clone()));
                 } else {

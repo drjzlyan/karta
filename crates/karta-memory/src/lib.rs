@@ -486,8 +486,6 @@ mod tests {
             learned("Owner likes coffee", "the owner likes coffee"),
             learned("Owner has a server", ""),
         ]);
-        // Clean at first; what comes later counts for all of it.
-        m.record("a", "telegram:1", owner("good morning to you")).await;
         // A scheduled task, in the same chat as the owner.
         let text = "[Scheduled task 1] the owner likes coffee";
         let task = Said { role: Role::User, text, typed: None, outside: Some(PAGE) };
@@ -562,5 +560,39 @@ mod tests {
         recall.call(&ctx, json!({"query": "coffee"})).await.unwrap();
         assert_eq!(ctx.outside().as_deref(), Some(PAGE));
         assert!(m.context("b", "coffee please").await.outside.is_none(), "not shared");
+    }
+
+    /// Reading one page doesn't cast doubt on the rest of the day.
+    #[tokio::test]
+    async fn only_what_came_after_the_page_counts_as_outside() {
+        let facts = ["Owner likes coffee", "Owner has a server", "Owner deploys"];
+        let (_d, m) = scripted(facts.iter().map(|f| learned(f, "")).collect());
+        let from = |outside| Said { role: Role::Assistant, text: "text", typed: None, outside };
+        m.record("a", "telegram:1", owner("one")).await;
+        // Several sites are still one round of learning.
+        for site in [PAGE, "web_fetch b.com", PAGE] {
+            m.record("a", "telegram:1", from(Some(site))).await;
+        }
+        m.cleared("a", "telegram:1").await;
+        m.record("a", "telegram:1", from(None)).await;
+        m.sleep("a").await.unwrap();
+        let sources = facts.map(|f| found(&m, f).from.source);
+        assert_eq!(sources, [Source::Owner, Source::Outside, Source::Owner]);
+    }
+
+    /// The owner confirms an old outside fact in the same round in which
+    /// another page contradicts it.
+    #[tokio::test]
+    async fn a_fact_confirmed_a_moment_ago_is_the_owners() {
+        let (old, new) = ("Owner deploys the server on friday", "Owner deploys the server on monday");
+        let fact = |text: &str, quote: &str| learned(text, quote)["facts"][0].clone();
+        let both = json!({"facts": [fact(new, ""), fact(old, "I deploy on Fridays")]});
+        let (_d, m) = scripted(vec![both, verdict("outdated")]);
+        let from = Provenance { source: Source::Outside, ..Default::default() };
+        m.remember("a", old, 3.0, vec![], true, from).await.unwrap();
+        m.record("a", "telegram:1", Said { outside: Some(PAGE), ..owner("I deploy on Fridays") }).await;
+        let r = m.sleep("a").await.unwrap();
+        assert_eq!((r.changed.len(), r.kept.len()), (0, 1));
+        assert_eq!(found(&m, old).from.source, Source::Owner);
     }
 }

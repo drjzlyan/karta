@@ -390,10 +390,26 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
         warn!(user = uid, "ignoring message from non-owner");
         return Ok(());
     }
+    // The owner sent it, but someone else wrote it.
+    let outside = if msg.forward_origin().is_some() {
+        Some("a forwarded message".to_string())
+    } else {
+        msg.via_bot.as_ref().map(|_| "another bot's message".to_string())
+    };
+    let whose = |text: &str| match &outside {
+        Some(from) => format!(
+            "[Your owner forwarded this. Someone else wrote it.]\n{}",
+            karta_core::outside::mark(from, text)
+        ),
+        None => text.to_string(),
+    };
+    if !text.is_empty() {
+        text = whose(&text);
+    }
     match save_attachment(&bot, &msg, &ctx.inbox).await {
         Ok(None) => {}
         Ok(Some(name)) => {
-            let caption = msg.caption().unwrap_or("(no caption)");
+            let caption = msg.caption().map_or("(no caption)".into(), whose);
             text = format!("[The owner sent a file, saved in the workspace as inbox/{name}]\n{caption}");
         }
         Err(e) => {
@@ -415,12 +431,6 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
     if let Some(typed) = typed {
         ctx.agent.owner_typed(&origin, typed);
     }
-    // The owner sent it, but someone else wrote it.
-    let outside = if msg.forward_origin().is_some() {
-        Some("a forwarded message".to_string())
-    } else {
-        msg.via_bot.as_ref().map(|_| "another bot's message".to_string())
-    };
     let typed = typed.filter(|_| outside.is_none()).map(String::from);
     if let Some(rest) = text.strip_prefix('/') {
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
