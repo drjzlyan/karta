@@ -10,15 +10,36 @@ use serde_json::{Value, json};
 
 use crate::llm::{Message, Role};
 
+/// One message, as it goes into episodic memory. Secrets are already removed.
+#[derive(Debug, Clone, Copy)]
+pub struct Said<'a> {
+    pub role: Role,
+    pub text: &'a str,
+    /// The part the owner typed. Karta sends agents messages too.
+    pub typed: Option<&'a str>,
+    /// Where outside text in the conversation came from, if there is any.
+    pub outside: Option<&'a str>,
+}
+
+/// What memory adds to the system prompt.
+#[derive(Debug, Clone, Default)]
+pub struct Recalled {
+    pub text: String,
+    /// Set if some of it was learned from outside text.
+    pub outside: Option<String>,
+}
+
 /// Long-term memory, as the agent loop sees it. Implemented by `karta-memory`.
 #[async_trait]
 pub trait MemoryHook: Send + Sync {
     /// Text for the system prompt: who the owner is, and what's relevant now.
-    async fn context(&self, agent: &str, text: &str) -> String;
+    async fn context(&self, agent: &str, text: &str) -> Recalled;
     /// Store one message in episodic memory.
-    async fn record(&self, agent: &str, conversation: &str, role: Role, text: &str);
+    async fn record(&self, agent: &str, conversation: &str, said: Said<'_>);
     /// Recent messages of a conversation, so a restart doesn't lose the thread.
     async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message>;
+    /// Where outside text in this conversation came from, if there is any.
+    async fn outside(&self, agent: &str, conversation: &str) -> Option<String>;
     /// The owner cleared the conversation; don't reload it.
     async fn cleared(&self, agent: &str, conversation: &str);
 }

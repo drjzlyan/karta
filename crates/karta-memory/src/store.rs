@@ -4,9 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use anyhow::Context;
+use karta_core::hooks::Said;
 use karta_core::llm::{Message, Role};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+/// The first version. Later changes are in [`MIGRATIONS`].
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -30,7 +33,59 @@ CREATE INDEX IF NOT EXISTS entities_name ON entities(name);
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT);
 ";
 
+/// `user_version` counts how many of these a database has had.
+const MIGRATIONS: &[&str] = &["
+-- what the owner typed; NULL if Karta or a teammate wrote the message
+ALTER TABLE episodes ADD COLUMN typed TEXT;
+-- where outside text in the conversation came from; '' = none, NULL = not known
+ALTER TABLE episodes ADD COLUMN outside TEXT;
+ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE facts ADD COLUMN origin TEXT NOT NULL DEFAULT '';
+ALTER TABLE facts ADD COLUMN quote TEXT NOT NULL DEFAULT '';
+"];
+
 const DAY: f64 = 86_400.0;
+/// The copy made before an upgrade also has what was forgotten since.
+const KEEP_COPY: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
+
+/// Who a fact comes from. A later one may replace those before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum Source {
+    /// Learned in a conversation that contained outside text.
+    Outside,
+    /// Saved before Karta kept track.
+    #[default]
+    Unknown,
+    Owner,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Outside => "outside",
+            Self::Unknown => "unknown",
+            Self::Owner => "owner",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "outside" => Self::Outside,
+            "owner" => Self::Owner,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// A [`Source`] with its evidence.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Provenance {
+    pub source: Source,
+    /// For `Outside`: where it came from, if known.
+    pub origin: String,
+    /// The owner's own words, checked.
+    pub quote: String,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fact {
@@ -42,6 +97,7 @@ pub struct Fact {
     pub uses: i64,
     pub created: i64,
     pub last_used: i64,
+    pub from: Provenance,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,6 +109,7 @@ pub struct NewFact {
     pub importance: f64,
     pub entities: Vec<String>,
     pub embedding: Option<Vec<f32>>,
+    pub from: Provenance,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +119,9 @@ pub struct Episode {
     pub conversation: String,
     pub role: String,
     pub text: String,
+    pub typed: Option<String>,
+    /// `Some("")` = no outside text, `None` = not known.
+    pub outside: Option<String>,
 }
 
 pub struct Store {
@@ -120,29 +180,105 @@ fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
         uses: r.get(5)?,
         created: r.get(6)?,
         last_used: r.get(7)?,
+        from: Provenance {
+            source: Source::parse(&r.get::<_, String>(8)?),
+            origin: r.get(9)?,
+            quote: r.get(10)?,
+        },
     })
 }
 
-const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used";
+const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote";
+/// The first column after [`FACT_COLS`].
+const NEXT_COL: usize = 11;
+
+const EPISODE_COLS: &str = "e.id, e.ts, e.conversation, e.role, e.text, e.typed, e.outside";
+
+/// Copy the database first, then bring it up to date. The service and
+/// `karta chat` may do this at the same time.
+fn migrate(db: &mut Connection, path: &Path, existed: bool) -> anyhow::Result<()> {
+    let version =
+        |db: &Connection| db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0)).map(|v| v as usize);
+    let from = version(db)?;
+    if from >= MIGRATIONS.len() {
+        return Ok(());
+    }
+    if existed {
+        let part = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        let _ = std::fs::remove_file(&part);
+        // Unlike copying the file, this includes what is still in the WAL.
+        db.execute("VACUUM INTO ?", [part.to_string_lossy()])
+            .context("copying memory.db before an upgrade")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(part, backup(path, from))?;
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(version(&tx)?) {
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i as i64 + 1)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn backup(path: &Path, version: usize) -> std::path::PathBuf {
+    path.with_extension(format!("v{version}.db"))
+}
+
+/// Did the owner say `quote` in one of the messages they typed? Only letters
+/// and digits count: phones type `’` where a model writes `'`.
+pub fn find_quote<'a>(quote: &str, typed: impl IntoIterator<Item = &'a str>) -> bool {
+    let plain = |s: &str| {
+        let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+        words.collect::<Vec<_>>().join(" ").to_lowercase()
+    };
+    let quote = plain(quote);
+    // Short answers count only as a whole: "in Berlin", but not any "in".
+    let enough = quote.len() >= 10;
+    !quote.is_empty()
+        && typed.into_iter().map(plain).any(|t| t == quote || enough && t.contains(quote.as_str()))
+}
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let existed = db.table_exists(None, "facts")?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db })
+        migrate(&mut db, path, existed)?;
+        let store = Self { db };
+        store.remove_old_copies();
+        Ok(store)
+    }
+
+    /// Copies made before upgrades, once they are old.
+    pub fn remove_old_copies(&self) {
+        let Some(path) = self.db.path().filter(|p| !p.is_empty()) else { return };
+        for v in 0..MIGRATIONS.len() {
+            let copy = backup(Path::new(path), v);
+            let age = std::fs::metadata(&copy).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|a| a > KEEP_COPY) {
+                let _ = std::fs::remove_file(copy);
+            }
+        }
     }
 
     // ---- episodes ---------------------------------------------------------
 
-    pub fn add_episode(&mut self, agent: &str, conv: &str, role: Role, text: &str) -> anyhow::Result<()> {
-        let role = if role == Role::User { "user" } else { "assistant" };
+    pub fn add_episode(&mut self, agent: &str, conv: &str, said: Said<'_>) -> anyhow::Result<()> {
+        let text = said.text;
+        let role = if said.role == Role::User { "user" } else { "assistant" };
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO episodes(ts, agent, conversation, role, text) VALUES(?,?,?,?,?)",
-            params![now(), agent, conv, role, text],
+            "INSERT INTO episodes(ts, agent, conversation, role, text, typed, outside) VALUES(?,?,?,?,?,?,?)",
+            params![now(), agent, conv, role, text, said.typed, said.outside.unwrap_or_default()],
         )?;
         tx.execute("INSERT INTO episodes_fts(rowid, text) VALUES(last_insert_rowid(), ?)", [text])?;
         tx.commit()?;
@@ -168,6 +304,31 @@ impl Store {
             .collect())
     }
 
+    /// Where outside text in a conversation came from, since the last `/reset`.
+    pub fn outside(&self, agent: &str, conv: &str) -> anyhow::Result<Option<String>> {
+        let found: Option<Option<String>> = self
+            .db
+            .query_row(
+                "SELECT outside FROM episodes WHERE agent=?1 AND conversation=?2 AND outside IS NOT ''
+                 AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)
+                 ORDER BY id DESC LIMIT 1",
+                params![agent, conv],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.map(|from| from.unwrap_or_else(|| "earlier messages".into())))
+    }
+
+    /// Did the owner type this in one of their last messages in a conversation?
+    pub fn owner_said(&self, agent: &str, conv: &str, quote: &str) -> anyhow::Result<bool> {
+        let mut st = self.db.prepare_cached(
+            "SELECT typed FROM episodes WHERE agent=? AND conversation=? AND typed IS NOT NULL
+             ORDER BY id DESC LIMIT 500",
+        )?;
+        let typed: Vec<String> = st.query_map([agent, conv], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(find_quote(quote, typed.iter().map(String::as_str)))
+    }
+
     pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO cleared SELECT ?1, ?2, COALESCE(MAX(id), 0) FROM episodes",
@@ -178,18 +339,18 @@ impl Store {
 
     pub fn search_episodes(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Episode>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
-        let mut st = self.db.prepare_cached(
-            "SELECT e.id, e.ts, e.conversation, e.role, e.text FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
-             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 ORDER BY rank LIMIT ?3",
-        )?;
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {EPISODE_COLS} FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
+             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 ORDER BY rank LIMIT ?3"
+        ))?;
         let rows = st.query_map(params![q, agent, limit as i64], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn episodes_after(&self, agent: &str, after: i64, limit: usize) -> anyhow::Result<Vec<Episode>> {
-        let mut st = self.db.prepare_cached(
-            "SELECT id, ts, conversation, role, text FROM episodes WHERE agent=? AND id>? ORDER BY id LIMIT ?",
-        )?;
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {EPISODE_COLS} FROM episodes e WHERE agent=? AND id>? ORDER BY id LIMIT ?"
+        ))?;
         let rows = st.query_map(params![agent, after, limit as i64], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -200,8 +361,19 @@ impl Store {
         let t = now();
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO facts(agent, text, importance, created, last_used, embedding) VALUES(?,?,?,?,?,?)",
-            params![f.agent, f.text, f.importance.clamp(1.0, 5.0), t, t, f.embedding.as_deref().map(to_blob)],
+            "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote)
+             VALUES(?,?,?,?,?,?,?,?,?)",
+            params![
+                f.agent,
+                f.text,
+                f.importance.clamp(1.0, 5.0),
+                t,
+                t,
+                f.embedding.as_deref().map(to_blob),
+                f.from.source.name(),
+                f.from.origin,
+                f.from.quote
+            ],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO facts_fts(rowid, text) VALUES(?, ?)", params![id, f.text])?;
@@ -221,7 +393,7 @@ impl Store {
             "SELECT {FACT_COLS}, f.embedding FROM facts f WHERE f.status='active' AND f.agent IN ('', ?)"
         ))?;
         let rows = st.query_map([agent], |r| {
-            Ok((row_to_fact(r)?, r.get::<_, Option<Vec<u8>>>(8)?.map(|b| from_blob(&b))))
+            Ok((row_to_fact(r)?, r.get::<_, Option<Vec<u8>>>(NEXT_COL)?.map(|b| from_blob(&b))))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -351,6 +523,20 @@ impl Store {
         Ok(())
     }
 
+    pub fn source(&self, id: i64) -> anyhow::Result<Source> {
+        let s = self.db.query_row("SELECT source FROM facts WHERE id=?", [id], |r| r.get::<_, String>(0));
+        Ok(Source::parse(&s?))
+    }
+
+    /// The same fact from a better source. `share` it with the team too?
+    pub fn confirm(&self, id: i64, from: &Provenance, share: bool) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE facts SET source=?2, origin=?3, quote=?4, agent = CASE WHEN ?5 THEN '' ELSE agent END WHERE id=?1",
+            params![id, from.source.name(), from.origin, from.quote, share],
+        )?;
+        Ok(())
+    }
+
     /// Facts for the console, newest first: any agent, faded ones included.
     pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<(Fact, bool)>> {
         let mut st = self.db.prepare_cached(&format!(
@@ -358,18 +544,19 @@ impl Store {
              AND instr(lower(f.text), lower(?1)) > 0 ORDER BY f.id DESC LIMIT ?2"
         ))?;
         let rows = st.query_map(params![query, limit as i64], |r| {
-            Ok((row_to_fact(r)?, r.get::<_, String>(8)? == "active"))
+            Ok((row_to_fact(r)?, r.get::<_, String>(NEXT_COL)? == "active"))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Correct a fact by hand. A faded one comes back.
-    pub fn edit(&mut self, id: i64, text: &str, importance: f64) -> anyhow::Result<bool> {
+    /// The owner corrects or confirms a fact by hand. A faded one comes back.
+    pub fn edit(&mut self, id: i64, text: &str, importance: f64, share: bool) -> anyhow::Result<bool> {
         let tx = self.db.transaction()?;
         let n = tx.execute(
             "UPDATE facts SET embedding = CASE WHEN text = ?2 THEN embedding END, text = ?2, importance = ?3,
-             strength = max(strength, 1), last_used = ?4, status = 'active' WHERE id = ?1",
-            params![id, text, importance.clamp(1.0, 5.0), now()],
+             strength = max(strength, 1), last_used = ?4, status = 'active',
+             source = 'owner', origin = '', quote = '', agent = CASE WHEN ?5 THEN '' ELSE agent END WHERE id = ?1",
+            params![id, text, importance.clamp(1.0, 5.0), now(), share],
         )?;
         if n > 0 {
             tx.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
@@ -441,6 +628,11 @@ impl Store {
     }
 
     #[cfg(test)]
+    pub fn forget_labels(&self) {
+        self.db.execute("UPDATE episodes SET typed = NULL, outside = NULL", []).unwrap();
+    }
+
+    #[cfg(test)]
     pub fn age(&self, id: i64, days: i64) {
         self.db
             .execute("UPDATE facts SET last_used = last_used - ? WHERE id=?", params![days * 86_400, id])
@@ -449,7 +641,15 @@ impl Store {
 }
 
 fn episode(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
-    Ok(Episode { id: r.get(0)?, ts: r.get(1)?, conversation: r.get(2)?, role: r.get(3)?, text: r.get(4)? })
+    Ok(Episode {
+        id: r.get(0)?,
+        ts: r.get(1)?,
+        conversation: r.get(2)?,
+        role: r.get(3)?,
+        text: r.get(4)?,
+        typed: r.get(5)?,
+        outside: r.get(6)?,
+    })
 }
 
 #[cfg(test)]
@@ -469,6 +669,7 @@ mod tests {
             importance: 3.0,
             entities: entities.iter().map(|s| s.to_string()).collect(),
             embedding: v,
+            from: Provenance::default(),
         }
     }
 
@@ -514,7 +715,7 @@ mod tests {
     fn conversations_reload_after_restart_but_not_after_reset() {
         let (_d, mut s) = store();
         for (r, t) in [(Role::User, "one"), (Role::Assistant, "two"), (Role::User, "three")] {
-            s.add_episode("a", "c", r, t).unwrap();
+            s.add_episode("a", "c", Said { role: r, text: t, typed: None, outside: None }).unwrap();
         }
         let m = s.recent("a", "c", 2, 0).unwrap();
         assert_eq!(m.len(), 1); // starts at a user message
@@ -533,5 +734,121 @@ mod tests {
         assert!(s.missing_embeddings(9).unwrap().is_empty());
         s.uses_embeddings_of("b").unwrap();
         assert_eq!(s.missing_embeddings(9).unwrap().len(), 1);
+    }
+
+    /// What v0.1.0-rc.7 created.
+    const RC7: &str = "
+CREATE TABLE episodes(
+  id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, agent TEXT NOT NULL,
+  conversation TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX episodes_conv ON episodes(agent, conversation, id);
+CREATE VIRTUAL TABLE episodes_fts USING fts5(text, tokenize='porter unicode61');
+CREATE TABLE cleared(agent TEXT, conversation TEXT, upto INTEGER, PRIMARY KEY(agent, conversation));
+CREATE TABLE facts(
+  id INTEGER PRIMARY KEY, agent TEXT NOT NULL, text TEXT NOT NULL,
+  importance REAL NOT NULL, strength REAL NOT NULL DEFAULT 1, uses INTEGER NOT NULL DEFAULT 0,
+  created INTEGER NOT NULL, last_used INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active', replaced_by INTEGER, embedding BLOB);
+CREATE VIRTUAL TABLE facts_fts USING fts5(text, tokenize='porter unicode61');
+CREATE TABLE entities(fact INTEGER NOT NULL, name TEXT NOT NULL, PRIMARY KEY(fact, name));
+CREATE INDEX entities_name ON entities(name);
+CREATE TABLE state(key TEXT PRIMARY KEY, value TEXT);
+INSERT INTO facts(agent, text, importance, created, last_used) VALUES('', 'Kim likes green tea', 3, 1, 1);
+INSERT INTO facts_fts(rowid, text) VALUES(1, 'Kim likes green tea');
+INSERT INTO entities VALUES(1, 'kim');
+INSERT INTO episodes(ts, agent, conversation, role, text) VALUES(1, 'a', 'c', 'user', 'hello there');
+INSERT INTO episodes_fts(rowid, text) VALUES(1, 'hello there');
+INSERT INTO state VALUES('consolidated:a', '1');
+";
+
+    #[test]
+    fn upgrades_an_old_database_and_keeps_a_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("memory.db");
+        // Still open, so everything is only in the WAL.
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;").unwrap();
+        old.execute_batch(RC7).unwrap();
+
+        let mut s = Store::open(&path).unwrap();
+        let f = s.recall("a", "tea", None, 5).unwrap();
+        assert_eq!((f[0].text.as_str(), f[0].from.source), ("Kim likes green tea", Source::Unknown));
+        let e = s.search_episodes("a", "hello", 5).unwrap();
+        assert_eq!((e[0].text.as_str(), &e[0].outside, &e[0].typed), ("hello there", &None, &None));
+        assert_eq!(s.outside("a", "c").unwrap().as_deref(), Some("earlier messages"));
+        assert_eq!(s.get_state("consolidated:a").unwrap().as_deref(), Some("1"));
+        s.delete("a", 1).unwrap();
+        // The old version may run again: what it writes counts as not known.
+        old.execute_batch(
+            "INSERT INTO facts(agent, text, importance, created, last_used) VALUES('', 'x', 3, 1, 1)",
+        )
+        .unwrap();
+        assert_eq!(s.facts("a").unwrap()[0].from.source, Source::Unknown);
+        drop((s, old));
+
+        let copy = d.path().join("memory.v0.db");
+        let n: i64 = Connection::open(&copy)
+            .unwrap()
+            .query_row("SELECT count(*) FROM facts JOIN episodes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Once is enough, and it goes after a while.
+        let names = || std::fs::read_dir(d.path()).unwrap().count();
+        let before = names();
+        drop(Store::open(&path).unwrap());
+        assert!(copy.exists() && names() <= before);
+        let long_ago = std::time::SystemTime::now() - KEEP_COPY - KEEP_COPY;
+        std::fs::File::options().append(true).open(&copy).unwrap().set_modified(long_ago).unwrap();
+        drop(Store::open(&path).unwrap());
+        assert!(!copy.exists() && path.exists());
+    }
+
+    #[test]
+    fn the_owner_confirms_and_shares_by_hand() {
+        let (_d, mut s) = store();
+        let from =
+            Provenance { source: Source::Outside, origin: "web_fetch x.com".into(), ..Default::default() };
+        let id = s.add_fact(&NewFact { from, ..fact("a", "Kim likes tea", &[], None) }).unwrap();
+        assert!(s.edit(id, "Kim likes tea", 3.0, false).unwrap());
+        let f = s.facts("a").unwrap().remove(0);
+        assert_eq!((f.from.source, f.from.origin.as_str(), f.agent.as_str()), (Source::Owner, "", "a"));
+        s.edit(id, "Kim likes tea", 3.0, true).unwrap();
+        assert_eq!(s.facts("b").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_new_database_needs_no_copy() {
+        let (d, _s) = store();
+        assert!(!d.path().join("m.v0.db").exists());
+    }
+
+    #[test]
+    fn two_programs_can_upgrade_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("m.db");
+        Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
+        std::thread::scope(|t| {
+            for h in [0, 1].map(|_| t.spawn(|| Store::open(&path).map(|s| s.facts("a").unwrap().len()))) {
+                assert_eq!(h.join().unwrap().unwrap(), 1);
+            }
+        });
+    }
+
+    #[test]
+    fn quotes_must_be_the_owners_words() {
+        let typed = ["Hi! I moved to\n Berlin last week. I’ve sold the car", "ok", "昨天我搬到了柏林"];
+        let said = |q: &str| find_quote(q, typed);
+        for yes in ["i moved to Berlin", "OK", "I moved to Berlin.", "I've sold the car!", "我搬到了柏林"]
+        {
+            assert!(said(yes), "{yes}");
+        }
+        for no in ["", "  ", "o", "moved", "I moved to Paris", "ok ok", "...", "👍"] {
+            assert!(!said(no), "{no}");
+        }
     }
 }

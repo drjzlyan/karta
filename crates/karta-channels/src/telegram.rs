@@ -12,9 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use karta_core::Agent;
 use karta_core::guard::{Action, Answer, ApprovalBroker, Approver};
 use karta_core::notify::{Button, Notice, Notifier, Origin};
+use karta_core::{Agent, Incoming};
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{
@@ -45,6 +45,10 @@ pub fn make_bot(token: &str, cfg: &karta_core::config::TelegramConfig) -> Bot {
 pub trait CommandHandler: Send + Sync {
     /// `None` = not a command; the text goes to the agent.
     async fn command(&self, origin: &Origin, name: &str, args: &str) -> Option<Notice>;
+    /// The owner pressed a button this bot doesn't know. Returns what to answer.
+    async fn pressed(&self, _data: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Shared state for one member bot.
@@ -386,10 +390,26 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
         warn!(user = uid, "ignoring message from non-owner");
         return Ok(());
     }
+    // The owner sent it, but someone else wrote it.
+    let outside = if msg.forward_origin().is_some() {
+        Some("a forwarded message".to_string())
+    } else {
+        msg.via_bot.as_ref().map(|_| "another bot's message".to_string())
+    };
+    let whose = |text: &str| match &outside {
+        Some(from) => format!(
+            "[Your owner forwarded this. Someone else wrote it.]\n{}",
+            karta_core::outside::mark(from, text)
+        ),
+        None => text.to_string(),
+    };
+    if !text.is_empty() {
+        text = whose(&text);
+    }
     match save_attachment(&bot, &msg, &ctx.inbox).await {
         Ok(None) => {}
         Ok(Some(name)) => {
-            let caption = msg.caption().unwrap_or("(no caption)");
+            let caption = msg.caption().map_or("(no caption)".into(), whose);
             text = format!("[The owner sent a file, saved in the workspace as inbox/{name}]\n{caption}");
         }
         Err(e) => {
@@ -407,9 +427,11 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
     }
 
     let origin = origin_for(&ctx, msg.chat.id);
-    if let Some(typed) = msg.text().or(msg.caption()) {
+    let typed = msg.text().or(msg.caption());
+    if let Some(typed) = typed {
         ctx.agent.owner_typed(&origin, typed);
     }
+    let typed = typed.filter(|_| outside.is_none()).map(String::from);
     if let Some(rest) = text.strip_prefix('/') {
         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
         // In groups Telegram sends `/status@my_bot`.
@@ -430,7 +452,9 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
                 Some(Notice { text: "Conversation cleared.".into(), ..Default::default() })
             }
             "task" if !args.trim().is_empty() => {
-                spawn_turn(bot, ctx, origin, args.trim().to_string());
+                let task = args.trim().to_string();
+                let typed = typed.map(|_| task.clone());
+                spawn_turn(bot, ctx, origin, Incoming { text: task, typed, outside });
                 return Ok(());
             }
             _ => ctx.commands.command(&origin, name, args.trim()).await,
@@ -442,7 +466,7 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
             return Ok(());
         }
     }
-    spawn_turn(bot, ctx, origin, text);
+    spawn_turn(bot, ctx, origin, Incoming { text, typed, outside });
     Ok(())
 }
 
@@ -481,7 +505,7 @@ fn inbox_name(original: &str) -> String {
 
 /// Run a turn in the background so this bot keeps handling updates (e.g. the
 /// approval button press that this very turn may be waiting for).
-fn spawn_turn(bot: Bot, ctx: BotCtx, origin: Origin, text: String) {
+fn spawn_turn(bot: Bot, ctx: BotCtx, origin: Origin, msg: Incoming) {
     let chat = ChatId(origin.chat.parse::<i64>().unwrap_or_default());
     let turns = ctx.turns.clone();
     let task = tokio::spawn(async move {
@@ -494,7 +518,7 @@ fn spawn_turn(bot: Bot, ctx: BotCtx, origin: Origin, text: String) {
                 }
             }))
         };
-        let reply = match ctx.agent.handle(&origin, &text).await {
+        let reply = match ctx.agent.handle(&origin, msg).await {
             Ok(r) if r.trim().is_empty() => "(done)".to_string(),
             Ok(r) => r,
             Err(e) => {
@@ -568,18 +592,26 @@ async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
                 bot,
                 ctx.clone(),
                 origin_for(&ctx, chat),
-                format!("[Owner pressed \"Looks good\" on preview {id}.]"),
+                Incoming::automatic(format!("[Owner pressed \"Looks good\" on preview {id}.]")),
             ),
             "stop" => spawn_turn(
                 bot,
                 ctx.clone(),
                 origin_for(&ctx, chat),
-                format!("[Owner pressed \"Stop\" on preview {id}. Stop it with stop_preview.]"),
+                Incoming::automatic(format!(
+                    "[Owner pressed \"Stop\" on preview {id}. Stop it with stop_preview.]"
+                )),
             ),
             "chg" => {
                 bot.send_message(chat, format!("What should change in {id}? Reply with your notes.")).await?;
             }
             _ => {}
+        }
+    } else if let Some(note) = ctx.commands.pressed(&data).await {
+        bot.answer_callback_query(q.id.clone()).text(&note).await?;
+        if let Some(m) = &q.message {
+            let _ = bot.edit_message_reply_markup(m.chat().id, m.id()).await;
+            let _ = bot.send_message(m.chat().id, note).await;
         }
     } else {
         bot.answer_callback_query(q.id.clone()).await?;

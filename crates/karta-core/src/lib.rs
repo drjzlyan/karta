@@ -19,7 +19,7 @@ pub mod seen;
 pub mod team;
 pub mod tool;
 
-pub use agent::{Agent, AgentSpec};
+pub use agent::{Agent, AgentSpec, Incoming};
 pub use guard::{Decision, Guard, Risk};
 pub use llm::{ChatRequest, ChatResponse, Message, Provider, Role, ToolCall, ToolSpec};
 pub use notify::{Button, Notice, Notifier, Origin};

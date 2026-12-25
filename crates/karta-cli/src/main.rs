@@ -435,7 +435,7 @@ async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
             continue;
         }
         agent.owner_typed(&origin, text);
-        match agent.handle(&origin, text).await {
+        match agent.handle(&origin, karta_core::Incoming::typed(text)).await {
             Ok(r) => println!("\n{r}"),
             Err(e) => println!("\n⚠️ {e:#}"),
         }

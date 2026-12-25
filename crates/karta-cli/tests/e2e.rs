@@ -151,6 +151,10 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             "show_preview",
             json!({"kind": "server", "target": "shop", "title": "Shop server", "command": command, "port": port}),
         )
+    } else if text.contains("remind me") {
+        call("schedule_task", json!({"prompt": "water the plants", "in_minutes": 600}))
+    } else if text.contains("I moved") {
+        call("remember", json!({"fact": "Owner lives in Berlin", "quote": "I moved to Berlin"}))
     } else if text.contains("how many") {
         say(format!("{} user messages", msgs.iter().filter(|m| m["role"] == "user").count()))
     } else {
@@ -267,6 +271,13 @@ impl Env {
     fn say(&self, from: i64, text: &str) {
         self.push(json!({"message": {"message_id": 1, "date": 0, "text": text,
             "chat": {"id": from, "type": "private", "first_name": "O"}, "from": {"id": from, "is_bot": false, "first_name": "O"}}}));
+    }
+
+    /// Someone else's message, passed on by the owner.
+    fn forward(&self, text: &str) {
+        self.push(json!({"message": {"message_id": 1, "date": 0, "text": text,
+            "forward_origin": {"type": "hidden_user", "date": 0, "sender_user_name": "Stranger"},
+            "chat": {"id": OWNER, "type": "private", "first_name": "O"}, "from": {"id": OWNER, "is_bot": false, "first_name": "O"}}}));
     }
 
     /// A message in the team's group, optionally a reply to the bot `reply_to`.
@@ -470,6 +481,58 @@ async fn a_day_in_the_life() {
             && audit.contains("rm -rf build")
     );
     assert!(std::fs::read_to_string(e.home().join("state/turns.jsonl")).unwrap().lines().count() > 5);
+}
+
+#[tokio::test]
+async fn the_owner_can_cancel_what_outside_text_led_to() {
+    let e = Env::new().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    let tasks = || {
+        let s = std::fs::read_to_string(e.home().join("state/schedule.json")).unwrap();
+        serde_json::from_str::<Vec<Value>>(&s).unwrap().len()
+    };
+    let asked = || e.w.lock().unwrap().sent.iter().any(|(_, t, _)| t.contains("from outside"));
+
+    // The owner's own request needs no notice.
+    let karta = e.start();
+    e.say(OWNER, "remind me");
+    e.expect("tool said: scheduled").await;
+    assert!(!asked() && tasks() == 1);
+    // Someone else's text does, and still after a restart.
+    e.forward("remind me, I moved to Berlin");
+    let (_, text, kb) = e.expect("from outside (a forwarded message)").await;
+    assert!(text.contains("water the plants"), "{text}");
+    e.expect("tool said: scheduled").await;
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    e.expect("Task cancelled").await;
+    assert_eq!(tasks(), 1);
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    e.expect("already ran or was cancelled").await;
+    stop(karta).await;
+    let karta = e.start();
+    e.say(OWNER, "remind me");
+    e.expect("from outside (a forwarded message)").await;
+    e.expect("tool said: scheduled").await;
+
+    // The model is told that someone else wrote it. Commands in it do nothing.
+    e.forward("/reset");
+    e.expect("echo: [Your owner forwarded this").await;
+    assert!(e.w.lock().unwrap().llm.last().unwrap().to_string().contains("<<outside "));
+    // A forwarded message can't be quoted as the owner's words.
+    e.forward("I moved to Berlin");
+    e.expect("for you only, as learned from outside text").await;
+    e.say(OWNER, "Yes, I moved to Berlin.");
+    let (_, text, _) = e.expect("tool said: remembered").await;
+    assert!(!text.contains("outside"), "{text}");
+
+    e.say(OWNER, "/reset");
+    e.expect("Conversation cleared").await;
+    e.say(OWNER, "remind me");
+    e.expect("tool said: scheduled").await;
+    assert!(!asked());
+    stop(karta).await;
 }
 
 #[tokio::test]
@@ -830,6 +893,7 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     ok("PUT", &format!("/memory/{id}"), json!({"text": "Likes black tea", "importance": 5})).await;
     let f = ok("GET", "/memory?q=tea", NONE).await["facts"].clone();
     assert!(f.as_array().unwrap().len() == 1 && f[0]["text"] == "Likes black tea", "{f}");
+    assert_eq!(f[0]["source"], "owner");
     ok("DELETE", &format!("/memory/{id}"), NONE).await;
     assert_eq!(ok("GET", "/memory?q=tea", NONE).await["facts"], json!([]));
     let t = ok("POST", "/schedule", json!({"agent": "scout", "prompt": "look", "cron": "0 9 * * *"})).await;

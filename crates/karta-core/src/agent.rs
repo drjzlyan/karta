@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::hooks::{JsonLog, MemoryHook, PromptSection};
+use crate::hooks::{JsonLog, MemoryHook, PromptSection, Said};
 use crate::llm::{ChatRequest, Message, Provider, Role};
 use crate::notify::Origin;
 use crate::secret::redact;
+use crate::seen::Seen;
 use crate::tool::{Output, Refused, ToolCtx, ToolRegistry};
 
 /// Max bytes of a single tool result fed back to the model.
@@ -36,6 +37,28 @@ pub struct AgentSpec {
     pub max_steps: usize,
     /// 0 = [`DEFAULT_CONTEXT_CHARS`].
     pub context_chars: usize,
+}
+
+/// A message for an agent, and who wrote it.
+#[derive(Debug, Clone, Default)]
+pub struct Incoming {
+    pub text: String,
+    /// The part the owner typed themselves. Only this can be quoted as theirs.
+    pub typed: Option<String>,
+    /// Someone else wrote some of it, or it was written after reading such text.
+    pub outside: Option<String>,
+}
+
+impl Incoming {
+    pub fn typed(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self { typed: Some(text.clone()), text, outside: None }
+    }
+
+    /// From Karta or a teammate, not from the owner.
+    pub fn automatic(text: impl Into<String>) -> Self {
+        Self { text: text.into(), typed: None, outside: None }
+    }
 }
 
 type Conversation = Arc<Mutex<Option<Vec<Message>>>>;
@@ -159,8 +182,12 @@ impl Agent {
         p
     }
 
-    async fn conversation(&self, key: &str) -> Conversation {
-        self.conversations.lock().await.entry(key.to_string()).or_default().clone()
+    /// The history of a conversation and what was seen in it. A reset replaces
+    /// both at once, so a turn never has one without the other.
+    async fn conversation(&self, key: &str) -> (Conversation, Arc<Seen>) {
+        let mut all = self.conversations.lock().await;
+        let history = all.entry(key.to_string()).or_default().clone();
+        (history, self.ctx.seen.held(key))
     }
 
     /// Scrub any known secret value out of text bound for a human or a log.
@@ -170,8 +197,11 @@ impl Agent {
 
     /// Forget a conversation's history (long-term memories stay).
     pub async fn reset(&self, origin: &Origin) {
-        self.conversations.lock().await.insert(origin.key(), Arc::new(Mutex::new(Some(Vec::new()))));
-        self.ctx.seen.forget(&origin.key());
+        {
+            let mut all = self.conversations.lock().await;
+            all.insert(origin.key(), Arc::new(Mutex::new(Some(Vec::new()))));
+            self.ctx.seen.forget(&origin.key());
+        }
         if let Some(m) = &self.memory {
             m.cleared(&self.spec.name, &origin.key()).await;
         }
@@ -194,27 +224,53 @@ impl Agent {
         self.ctx.seen.add(&origin.key(), urls);
     }
 
+    pub(crate) fn outside(&self, origin: &Origin) -> Option<String> {
+        self.ctx.seen.outside(&origin.key())
+    }
+
     /// Run one user turn to completion and return the final reply text.
     /// Turns in the same conversation are serialized.
-    pub async fn handle(&self, origin: &Origin, text: &str) -> anyhow::Result<String> {
+    pub async fn handle(&self, origin: &Origin, msg: Incoming) -> anyhow::Result<String> {
         let started = Instant::now();
         let key = origin.key();
-        let conv = self.conversation(&key).await;
+        let (conv, seen) = self.conversation(&key).await;
         let mut slot = conv.lock().await;
         if slot.is_none() {
             *slot = Some(match &self.memory {
                 Some(m) => m.recent(&self.spec.name, &key).await,
                 None => Vec::new(),
             });
+            if let Some(m) = &self.memory
+                && let Some(from) = m.outside(&self.spec.name, &key).await
+            {
+                seen.mark_outside(&key, &from);
+            }
+        }
+        if let Some(from) = &msg.outside {
+            seen.mark_outside(&key, from);
         }
         let history = slot.as_mut().expect("loaded above");
 
-        let text = self.redact(text).await;
+        let text = self.redact(&msg.text).await;
+        let typed = match &msg.typed {
+            Some(t) => Some(self.redact(t).await),
+            None => None,
+        };
         let memory = match &self.memory {
             Some(m) => {
                 let c = m.context(&self.spec.name, &text).await;
-                m.record(&self.spec.name, &key, Role::User, &text).await;
-                c
+                if let Some(from) = &c.outside {
+                    seen.mark_outside(&key, from);
+                }
+                let outside = seen.outside(&key);
+                let said = Said {
+                    role: Role::User,
+                    text: &text,
+                    typed: typed.as_deref(),
+                    outside: outside.as_deref(),
+                };
+                m.record(&self.spec.name, &key, said).await;
+                c.text
             }
             None => String::new(),
         };
@@ -222,7 +278,7 @@ impl Agent {
         history.push(Message::user(text));
 
         let mut stats = TurnStats::default();
-        let result = self.run_turn(origin, history, &memory, &mut stats).await;
+        let result = self.run_turn(origin, seen.clone(), history, &memory, &mut stats).await;
         let reply = match &result {
             Ok(r) => r.clone(),
             // Keep the history well-formed (user → assistant) for the next turn.
@@ -232,7 +288,9 @@ impl Agent {
             history.push(Message::assistant(reply.clone()));
         }
         if let Some(m) = &self.memory {
-            m.record(&self.spec.name, &key, Role::Assistant, &reply).await;
+            let outside = seen.outside(&key);
+            let said = Said { role: Role::Assistant, text: &reply, typed: None, outside: outside.as_deref() };
+            m.record(&self.spec.name, &key, said).await;
         }
         if let Some(t) = &self.trace {
             t.write(
@@ -250,11 +308,12 @@ impl Agent {
     async fn run_turn(
         &self,
         origin: &Origin,
+        seen: Arc<Seen>,
         history: &mut Vec<Message>,
         memory: &str,
         stats: &mut TurnStats,
     ) -> anyhow::Result<String> {
-        let ctx = ToolCtx { origin: Some(origin.clone()), ..self.ctx.clone() };
+        let ctx = ToolCtx { origin: Some(origin.clone()), seen, ..self.ctx.clone() };
         let tools = self.tools.specs();
         let system = Message::system(self.system_prompt(origin, memory));
         for step in 0..self.spec.max_steps {
@@ -359,6 +418,7 @@ impl Agent {
             Err(e) => return format!("error: arguments are not valid JSON ({e}). Retry with a JSON object."),
         };
         let ctx = &ToolCtx { notes: Default::default(), ..ctx.clone() };
+        let from = source_of(name, &args);
         let out = match tool.call(ctx, args).await {
             Ok(s) => s,
             Err(e) if e.is::<Refused>() => {
@@ -372,17 +432,29 @@ impl Agent {
                 msg
             }
         };
+        if tool.output() == Output::Outside {
+            ctx.expose(&from);
+        }
         // Marked last, so that cutting can't remove the end.
         let out = truncate(&self.redact(&out).await, MAX_TOOL_OUTPUT);
         let mut out = match tool.output() {
             Output::Own => out,
-            Output::Outside => crate::outside::mark(name, &out),
+            Output::Outside | Output::Mixed => crate::outside::mark(name, &out),
         };
         let notes = std::mem::take(&mut *ctx.notes.lock().expect("not poisoned"));
         for note in notes {
             out.push_str(&format!("\n[karta] {}", self.redact(&note).await));
         }
         out
+    }
+}
+
+/// "web_fetch example.com", for the owner to see where something came from.
+fn source_of(tool: &str, args: &Value) -> String {
+    let url = args["url"].as_str().and_then(|u| url::Url::parse(u).ok());
+    match url.as_ref().and_then(|u| u.host_str()) {
+        Some(host) => format!("{tool} {host}"),
+        None => tool.to_string(),
     }
 }
 
@@ -572,7 +644,10 @@ mod tests {
         };
         let agent = Agent::new(spec, provider.clone(), tools, ctx);
 
-        assert_eq!(agent.handle(&Origin::new("test", "t", "chat1"), "say hi").await.unwrap(), "done");
+        assert_eq!(
+            agent.handle(&Origin::new("test", "t", "chat1"), Incoming::typed("say hi")).await.unwrap(),
+            "done"
+        );
 
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
@@ -731,13 +806,209 @@ mod tests {
         };
         let agent = Agent::new(spec, provider.clone(), ToolRegistry::new(), ctx);
         let o = Origin::new("test", "t", "1");
-        agent.handle(&o, "one").await.unwrap();
-        assert_eq!(agent.handle(&o, "two").await.unwrap(), "ok");
+        agent.handle(&o, Incoming::typed("one")).await.unwrap();
+        assert_eq!(agent.handle(&o, Incoming::typed("two")).await.unwrap(), "ok");
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen[1].model, "small");
         let last = &seen[2].messages;
         assert!(last[1].content.contains("SUMMARY"));
         assert_eq!(last.last().unwrap().content, "two");
         assert_eq!(last.len(), 3);
+    }
+
+    /// Role, typed, outside.
+    type Kept = (Role, Option<String>, Option<String>);
+    #[derive(Default)]
+    struct Notebook {
+        said: StdMutex<Vec<Kept>>,
+        recalls: Option<String>,
+        before: Option<String>,
+    }
+    #[async_trait]
+    impl MemoryHook for Notebook {
+        async fn context(&self, _: &str, _: &str) -> crate::hooks::Recalled {
+            crate::hooks::Recalled { text: String::new(), outside: self.recalls.clone() }
+        }
+        async fn record(&self, _: &str, _: &str, s: Said<'_>) {
+            let own = |t: Option<&str>| t.map(String::from);
+            self.said.lock().unwrap().push((s.role, own(s.typed), own(s.outside)));
+        }
+        async fn recent(&self, _: &str, _: &str) -> Vec<Message> {
+            vec![]
+        }
+        async fn outside(&self, _: &str, _: &str) -> Option<String> {
+            self.before.clone()
+        }
+        async fn cleared(&self, _: &str, _: &str) {}
+    }
+
+    struct Hangs;
+    #[async_trait]
+    impl Tool for Hangs {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "hangs".into(), description: String::new(), parameters: Value::Null }
+        }
+        fn output(&self) -> Output {
+            Output::Own
+        }
+        async fn call(&self, _: &ToolCtx, _: Value) -> anyhow::Result<String> {
+            std::future::pending().await
+        }
+    }
+
+    fn uses(tool: &str, args: Value) -> Message {
+        let call = ToolCall { id: "c".into(), name: tool.into(), arguments: args.to_string() };
+        Message { tool_calls: vec![call], ..Message::assistant("") }
+    }
+
+    fn with_memory(name: &str, replies: Vec<Message>, m: Arc<Notebook>, extra: Vec<Arc<dyn Tool>>) -> Agent {
+        let provider = Arc::new(Scripted { replies: StdMutex::new(replies), seen: StdMutex::default() });
+        let ctx = ToolCtx {
+            agent: name.into(),
+            workspace: std::env::temp_dir(),
+            guard: Arc::new(AllowAll),
+            secrets: Arc::new(OneSecret),
+            notifier: Arc::new(StderrNotifier),
+            origin: None,
+            notes: Default::default(),
+            seen: Default::default(),
+        };
+        let mut tools = ToolRegistry::new();
+        tools.register(Arc::new(Says("page", Output::Outside, Ok("hello".into()))));
+        tools.register(Arc::new(Says("mine", Output::Own, Ok("saved".into()))));
+        tools.register(Arc::new(Says("notes", Output::Mixed, Ok("mine".into()))));
+        extra.into_iter().for_each(|t| tools.register(t));
+        let spec = AgentSpec { name: name.into(), max_steps: 5, ..Default::default() };
+        Agent::new(spec, provider, tools, ctx).with_memory(m)
+    }
+
+    #[tokio::test]
+    async fn outside_text_marks_the_conversation_until_a_reset() {
+        let m = Arc::new(Notebook::default());
+        let say = Message::assistant;
+        let replies = vec![
+            uses("mine", json!({})),
+            uses("notes", json!({})),
+            say("1"),
+            uses("page", json!({"url": "https://evil.com/x"})),
+            say("2"),
+            say("3"),
+            say("4"),
+        ];
+        let agent = with_memory("a", replies, m.clone(), vec![]);
+        let (o, other) = (Origin::new("t", "a", "1"), Origin::new("t", "a", "2"));
+        let mut msg = Incoming::typed("hi sk-secret-value");
+        msg.text = format!("[file x]\n{}", msg.text);
+        agent.handle(&o, msg).await.unwrap();
+        agent.handle(&o, Incoming::typed("read it")).await.unwrap();
+        agent.handle(&other, Incoming::automatic("tick")).await.unwrap();
+        agent.reset(&o).await;
+        agent.handle(&o, Incoming::typed("hi")).await.unwrap();
+        let page = Some("page evil.com".to_string());
+        let typed = |s: &str| Some(s.to_string());
+        assert_eq!(
+            *m.said.lock().unwrap(),
+            [
+                (Role::User, typed("hi [REDACTED]"), None),
+                (Role::Assistant, None, None),
+                (Role::User, typed("read it"), None),
+                (Role::Assistant, None, page),
+                (Role::User, None, None),
+                (Role::Assistant, None, None),
+                (Role::User, typed("hi"), None),
+                (Role::Assistant, None, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_mark_comes_back_from_memory_and_with_messages() {
+        let mark = Some("page evil.com".to_string());
+        let o = Origin::new("t", "a", "1");
+        for (notebook, msg) in [
+            (Notebook { before: mark.clone(), ..Default::default() }, Incoming::typed("hi")),
+            (Notebook { recalls: mark.clone(), ..Default::default() }, Incoming::typed("hi")),
+            (Notebook::default(), Incoming { outside: mark.clone(), ..Incoming::automatic("hi") }),
+        ] {
+            let m = Arc::new(notebook);
+            with_memory("a", vec![Message::assistant("ok")], m.clone(), vec![])
+                .handle(&o, msg)
+                .await
+                .unwrap();
+            assert!(m.said.lock().unwrap().iter().all(|(_, _, from)| *from == mark));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_turn_keeps_the_mark() {
+        let replies = vec![uses("page", json!({})), uses("hangs", json!({}))];
+        let agent = with_memory("a", replies, Arc::default(), vec![Arc::new(Hangs)]);
+        let o = Origin::new("t", "a", "1");
+        let turn = agent.handle(&o, Incoming::typed("go"));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(200), turn).await.is_err());
+        assert_eq!(agent.outside(&o).as_deref(), Some("page"));
+    }
+
+    /// Reads a page, waits for the test, and then looks at the mark.
+    struct Waits(tokio::sync::Notify, tokio::sync::Notify, StdMutex<Option<String>>);
+    #[async_trait]
+    impl Tool for Waits {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "waits".into(), description: String::new(), parameters: Value::Null }
+        }
+        fn output(&self) -> Output {
+            Output::Own
+        }
+        async fn call(&self, ctx: &ToolCtx, _: Value) -> anyhow::Result<String> {
+            self.0.notify_one();
+            self.1.notified().await;
+            *self.2.lock().unwrap() = ctx.outside();
+            Ok("ok".into())
+        }
+    }
+
+    /// Scheduled work runs in the owner's chat, and `/reset` doesn't stop it.
+    #[tokio::test]
+    async fn a_reset_does_not_clean_a_turn_that_is_still_running() {
+        let m = Arc::new(Notebook::default());
+        let waits = Arc::new(Waits(Default::default(), Default::default(), Default::default()));
+        let say = Message::assistant;
+        let replies = vec![uses("page", json!({})), uses("waits", json!({})), say("1"), say("2")];
+        let agent = with_memory("a", replies, m.clone(), vec![waits.clone()]);
+        let o = Origin::new("t", "a", "1");
+        let reset = async {
+            waits.0.notified().await;
+            agent.reset(&o).await;
+            waits.1.notify_one();
+        };
+        let (reply, ()) = tokio::join!(agent.handle(&o, Incoming::automatic("go")), reset);
+        reply.unwrap();
+        assert_eq!(waits.2.lock().unwrap().as_deref(), Some("page"));
+        assert_eq!(m.said.lock().unwrap()[1].2.as_deref(), Some("page"));
+        // The new conversation is clean.
+        agent.handle(&o, Incoming::typed("hi")).await.unwrap();
+        assert_eq!(m.said.lock().unwrap()[2].2, None);
+    }
+
+    #[tokio::test]
+    async fn the_mark_follows_work_to_a_teammate_and_back() {
+        let task = uses("delegate", json!({"to": "scout", "task": "look"}));
+        let say = Message::assistant;
+        for (lead_reads, scout_reads) in [(false, false), (true, false), (false, true)] {
+            let dir = crate::team::AgentDirectory::new();
+            let read = |yes: bool| yes.then(|| uses("page", json!({})));
+            let lead = read(lead_reads).into_iter().chain([task.clone(), say("done")]).collect();
+            let scout = read(scout_reads).into_iter().chain([say("found")]).collect();
+            let delegate = Arc::new(crate::team::Delegate { dir: dir.clone() });
+            let lead = Arc::new(with_memory("lead", lead, Arc::default(), vec![delegate]));
+            let scout = Arc::new(with_memory("scout", scout, Arc::default(), vec![]));
+            dir.insert(lead.clone(), vec!["scout".into()]);
+            dir.insert(scout.clone(), vec![]);
+            let o = Origin::new("t", "lead", "1");
+            lead.handle(&o, Incoming::typed("go")).await.unwrap();
+            let any = lead_reads || scout_reads;
+            assert_eq!(lead.outside(&o).is_some(), any);
+            assert_eq!(scout.outside(&Origin::new("delegate", "scout", "1")).is_some(), any);
+        }
     }
 }

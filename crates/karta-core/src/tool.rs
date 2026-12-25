@@ -90,6 +90,17 @@ impl ToolCtx {
         self.seen.has(&self.conversation(), url)
     }
 
+    /// Someone else's text enters this conversation. `from` says where it came
+    /// from. Only for [`Output::Mixed`]; the agent does it for `Outside`.
+    pub fn expose(&self, from: &str) {
+        self.seen.mark_outside(&self.conversation(), from);
+    }
+
+    /// Where outside text in this conversation last came from, if there is any.
+    pub fn outside(&self) -> Option<String> {
+        self.seen.outside(&self.conversation())
+    }
+
     /// Tell the model something from Karta itself, like how to read on. It goes
     /// after the tool's output, outside the marks, so never put outside text in it.
     pub fn note(&self, text: impl Into<String>) {
@@ -102,6 +113,9 @@ impl ToolCtx {
 pub enum Output {
     /// Possibly someone else: a web page, a file, a command, another agent.
     Outside,
+    /// Marked like `Outside`, but it can also be the owner's or the agent's own.
+    /// The tool calls [`ToolCtx::expose`] when it isn't.
+    Mixed,
     /// Karta itself, and nothing in it was copied from elsewhere.
     Own,
 }

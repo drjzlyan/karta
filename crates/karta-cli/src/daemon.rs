@@ -15,7 +15,7 @@ use karta_core::guard::{ApprovalBroker, ApprovalGuard};
 use karta_core::notify::{Button, Notice};
 use karta_core::secret::parse_handle;
 use karta_core::team::HandoffWatcher;
-use karta_core::{Agent, Origin, SecretStore};
+use karta_core::{Agent, Incoming, Origin, SecretStore};
 use karta_onboard::doctor::{self, Level};
 use karta_scheduler::{Fire, Task};
 use secrecy::ExposeSecret;
@@ -58,12 +58,12 @@ impl Daemon {
     }
 
     /// Run a turn nobody typed. `quiet`: a reply starting with this is not sent.
-    async fn own_turn(&self, origin: Origin, prompt: &str, quiet: Option<&str>) {
+    async fn own_turn(&self, origin: Origin, msg: Incoming, quiet: Option<&str>) {
         let Some(m) = self.members.get(&origin.agent) else {
             warn!(agent = %origin.agent, "scheduled work for an agent that isn't running");
             return;
         };
-        let reply = match m.agent.handle(&origin, prompt).await {
+        let reply = match m.agent.handle(&origin, msg).await {
             Ok(r) => r,
             Err(e) => format!("⚠️ A scheduled task failed: {}", m.agent.redact(&format!("{e:#}")).await),
         };
@@ -122,7 +122,7 @@ impl Daemon {
                      HEARTBEAT_OK.\n\n{}",
                     list.trim()
                 );
-                self.own_turn(origin.clone(), &prompt, Some("HEARTBEAT_OK")).await;
+                self.own_turn(origin.clone(), Incoming::automatic(prompt), Some("HEARTBEAT_OK")).await;
                 if let Some(m) = self.members.get(&def.file.name) {
                     m.agent.reset(&origin).await;
                 }
@@ -206,7 +206,8 @@ impl Fire for Daemon {
             },
         };
         let prompt = format!("[Scheduled task {}, which you set up earlier] {}", t.id, t.prompt);
-        self.own_turn(Origin::new("telegram", &t.agent, chat), &prompt, None).await;
+        let msg = Incoming { outside: t.outside, ..Incoming::automatic(prompt) };
+        self.own_turn(Origin::new("telegram", &t.agent, chat), msg, None).await;
     }
 }
 
@@ -393,6 +394,15 @@ impl CommandHandler for Commands {
             _ => return None,
         };
         Some(Notice { text, buttons, photo: None })
+    }
+
+    async fn pressed(&self, data: &str) -> Option<String> {
+        let id = karta_scheduler::cancel_pressed(data)?;
+        Some(match self.0.get()?.rt.scheduler.cancel_any(id) {
+            Ok(true) => "Task cancelled ✅".into(),
+            Ok(false) => "This task already ran or was cancelled.".into(),
+            Err(e) => format!("I couldn't cancel it: {e:#}"),
+        })
     }
 }
 

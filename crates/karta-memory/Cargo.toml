@@ -15,11 +15,13 @@ serde_json.workspace = true
 serde.workspace = true
 tracing.workspace = true
 chrono.workspace = true
+uuid.workspace = true
 rusqlite.workspace = true
 model2vec-rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+secrecy.workspace = true
 
 [lints]
 workspace = true
