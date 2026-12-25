@@ -94,13 +94,12 @@ pub async fn handle(req: Request<Incoming>, rule: Arc<dyn Rule>) -> Answer {
     };
     if tunnel {
         tokio::spawn(async move {
-            if let Ok(client) = hyper::upgrade::on(req).await {
-                if let Err(e) =
-                    pass(TokioIo::new(client), stream, &site, rule.allows_hidden_names(&site)).await
-                    && !e.is::<std::io::Error>()
-                {
-                    rule.misused(&site, &e);
-                }
+            let Ok(client) = hyper::upgrade::on(req).await else { return };
+            let hidden = rule.allows_hidden_names(&site);
+            match pass(TokioIo::new(client), stream, &site, hidden).await {
+                // A lost connection is nothing to report.
+                Err(e) if !e.is::<std::io::Error>() => rule.misused(&site, &e),
+                _ => {}
             }
         });
         return text(StatusCode::OK, String::new());
