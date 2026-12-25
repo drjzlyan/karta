@@ -121,7 +121,7 @@ impl Tool for Shell {
             description: format!(
                 "Run a shell command (sh -c) in the workspace. Sandbox: {}. Risky commands need owner approval. \
                  Env values may be secret handles like secret://github (resolved at run time, never shown to you). \
-                 New sites ask the owner; package registries are open. Git works over https, not ssh. \
+                 New sites ask the owner; npm's registry is open. Git works over https, not ssh. \
                  Long-running servers should be started through show_preview, not here.",
                 self.sandbox.name()
             ),

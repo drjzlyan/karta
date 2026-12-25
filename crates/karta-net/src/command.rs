@@ -427,7 +427,7 @@ mod tests {
             assert!(a.check(&site(&format!("bad{i}.com"))).await.is_err());
             assert!(a.check(&site(&format!("bad{i}.com"))).await.is_err()); // not asked again
         }
-        assert!(a.check(&site("pypi.org")).await.is_ok(), "known sites still work");
+        assert!(a.check(&site("registry.npmjs.org")).await.is_ok(), "known sites still work");
         assert!(a.check(&site("10.0.0.1")).await.is_err());
         let q = owner.0.lock().unwrap();
         assert_eq!(q.len(), MAX_SITES);

@@ -16,18 +16,11 @@ use url::Url;
 use crate::address::{self, Reach};
 use crate::command::Questions;
 
-/// Only what installing packages needs. Sites that take uploads (github.com,
-/// crates.io, upload.pypi.org) are left out on purpose; npm takes them at the
-/// address it serves downloads from, which can't be helped.
-const BUILT_IN: &[&str] = &[
-    "registry.npmjs.org",
-    "pypi.org",
-    "files.pythonhosted.org",
-    "index.crates.io",
-    "static.crates.io",
-    "proxy.golang.org",
-    "sum.golang.org",
-];
+/// Installing from npm needs no question. It takes uploads at the same address,
+/// which can't be helped. PyPI, crates.io and Go ask like any other site: their
+/// hosting networks let a connection to one site ask for another inside the
+/// encryption, where nothing can check it.
+const BUILT_IN: &[&str] = &["registry.npmjs.org"];
 
 /// Nobody was asked about these.
 pub(crate) fn built_in(site: &Site) -> bool {
@@ -362,8 +355,10 @@ mod tests {
         for no in ["192.168.1.20", "192.168.1.21:8123", "127.0.0.1:80", "[::1]:80"] {
             assert!(p.open(&site(no)).is_err(), "{no}");
         }
-        assert_eq!(p.known(&site("pypi.org"), None), Some(Reach::Public));
-        assert_eq!(p.known(&site("pypi.org:8080"), None), None);
+        assert_eq!(p.known(&site("registry.npmjs.org"), None), Some(Reach::Public));
+        for asks in ["registry.npmjs.org:8080", "pypi.org", "static.crates.io", "proxy.golang.org"] {
+            assert_eq!(p.known(&site(asks), None), None, "{asks}");
+        }
         assert_eq!(p.known(&site("github.com"), None), None);
     }
 }

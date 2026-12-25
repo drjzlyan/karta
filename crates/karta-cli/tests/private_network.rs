@@ -389,16 +389,20 @@ async fn an_mcp_server_installs_and_starts() {
     assert_eq!(t.questions(), Vec::<String>::new());
 }
 
-/// Everyday work, from the sites that need no question.
 #[tokio::test]
-async fn installing_packages_asks_nothing() {
+async fn installing_from_npm_asks_nothing() {
     let Some(t) = trial().filter(|_| online()) else { return };
-    let npm = "npm install --no-audit --no-fund --cache /tmp/npm is-odd 2>&1";
-    let pip = "python3 -m pip download --no-cache-dir --no-deps -d /tmp/pip six 2>&1";
-    let (a, b) = tokio::join!(t.sh(npm), t.sh(pip));
-    for o in [a, b] {
-        assert!(o.status.success(), "{}", out(&o));
-    }
+    let o = t.sh("npm install --no-audit --no-fund --cache /tmp/npm is-odd 2>&1").await;
+    assert!(o.status.success(), "{}", out(&o));
     assert!(t.workspace.join("node_modules/is-odd").exists());
     assert_eq!(t.questions(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn installing_from_pypi_asks_for_its_two_sites() {
+    // Both names have "py" in them.
+    let Some(t) = trial_with("py", Duration::ZERO, "").filter(|_| online()) else { return };
+    let o = t.sh("python3 -m pip download --no-cache-dir --no-deps -d /tmp/pip six 2>&1").await;
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(t.questions(), ["connect to pypi.org", "connect to files.pythonhosted.org"]);
 }
