@@ -255,8 +255,34 @@ async fn artifact_path(
     serve_artifact(&gw, &headers, &id, &rest).await
 }
 
-/// For everything agents write: scripts run, but as a stranger to Karta's pages.
-pub(crate) const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads";
+/// For everything agents write. Scripts run, but as a stranger to Karta's pages,
+/// and they can load from and send to `base`, their own address, only: a page
+/// could otherwise carry something private to another site.
+///
+/// This doesn't cover opening another address, or WebRTC: browsers have no rule for those.
+pub fn page_policy(base: &str) -> String {
+    // Safari doesn't count a sandboxed page's own address as 'self' when a script fetches.
+    let own = format!("'self' {base} {}", base.replacen("http", "ws", 1));
+    [
+        "sandbox allow-scripts allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads",
+        &format!("default-src {own} 'unsafe-inline' 'unsafe-eval' data: blob:"),
+        // The first doesn't cover these.
+        &format!("form-action 'self' {base}"),
+        "base-uri 'self'",
+        "object-src 'none'",
+    ]
+    .join("; ")
+}
+
+/// Send [`page_policy`], and stop the browser from telling other sites about the page.
+pub(crate) fn restrict(h: &mut HeaderMap, base: &str) {
+    // Added to the page's own policy, if it has one, which can only make it stricter.
+    let policy = HeaderValue::try_from(page_policy(base))
+        .unwrap_or(HeaderValue::from_static("sandbox; default-src 'none'"));
+    h.append(header::CONTENT_SECURITY_POLICY, policy);
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_DNS_PREFETCH_CONTROL, HeaderValue::from_static("off"));
+}
 
 /// Agents write these pages. They get an origin of their own (the CSP sandbox),
 /// so their scripts can't read the console's session or act as its user.
@@ -265,7 +291,7 @@ pub(crate) const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-modals
 async fn serve_artifact(gw: &Gateway, headers: &HeaderMap, id: &str, rest: &str) -> Response {
     let mut r = find_artifact(gw, headers, id, rest).await;
     let h = r.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
+    restrict(h, &gw.base_url());
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     r
@@ -553,5 +579,20 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_ne!(r.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn pages_can_only_talk_to_themselves() {
+        let policy = page_policy("https://box.ts.net:8080");
+        let rule = |n: &str| policy.split("; ").find(|d| d.split(' ').next() == Some(n)).unwrap_or_default();
+        assert!(!rule("sandbox").contains("allow-same-origin"));
+        assert_eq!(
+            rule("default-src"),
+            "default-src 'self' https://box.ts.net:8080 wss://box.ts.net:8080 'unsafe-inline' 'unsafe-eval' data: blob:"
+        );
+        assert_eq!(rule("form-action"), "form-action 'self' https://box.ts.net:8080");
+        assert_eq!(rule("base-uri"), "base-uri 'self'");
+        assert_eq!(rule("object-src"), "object-src 'none'");
+        assert!(!policy.contains('*') && !policy.contains("https: "));
     }
 }

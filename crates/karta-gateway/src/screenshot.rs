@@ -56,8 +56,18 @@ pub async fn take_logged(page: Page<'_>) -> Option<(Shot, Vec<String>)> {
             (format!("http://127.0.0.1:{ours}/{}/{name}", server.secret), ours)
         }
     };
+    let picture = async {
+        // Now and then Chrome quits right away without a picture.
+        for _ in 0..2 {
+            match chrome(&bin, &url, ours, port).await {
+                Some(None) => continue,
+                other => return other.flatten(),
+            }
+        }
+        None
+    };
     let png = tokio::select! {
-        png = chrome(&bin, &url, ours, port) => png?,
+        png = picture => png?,
         () = server.clone().serve(listener) => return None,
     };
     let blocked = server.blocked.lock().expect("not poisoned").iter().cloned().collect();
@@ -65,7 +75,8 @@ pub async fn take_logged(page: Page<'_>) -> Option<(Shot, Vec<String>)> {
     Some((Shot { png, blocked }, log))
 }
 
-async fn chrome(bin: &Path, url: &str, proxy: u16, page: u16) -> Option<Vec<u8>> {
+/// The picture, if Chrome took one. The outer `None`: it never finished.
+async fn chrome(bin: &Path, url: &str, proxy: u16, page: u16) -> Option<Option<Vec<u8>>> {
     let dir = std::env::temp_dir().join(format!("karta-shot-{}", crate::short_id()));
     let out = dir.join("shot.png");
     let run = tokio::process::Command::new(bin)
@@ -100,10 +111,10 @@ async fn chrome(bin: &Path, url: &str, proxy: u16, page: u16) -> Option<Vec<u8>>
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .status();
-    let _ = tokio::time::timeout(Duration::from_secs(30), run).await;
+    let ended = tokio::time::timeout(Duration::from_secs(30), run).await.is_ok();
     let png = tokio::fs::read(&out).await.ok();
     let _ = tokio::fs::remove_dir_all(&dir).await;
-    png
+    (ended || png.is_some()).then_some(png)
 }
 
 /// Serves the page's folder, and is the proxy that refuses everything else.

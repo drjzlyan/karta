@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
 
 use crate::Gateway;
-use crate::web::{LOGIN_HEADER, SANDBOX, err, require_identity};
+use crate::web::{LOGIN_HEADER, err, require_identity, restrict};
 
 /// Pages larger than this are passed on without `preview.js`.
 const MAX_PAGE: usize = 16 * 1024 * 1024;
@@ -51,7 +51,7 @@ pub async fn choose(State(gw): State<Arc<Gateway>>, req: Request, next: Next) ->
     let open = gw.open_previews.lock().await.get(&who).cloned();
     match open {
         Some(id) => match gw.previews.address(&id).await {
-            Some((port, cookies)) => forward(port, cookies, req).await,
+            Some((port, cookies)) => forward(port, cookies, req, &gw.base_url()).await,
             None => {
                 gw.open_previews.lock().await.remove(&who);
                 next.run(req).await
@@ -69,7 +69,7 @@ fn from_elsewhere(h: &HeaderMap) -> bool {
     origin != "null" && origin.split_once("://").map(|(_, o)| o) != Some(host)
 }
 
-async fn forward(port: u16, cookies: Cookies, req: Request) -> Response {
+async fn forward(port: u16, cookies: Cookies, req: Request, base: &str) -> Response {
     if from_elsewhere(req.headers()) {
         return err(StatusCode::FORBIDDEN, "Another website can't use this preview.");
     }
@@ -85,7 +85,7 @@ async fn forward(port: u16, cookies: Cookies, req: Request) -> Response {
                 r.headers_mut().insert(allowed, v.clone());
             }
         }
-        finish(r.headers_mut(), sandboxed);
+        finish(r.headers_mut(), sandboxed, base);
         return r;
     }
     // A page the browser shows, not one that a script fetches.
@@ -97,7 +97,7 @@ async fn forward(port: u16, cookies: Cookies, req: Request) -> Response {
     match send(port, &cookies, req).await {
         Ok(mut r) => {
             clean_answer(r.headers_mut(), port, &cookies);
-            finish(r.headers_mut(), sandboxed);
+            finish(r.headers_mut(), sandboxed, base);
             let html = r
                 .headers()
                 .get(header::CONTENT_TYPE)
@@ -112,7 +112,7 @@ async fn forward(port: u16, cookies: Cookies, req: Request) -> Response {
             tracing::warn!(port, "preview did not answer: {e:#}");
             let mut r =
                 err(StatusCode::BAD_GATEWAY, "The app isn't answering. Ask your agent to start it again.");
-            finish(r.headers_mut(), sandboxed);
+            finish(r.headers_mut(), sandboxed, base);
             r
         }
     }
@@ -238,9 +238,8 @@ fn keep_cookie(jar: &mut BTreeMap<String, String>, text: &str) {
 }
 
 /// On everything that goes out, whatever the app says.
-fn finish(h: &mut HeaderMap, sandboxed: bool) {
-    // Added to the app's own policy, which can only make it stricter.
-    h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
+fn finish(h: &mut HeaderMap, sandboxed: bool, base: &str) {
+    restrict(h, base);
     // Different previews live at the same address.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.append(header::VARY, HeaderValue::from_static("Origin"));
@@ -406,8 +405,15 @@ mod tests {
         assert!(status == 200 && page.contains("<title>shop</title>"), "{status} {page}");
         assert!(page.starts_with("<head><script>"), "{page}");
         let policies: Vec<_> = h.get_all("content-security-policy").iter().collect();
-        assert!(policies.iter().any(|p| *p == SANDBOX) && policies.len() == 2, "{policies:?}");
-        assert!(!SANDBOX.contains("allow-same-origin"));
+        assert!(
+            policies.iter().any(|p| *p == crate::web::page_policy(&gw.base_url()).as_str())
+                && policies.len() == 2,
+            "{policies:?}"
+        );
+        assert_eq!(
+            (&h["referrer-policy"], &h["x-dns-prefetch-control"]),
+            (&"no-referrer".parse().unwrap(), &"off".parse().unwrap())
+        );
         for gone in ["set-cookie", "clear-site-data"] {
             assert!(!h.contains_key(gone), "{gone}");
         }
