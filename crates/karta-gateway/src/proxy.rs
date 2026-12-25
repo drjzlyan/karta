@@ -239,7 +239,7 @@ fn keep_cookie(jar: &mut BTreeMap<String, String>, text: &str) {
 
 /// On everything that goes out, whatever the app says.
 fn finish(h: &mut HeaderMap, sandboxed: bool, gw: &Gateway) {
-    restrict(h, &gw.base_url(), &gw.sites);
+    restrict(h, &gw.base_url(), &gw.policy.sites);
     // Different previews live at the same address.
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.append(header::VARY, HeaderValue::from_static("Origin"));
@@ -406,7 +406,7 @@ mod tests {
         assert!(page.starts_with("<head><script>"), "{page}");
         let policies: Vec<_> = h.get_all("content-security-policy").iter().collect();
         assert!(
-            policies.iter().any(|p| *p == crate::web::page_policy(&gw.base_url(), &gw.sites).as_str())
+            policies.iter().any(|p| *p == crate::web::page_policy(&gw.base_url(), &gw.policy.sites).as_str())
                 && policies.len() == 2,
             "{policies:?}"
         );

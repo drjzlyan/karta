@@ -42,6 +42,10 @@ impl Refused {
     pub fn new(why: impl Into<String>) -> Self {
         Self(why.into())
     }
+
+    pub fn why(&self) -> &str {
+        &self.0
+    }
 }
 
 impl std::fmt::Display for Refused {

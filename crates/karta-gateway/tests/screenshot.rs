@@ -197,7 +197,7 @@ async fn approved_sites_load() {
     let shot = take(Page::Port(Server::start(page).port), &sites).await.unwrap();
     assert_eq!((font.requests().len(), evil.requests().len()), (2, 0), "the proxy");
     assert_eq!(shot.blocked, vec![evil.host()]);
-    sites.approve(&Site::parse("fonts.example", 443).unwrap(), "a").unwrap();
+    sites.approve(&Site::parse("fonts.example", 443).unwrap(), "a", None).unwrap();
     assert!(page_policy("http://box.test", &sites).contains(" https://fonts.example "));
 }
 

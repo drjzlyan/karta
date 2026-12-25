@@ -27,7 +27,7 @@ pub fn register_builtin(
     reg.register(Arc::new(fs::WriteFile));
     reg.register(Arc::new(fs::EditFile));
     reg.register(Arc::new(fs::ListDir));
-    reg.register(Arc::new(shell::Shell::new(sandbox, shell::ShellOptions::default())));
+    reg.register(Arc::new(shell::Shell::new(sandbox, policy.clone(), shell::ShellOptions::default())));
     reg.register(Arc::new(web::WebFetch::new(policy)));
     reg.register(Arc::new(web::WebSearchTool { backend: search }));
     reg.register(Arc::new(web::LookAtImage { vision }));

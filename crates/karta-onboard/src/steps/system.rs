@@ -43,7 +43,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
 }
 
 fn sandbox_works(ob: &Onboard) -> bool {
-    karta_tools::detect_sandbox(&ob.paths.state_dir(), &[]).isolated()
+    let network = karta_tools::sandbox::Network::from_config(&ob.cfg.network);
+    network.is_ok_and(|n| karta_tools::detect_sandbox(&ob.paths.state_dir(), &[], n).isolated())
 }
 
 const APPARMOR_SYSCTL: &str = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";

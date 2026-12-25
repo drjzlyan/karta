@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use karta_core::config::GatewayConfig;
 use karta_core::secret::SecretStore;
-use karta_net::policy::Sites;
+use karta_net::policy::Policy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, oneshot};
 
@@ -64,7 +64,7 @@ pub struct Gateway {
     pub cfg: GatewayConfig,
     pub vault: Arc<dyn SecretStore>,
     pub previews: PreviewManager,
-    pub sites: Arc<Sites>,
+    pub policy: Arc<Policy>,
     state_dir: PathBuf,
     logins: Mutex<BTreeSet<String>>,
     secret_requests: Mutex<HashMap<String, SecretRequest>>,
@@ -90,7 +90,7 @@ impl Gateway {
         vault: Arc<dyn SecretStore>,
         previews: PreviewManager,
         state_dir: impl Into<PathBuf>,
-        sites: Arc<Sites>,
+        policy: Arc<Policy>,
     ) -> Arc<Self> {
         let state_dir = state_dir.into();
         let mut logins: BTreeSet<String> = cfg.allowed_logins.iter().cloned().collect();
@@ -104,7 +104,7 @@ impl Gateway {
             cfg,
             vault,
             previews,
-            sites,
+            policy,
             state_dir,
             logins: Mutex::new(logins),
             secret_requests: Mutex::new(HashMap::new()),

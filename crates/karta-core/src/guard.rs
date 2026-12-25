@@ -58,6 +58,8 @@ pub enum Decision {
 #[async_trait]
 pub trait Guard: Send + Sync {
     async fn check(&self, action: &Action) -> Decision;
+    /// A site was blocked without a question, or after a no. Only for the log.
+    fn blocked(&self, _agent: &str, _site: &str, _why: &str) {}
 }
 
 /// Allows everything. Only for tests and explicit `--yolo` local runs.
@@ -98,6 +100,10 @@ impl Guard for AuditGuard {
             );
         }
         decision
+    }
+
+    fn blocked(&self, agent: &str, site: &str, why: &str) {
+        self.log.write("blocked", serde_json::json!({"agent": agent, "site": site, "why": why}));
     }
 }
 

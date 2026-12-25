@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::preview::render_diff;
 use crate::screenshot::{Page, take};
 use crate::{Artifact, Gateway, TOKEN_TTL};
+use karta_net::command::Asked;
 use karta_net::policy::Sites;
 
 pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) {
@@ -294,10 +295,10 @@ impl ShowPreview {
                 let photo = match ext.as_str() {
                     "png" | "jpg" | "jpeg" | "webp" => tokio::fs::read(&target).await.ok(),
                     "html" | "htm" | "svg" => {
-                        picture(Page::File(&target), &self.gw.sites, &mut blocked, &mut unseen).await
+                        picture(Page::File(&target), &self.gw.policy.sites, &mut blocked, &mut unseen).await
                     }
                     _ if index.is_file() => {
-                        picture(Page::File(&index), &self.gw.sites, &mut blocked, &mut unseen).await
+                        picture(Page::File(&index), &self.gw.policy.sites, &mut blocked, &mut unseen).await
                     }
                     _ => None,
                 };
@@ -331,15 +332,27 @@ impl ShowPreview {
                 }
                 ctx.authorize(
                     "show_preview",
-                    format!("start dev server `{command}` in {} on port {port}", target.display()),
+                    format!(
+                        "start dev server `{command}` in {} on port {port}{}",
+                        target.display(),
+                        karta_tools::shell::warning(self.sandbox.as_ref())
+                    ),
                     karta_tools::shell::risk_of(command, self.sandbox.as_ref(), false),
                 )
                 .await?;
                 let id = again.map_or_else(|| slug(title), String::from);
-                let info =
-                    self.gw.previews.start(&id, title, command, &target, port, self.sandbox.as_ref()).await?;
+                let why = format!(
+                    "For the preview \"{title}\": {}\nKarta can't see what is sent there.",
+                    karta_tools::web::cut(command, 300)
+                );
+                let asked = Asked::by(&self.gw.policy, ctx, why);
+                let sandbox = self.sandbox.as_ref();
+                let info = self.gw.previews.start(&id, title, command, &target, port, sandbox, &asked).await;
+                asked.report().into_iter().for_each(|line| ctx.note(line));
+                let info = info?;
                 let photo =
-                    picture(Page::Port(info.dev_port), &self.gw.sites, &mut blocked, &mut unseen).await;
+                    picture(Page::Port(info.dev_port), &self.gw.policy.sites, &mut blocked, &mut unseen)
+                        .await;
                 (id, info.url, photo, format!("\nLogs: {base}/p/{}/logs", info.id), true)
             }
             other => bail!("unknown kind `{other}` (server, diff, file)"),
@@ -537,7 +550,7 @@ mod tests {
             vault.clone(),
             PreviewManager::new(cfg, dir.path().into()),
             dir.path(),
-            Default::default(),
+            karta_net::policy::Policy::new(Arc::default()),
         );
         let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
         owner.gw.set(gw.clone()).ok();
@@ -577,7 +590,7 @@ mod tests {
             vault.clone(),
             PreviewManager::new(cfg, dir.path().into()),
             dir.path(),
-            Default::default(),
+            karta_net::policy::Policy::new(Arc::default()),
         );
         let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
         let ctx = ToolCtx {

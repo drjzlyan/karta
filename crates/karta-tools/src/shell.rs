@@ -8,11 +8,14 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use karta_core::secret::parse_handle;
 use karta_core::{Risk, Tool, ToolCtx, ToolSpec};
+use karta_net::command::Asked;
+use karta_net::policy::Policy;
 use regex::RegexSet;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
 use crate::fs::confine;
+use crate::web::cut;
 use crate::{Sandbox, arg_str};
 
 const MAX_OUTPUT: usize = 30_000;
@@ -91,12 +94,22 @@ pub fn risk_of(cmd: &str, sandbox: &dyn Sandbox, uses_secrets: bool) -> Risk {
 
 pub struct Shell {
     sandbox: Arc<dyn Sandbox>,
+    policy: Arc<Policy>,
     opts: ShellOptions,
 }
 
+/// Added to the question when nothing holds a command back.
+pub fn warning(sandbox: &dyn Sandbox) -> &'static str {
+    if sandbox.isolated() {
+        ""
+    } else {
+        "\n[no sandbox here: it can reach everything on this machine, and any site]"
+    }
+}
+
 impl Shell {
-    pub fn new(sandbox: Arc<dyn Sandbox>, opts: ShellOptions) -> Self {
-        Self { sandbox, opts }
+    pub fn new(sandbox: Arc<dyn Sandbox>, policy: Arc<Policy>, opts: ShellOptions) -> Self {
+        Self { sandbox, policy, opts }
     }
 }
 
@@ -108,6 +121,7 @@ impl Tool for Shell {
             description: format!(
                 "Run a shell command (sh -c) in the workspace. Sandbox: {}. Risky commands need owner approval. \
                  Env values may be secret handles like secret://github (resolved at run time, never shown to you). \
+                 New sites ask the owner; package registries are open. Git works over https, not ssh. \
                  Long-running servers should be started through show_preview, not here.",
                 self.sandbox.name()
             ),
@@ -141,9 +155,17 @@ impl Tool for Shell {
         if !secrets.is_empty() {
             summary.push_str(&format!("\n[with secrets: {}]", secrets.join(", ")));
         }
+        summary.push_str(warning(self.sandbox.as_ref()));
         ctx.authorize("shell", summary, risk_of(cmd, self.sandbox.as_ref(), !secrets.is_empty())).await?;
-        let out =
-            crate::sandbox::run(self.sandbox.as_ref(), cmd, &ctx.workspace, &cwd, &env, timeout).await?;
+        let asked = Asked::by(
+            &self.policy,
+            ctx,
+            format!("While running: {}\nKarta can't see what is sent there.", cut(cmd, 300)),
+        );
+        let sandbox = self.sandbox.as_ref();
+        let out = crate::sandbox::run(sandbox, cmd, &ctx.workspace, &cwd, &env, timeout, Some(&asked)).await;
+        asked.report().into_iter().for_each(|line| ctx.note(line));
+        let out = out?;
         let mut text = String::from_utf8_lossy(&out.stdout).to_string();
         let err = String::from_utf8_lossy(&out.stderr);
         if !err.trim().is_empty() {
@@ -224,7 +246,7 @@ pub(crate) mod tests {
             notes: Default::default(),
             seen: Default::default(),
         };
-        let sh = Shell::new(Arc::new(Unconfined), ShellOptions::default());
+        let sh = Shell::new(Arc::new(Unconfined), Policy::new(Arc::default()), ShellOptions::default());
 
         let out = sh
             .call(&ctx, json!({"command": "echo $TOK | wc -c; pwd", "env": {"TOK": "secret://tok"}}))

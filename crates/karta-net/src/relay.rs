@@ -4,6 +4,9 @@
 //! expect a proxy on a TCP port, so this listens on one and passes every
 //! connection to that socket. It holds no rules: Karta, on the other end,
 //! decides what gets through.
+//!
+//! For previews it also keeps connections to Karta ready. When someone opens
+//! the app, Karta sends a byte on one, and the relay joins it with the app.
 
 use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt;
@@ -11,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream, UnixStream};
 
 /// Where the relay listens inside the sandbox.
 pub const PORT: u16 = 61080;
@@ -20,6 +23,10 @@ pub const PORT: u16 = 61080;
 /// The sockets' names in the directory Karta mounts.
 pub const OUT: &str = "out.sock";
 pub const IN: &str = "in.sock";
+/// Karta sends this to use a waiting connection; the relay repeats it if the app answers.
+pub(crate) const OPEN: u8 = 1;
+/// How many connections wait at a time.
+const READY: usize = 8;
 
 /// Lets Karta reach a server the command runs, for previews.
 pub struct Inbound {
@@ -37,20 +44,12 @@ async fn run_on(port: u16, out: &Path, inbound: Option<Inbound>, argv: &[OsStrin
     // Listen before the command starts, so its first request can't come too early.
     let l = TcpListener::bind(("127.0.0.1", port)).await.context("listening for the command")?;
     let outbound = forward_tcp_to_unix(l, out.to_path_buf());
-    let inbound = match inbound {
-        Some(i) => {
-            let l = UnixListener::bind(&i.socket)
-                .with_context(|| format!("listening on {}", i.socket.display()))?;
-            Some(forward_unix_to_tcp(l, i.port))
-        }
-        None => None,
-    };
     let mut command = tokio::process::Command::new(program);
     command.args(args);
     // The forwarding never ends by itself; it stops when the command does.
     let status = tokio::select! {
         status = command.status() => status.with_context(|| format!("starting {}", program.display()))?,
-        () = async { tokio::join!(outbound, async { if let Some(i) = inbound { i.await } }); } => {
+        () = async { tokio::join!(outbound, async { if let Some(i) = inbound { serve_app(i.socket, i.port).await } }); } => {
             anyhow::bail!("the relay stopped")
         }
     };
@@ -69,14 +68,32 @@ async fn forward_tcp_to_unix(l: TcpListener, to: PathBuf) {
     }
 }
 
-async fn forward_unix_to_tcp(l: UnixListener, port: u16) {
+/// Keep [`READY`] connections to Karta waiting for visitors.
+pub(crate) async fn serve_app(socket: PathBuf, port: u16) {
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(READY));
     loop {
-        match l.accept().await {
-            Ok((from, _)) => {
-                tokio::spawn(async move { join(from, TcpStream::connect(("127.0.0.1", port)).await).await });
+        let slot = slots.clone().acquire_owned().await.expect("never closed");
+        let Ok(mut karta) = UnixStream::connect(&socket).await else {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        tokio::spawn(async move {
+            let mut start = [0];
+            let started = karta.read_exact(&mut start).await;
+            drop(slot); // in use, or gone: get another one ready
+            if started.is_err() {
+                return;
             }
-            Err(e) => accept_failed(e).await,
-        }
+            // Some dev servers listen only on `::1` when told `localhost`.
+            let app = match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(app) => Ok(app),
+                Err(_) => TcpStream::connect(("::1", port)).await,
+            };
+            let answer = if app.is_ok() { OPEN } else { 0 };
+            if karta.write_all(&[answer]).await.is_ok() {
+                join(karta, app).await;
+            }
+        });
     }
 }
 
@@ -99,7 +116,7 @@ async fn accept_failed(e: std::io::Error) {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
 
     use super::*;
 
@@ -120,9 +137,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passes_connections_both_ways() {
+    async fn passes_connections_on() {
         let dir = tempfile::tempdir().unwrap();
-        let (out, inn) = (dir.path().join("out.sock"), dir.path().join("in.sock"));
+        let out = dir.path().join("out.sock");
 
         let karta = UnixListener::bind(&out).unwrap();
         tokio::spawn(async move {
@@ -132,13 +149,5 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         tokio::spawn(forward_tcp_to_unix(l, out));
         assert_eq!(read_all(TcpStream::connect(("127.0.0.1", port)).await.unwrap()).await, "from karta");
-
-        let app = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let app_port = app.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            app.accept().await.unwrap().0.write_all(b"from app").await.unwrap();
-        });
-        tokio::spawn(forward_unix_to_tcp(UnixListener::bind(&inn).unwrap(), app_port));
-        assert_eq!(read_all(UnixStream::connect(&inn).await.unwrap()).await, "from app");
     }
 }

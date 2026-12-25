@@ -28,6 +28,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 #[async_trait]
 pub trait Rule: Send + Sync {
     async fn check(&self, site: &Site) -> anyhow::Result<Reach>;
+    /// It was allowed, but the connection failed.
+    fn failed(&self, _site: &Site, _why: &anyhow::Error) {}
 }
 
 pub type Answer = Response<BoxBody<Bytes, hyper::Error>>;
@@ -78,6 +80,7 @@ pub async fn handle(req: Request<Incoming>, rule: &dyn Rule) -> Answer {
     let stream = match connect(&site, reach).await {
         Ok(s) => s,
         Err(e) => {
+            rule.failed(&site, &e);
             return text(StatusCode::BAD_GATEWAY, format!("Karta could not connect to {site}: {e:#}\n"));
         }
     };

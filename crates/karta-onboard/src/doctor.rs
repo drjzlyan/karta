@@ -75,7 +75,15 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
         }
     };
 
-    let sandbox = karta_tools::detect_sandbox(&paths.state_dir(), &[]);
+    let network = karta_tools::sandbox::Network::from_config(&cfg.network).unwrap_or_default();
+    let open = matches!(network, karta_tools::sandbox::Network::Shared);
+    r.add(
+        !open,
+        Level::Warn,
+        "agents' commands contact only approved sites",
+        "remove `commands = \"open\"` under [network] in config.toml; until then they can contact any site",
+    );
+    let sandbox = karta_tools::detect_sandbox(&paths.state_dir(), &[], network);
     r.add(
         sandbox.isolated(),
         Level::Warn,

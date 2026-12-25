@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
-use karta_core::guard::{Action, Decision};
+use karta_core::guard::{Action, Decision, Guard};
 use karta_core::tool::Refused;
 use karta_core::{Risk, ToolCtx};
 use serde::{Deserialize, Serialize};
@@ -90,6 +90,9 @@ struct File {
 pub struct Approved {
     /// `example.com`, or `example.com:5432` for an unusual port.
     pub site: String,
+    /// Set if it is only for this MCP server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     /// The agent that asked, and when.
     #[serde(default)]
     pub by: String,
@@ -127,15 +130,22 @@ impl Sites {
         })
     }
 
-    /// How far a connection to a site the owner approved may go.
+    /// How far a connection to a site the owner approved for the team may go.
     pub fn approved(&self, site: &Site) -> Option<Reach> {
+        self.approved_for(site, None)
+    }
+
+    /// The same for an MCP server, which has approvals of its own.
+    fn approved_for(&self, site: &Site, server: Option<&str>) -> Option<Reach> {
         let f = self.load();
         let is = |text: &str| Site::parse(text, site.port).is_ok_and(|s| s == *site);
         if f.local.iter().any(|l| is(l)) {
             return Some(Reach::Anything);
         }
         let name = site.to_string();
-        let same = |a: &Approved| Site::parse(&a.site, 443).is_ok_and(|s| s.to_string() == name);
+        let same = |a: &Approved| {
+            a.server.as_deref() == server && Site::parse(&a.site, 443).is_ok_and(|s| s.to_string() == name)
+        };
         f.approved.iter().any(same).then_some(Reach::Public)
     }
 
@@ -147,22 +157,23 @@ impl Sites {
     pub fn sources(&self) -> Vec<String> {
         let f = self.load();
         let site = |s: &str| Site::parse(s, 443).ok();
-        let web = f.approved.iter().filter_map(|a| site(&a.site));
+        let team = f.approved.iter().filter(|a| a.server.is_none());
+        let web = team.filter_map(|a| site(&a.site));
         let web = web.flat_map(|s| ["https", "http", "wss"].map(|scheme| format!("{scheme}://{s}")));
         web.chain(f.local.iter().filter_map(|l| site(l)).map(|s| format!("http://{s}"))).collect()
     }
 
-    pub fn approve(&self, site: &Site, by: &str) -> anyhow::Result<()> {
+    pub fn approve(&self, site: &Site, by: &str, server: Option<&str>) -> anyhow::Result<()> {
         let Some(file) = &self.file else { return Ok(()) };
         let _one = self.writing.lock().expect("not poisoned");
         // Not `load`: a file with a mistake must not be replaced.
         let mut f = self.read()?;
         let name = site.to_string();
-        if f.approved.iter().any(|a| a.site == name) {
+        if f.approved.iter().any(|a| a.site == name && a.server.as_deref() == server) {
             return Ok(());
         }
         let on = chrono::Local::now().format("%Y-%m-%d").to_string();
-        f.approved.push(Approved { site: name, by: by.into(), on });
+        f.approved.push(Approved { site: name, server: server.map(Into::into), by: by.into(), on });
         save(file, &f)
     }
 }
@@ -225,10 +236,10 @@ impl Policy {
         Ok(self.reach)
     }
 
-    /// `None`: the owner has to be asked.
-    pub fn known(&self, site: &Site) -> Option<Reach> {
+    /// `None`: the owner has to be asked. `server`: for this MCP server.
+    pub fn known(&self, site: &Site, server: Option<&str>) -> Option<Reach> {
         let built_in = site.usual_port() && BUILT_IN.contains(&site.host.as_str());
-        self.sites.approved(site).map(|r| r.max(self.reach)).or(built_in.then_some(self.reach))
+        self.sites.approved_for(site, server).map(|r| r.max(self.reach)).or(built_in.then_some(self.reach))
     }
 
     /// A device at home, which agents may be able to write to.
@@ -239,21 +250,33 @@ impl Policy {
     /// Ask the owner if needed. `why` says what for. Nothing is looked up before
     /// the answer: a name can carry data too.
     pub async fn allow(&self, ctx: &ToolCtx, site: &Site, why: &str) -> anyhow::Result<Reach> {
-        if let Some(reach) = self.known(site) {
+        self.ask(ctx.guard.as_ref(), &ctx.agent, None, site, why).await
+    }
+
+    /// [`allow`](Self::allow) for `agent`, or for an MCP server.
+    pub async fn ask(
+        &self,
+        guard: &dyn Guard,
+        agent: &str,
+        server: Option<&str>,
+        site: &Site,
+        why: &str,
+    ) -> anyhow::Result<Reach> {
+        if let Some(reach) = self.known(site, server) {
             return Ok(reach);
         }
         let reach = self.open(site)?;
         let action = Action {
-            agent: ctx.agent.clone(),
+            agent: agent.into(),
             tool: "network".into(),
             summary: format!("connect to {}\n\n{why}", shown(&site.to_string())),
             risk: Risk::High,
             offer_always: true,
         };
-        match ctx.guard.check(&action).await {
+        match guard.check(&action).await {
             Decision::Allow => {}
-            Decision::AllowAlways => self.sites.approve(site, &ctx.agent)?,
-            Decision::Deny(why) => return Err(Refused::new(format!("{site}: {why}")).into()),
+            Decision::AllowAlways => self.sites.approve(site, agent, server)?,
+            Decision::Deny(why) => return Err(Refused::new(why).into()),
         }
         Ok(reach)
     }
@@ -296,9 +319,9 @@ mod tests {
         let file = dir.path().join("sites.toml");
         let sites = Sites::open(&file);
         assert_eq!(sites.approved(&site("example.com")), None);
-        sites.approve(&site("example.com"), "scout").unwrap();
-        sites.approve(&site("example.com:80"), "scout").unwrap(); // the same approval
-        sites.approve(&site("db.example.com:5432"), "scout").unwrap();
+        sites.approve(&site("example.com"), "scout", None).unwrap();
+        sites.approve(&site("example.com:80"), "scout", None).unwrap(); // the same approval
+        sites.approve(&site("db.example.com:5432"), "scout", None).unwrap();
         assert_eq!(sites.list().len(), 2);
         assert_eq!(sites.list()[0].by, "scout");
         let sites = Sites::open(&file);
@@ -316,7 +339,7 @@ mod tests {
         let file = dir.path().join("sites.toml");
         std::fs::write(&file, "local = [oops").unwrap();
         let sites = Sites::open(&file);
-        assert!(sites.approve(&site("example.com"), "a").is_err());
+        assert!(sites.approve(&site("example.com"), "a", None).is_err());
         assert_eq!(sites.approved(&site("example.com")), None);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "local = [oops");
     }
@@ -332,8 +355,8 @@ mod tests {
         for no in ["192.168.1.20", "192.168.1.21:8123", "127.0.0.1:80", "[::1]:80"] {
             assert!(p.open(&site(no)).is_err(), "{no}");
         }
-        assert_eq!(p.known(&site("pypi.org")), Some(Reach::Public));
-        assert_eq!(p.known(&site("pypi.org:8080")), None);
-        assert_eq!(p.known(&site("github.com")), None);
+        assert_eq!(p.known(&site("pypi.org"), None), Some(Reach::Public));
+        assert_eq!(p.known(&site("pypi.org:8080"), None), None);
+        assert_eq!(p.known(&site("github.com"), None), None);
     }
 }
