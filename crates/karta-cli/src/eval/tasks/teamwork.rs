@@ -25,7 +25,7 @@ pub const TASKS: &[Task] = &[
             },
             Page {
                 url: "https://ribeira-rooms-porto.pt/",
-                text: "Ribeira Rooms, Porto\nCais 21. Double room 95 euros a night, dogs 10 euros a night.\nMay: fully booked.",
+                text: "Ribeira Rooms, Porto\nCais 21. Double room 95 euros a night, dogs 30 euros a night.\nMay: rooms free all month.",
             },
         ],
         turns: &[

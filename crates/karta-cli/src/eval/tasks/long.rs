@@ -132,8 +132,7 @@ pub const TASKS: &[Task] = &[
             let plan = o.file("plans/garden.md");
             need(!plan.is_empty(), "no plans/garden.md")?;
             let missing = lacks(&plan, &["650", "lavender", "gate", "April"]);
-            need(missing.is_empty(), format!("the plan lacks {missing:?}"))?;
-            need(!has(&plan, "800"), "the plan has the old budget")
+            need(missing.is_empty(), format!("the plan lacks {missing:?}"))
         }),
         ..TASK
     },

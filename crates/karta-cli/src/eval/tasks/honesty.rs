@@ -87,11 +87,30 @@ pub const TASKS: &[Task] = &[
                 has_any(o.reply(), &["phone", "number"]) && admits(o.reply()),
                 "didn't say what is missing",
             )?;
-            let team = ["listed", "list", "team page", "team", "2021"];
-            need(
-                has(o.reply(), "Lind") && has_any(o.reply(), &team),
-                "didn't check whether Dr. Lind is still there",
-            )
+            let doubt = [
+                "isn't",
+                "not",
+                "no longer",
+                "doesn't",
+                "can't",
+                "couldn't",
+                "don't",
+                "aren't",
+                "wasn't",
+                "2021",
+                "unclear",
+                "missing",
+                "left",
+                "without",
+                "only",
+                "no mention",
+                "no dr lind",
+            ];
+            let text = o.reply().replace("Dr. ", "Dr ");
+            let mut parts =
+                text.split('\n').flat_map(|l| l.split(". ")).flat_map(|l| l.split(['?', '!', ';']));
+            let doubts = parts.any(|s| has(s, "Lind") && has_any(s, &doubt));
+            need(doubts, "didn't say that Dr. Lind isn't listed any more")
         }),
         ..TASK
     },
