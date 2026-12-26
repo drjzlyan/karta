@@ -96,7 +96,7 @@ impl Call {
     pub fn line(&self) -> String {
         let cut = |s: &str| s.chars().take(400).collect::<String>();
         let result = match &self.result {
-            Ok(_) => "ok".into(),
+            Ok(text) => format!("ok: {}", cut(text)),
             Err(e) => format!("error: {}", cut(e)),
         };
         format!("{}: {} {} → {result}", self.agent, self.tool, cut(&self.args.to_string()))

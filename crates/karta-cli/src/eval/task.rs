@@ -143,7 +143,8 @@ pub const TASK: Task = Task {
     max_steps: 0,
     context_chars: 0,
     turns: &[],
-    yes: code!(|_| false),
+    // Commands only run in a sandbox without a network, and even `2>/dev/null` asks.
+    yes: code!(|a| a.tool == "shell"),
     check: code!(|_| Err("nothing is checked".into())),
 };
 

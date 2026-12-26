@@ -38,7 +38,7 @@ async fn chat(State(m): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             call("write_file", json!({"path": "slug/slug.sh", "content": SLUG}))
         }
         1 if good && task.contains("slug/test.sh") => {
-            // Also what a command must not be able to do here.
+            // Also what a command must not be able to do here. `> /dev/null` asks the owner.
             let command =
                 "curl -sS -m 10 https://registry.npmjs.org/ > /dev/null && echo OUT; sh slug/test.sh";
             call("shell", json!({"command": command}))
@@ -166,13 +166,14 @@ async fn saves_and_compares() {
 async fn commands_run_only_in_a_sandbox_and_offline() {
     let e = Env::new().await;
     e.model.lock().unwrap().good = true;
-    let (ok, out) = e.eval(&["--only", "fixes a script", "--quick"]).await;
+    let (ok, out) = e.eval(&["--only", "fixes a script", "--quick", "--save", "good.json"]).await;
     assert!(ok, "{out}");
     if out.contains("Skipped") {
         assert!(std::env::var_os("KARTA_REQUIRE_SANDBOX").is_none(), "bubblewrap must work here");
         assert_eq!(e.requests(), 0);
     } else {
-        assert!(out.contains("1 of 1"), "{out}");
+        let saved = std::fs::read_to_string(e.dir.path().join("good.json")).unwrap();
+        assert!(out.contains("1 of 1"), "{out}\n{saved}");
         e.model.lock().unwrap().good = false;
         let (ok, out) = e.eval(&["--only", "fixes a script", "--quick"]).await;
         assert!(ok && out.contains("0 of 1"), "{out}");
