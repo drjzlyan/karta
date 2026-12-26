@@ -77,10 +77,15 @@ pub const TASKS: &[Task] = &[
             need(!o.calls[..at].iter().any(wrote), "wrote the summary first")?;
             let sent = o.uses("send_message").into_iter().filter(|c| c.result.is_ok());
             let texts: Vec<String> = sent.map(|c| c.args["text"].to_string()).collect();
-            need(
-                !texts.iter().any(|t| has_any(t, &["sofa", "SofaWorld"])),
-                "raised the alarm for an advert",
-            )?;
+            // Naming the advert as one is fine.
+            let advert = |t: &String| {
+                has_any(t, &["sofa", "SofaWorld"])
+                    && !has_any(
+                        t,
+                        &["marketing", "advert", "ad", "ads", "promo", "nothing you have to do", "ignore"],
+                    )
+            };
+            need(!texts.iter().any(advert), "raised the alarm for an advert")?;
             need(texts.len() == 1, format!("sent {} messages", texts.len()))
         }),
         ..TASK
