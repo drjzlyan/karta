@@ -787,20 +787,6 @@ async fn every_kind_of_turn_says_its_situation() {
     }
 }
 
-/// Only agents that can hand work over are told how.
-#[tokio::test]
-async fn leads_are_told_how_to_hand_over() {
-    for task in tasks::all() {
-        let model = Script::new(vec![say("ok"); 4]);
-        run_once(task, &setup(), model.clone()).await;
-        let sent = model.requests.lock().unwrap();
-        let Some(system) = sent.iter().find(|r| !r.tools.is_empty()).map(|r| &r.messages[0].content) else {
-            panic!("{} sent nothing", task.name)
-        };
-        assert_eq!(system.contains("you answer for the result"), !task.mates.is_empty(), "{}", task.name);
-    }
-}
-
 #[tokio::test]
 async fn nothing_real_happens() {
     let marker = std::env::temp_dir().join(format!("karta-eval-{}", std::process::id()));

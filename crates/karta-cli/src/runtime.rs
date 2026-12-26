@@ -326,12 +326,7 @@ impl karta_core::hooks::PromptSection for TeamSection {
         if self.lines.is_empty() || agent != self.me {
             return String::new();
         }
-        format!(
-            "Your teammates (hand them work with `delegate`):\n{}\n\
-             Do small things yourself. When you hand work over, give the goal, all facts and paths, the limits, and what \
-             \"done\" looks like. Check what comes back before you pass it on: you answer for the result.",
-            self.lines.join("\n")
-        )
+        format!("Your teammates (hand them work with `delegate`):\n{}", self.lines.join("\n"))
     }
 }
 
