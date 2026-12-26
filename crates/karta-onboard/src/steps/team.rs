@@ -3,7 +3,7 @@
 use karta_core::config::load_agents;
 
 use super::TOOL_NAMES;
-use crate::team::{self, MemberSpec, TeamSpec};
+use crate::team::{self, TeamSpec};
 use crate::{Onboard, ui};
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
@@ -78,22 +78,7 @@ pub fn add_member(ob: &Onboard, name: &str) -> anyhow::Result<()> {
 fn single() -> anyhow::Result<TeamSpec> {
     let name = ui::input("Agent name (lowercase)", "main")?.to_lowercase();
     let role = ui::input("Role", "personal assistant")?;
-    Ok(TeamSpec {
-        team_name: name.clone(),
-        members: vec![MemberSpec {
-            name,
-            role,
-            lead: true,
-            model_role: "main".into(),
-            tools: vec!["*".into()],
-            skills: vec![],
-            soul:
-                "You are a calm, capable personal agent. You prefer doing over describing, verify your work, \
-                   show results with show_preview, and keep your owner informed with short, concrete updates."
-                    .into(),
-            delegates_to: vec![],
-        }],
-    })
+    Ok(TeamSpec { team_name: name.clone(), members: vec![team::only_member(&name, &role)] })
 }
 
 /// The owner's wish, with what is known about them and about new bots.
