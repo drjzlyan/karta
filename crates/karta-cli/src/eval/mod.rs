@@ -1,0 +1,244 @@
+//! `karta eval`: how well do agents work with this model, and did a change help?
+//!
+//! Every run is a real agent, built the way the service builds it, in a new and
+//! temporary Karta home ([`world`]). Checks are code ([`tasks`]). Results can be
+//! saved and compared ([`report`]).
+
+mod report;
+mod task;
+mod tasks;
+#[cfg(test)]
+mod tests;
+mod world;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::bail;
+use karta_core::Provider;
+use karta_core::config::KartaPaths;
+use karta_providers::describe_quota;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::runtime::connect;
+use report::{Report, Run, TaskResult, Verdict, compare};
+use task::Task;
+use world::{Meter, Setup, play};
+
+/// Runs at the same time.
+const AT_ONCE: usize = 4;
+/// A run that takes longer is given up.
+const LIMIT: Duration = Duration::from_secs(15 * 60);
+/// This many failures of the provider in a row, and the rest is not tried.
+const GIVE_UP: u32 = 4;
+
+pub struct Options {
+    /// Role or model id.
+    pub model: String,
+    pub runs: usize,
+    /// Only tasks with one of these in their name.
+    pub only: Vec<String>,
+    pub aside: bool,
+    pub save: Option<PathBuf>,
+    pub against: Option<PathBuf>,
+}
+
+fn chosen(only: &[String], aside: bool) -> Vec<&'static Task> {
+    let named = |t: &Task| only.iter().any(|o| t.name.contains(o.as_str()));
+    tasks::all().filter(|t| if only.is_empty() { t.aside == aside } else { named(t) }).collect()
+}
+
+/// Every task `runs` times. Returns false if it had to stop early.
+pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
+    let (mut config, _, provider) = connect(&paths).await?;
+    let model = config.models.resolve(&opts.model);
+    config.models.roles.insert("main".into(), model.clone());
+
+    let mut tasks = chosen(&opts.only, opts.aside);
+    if tasks.is_empty() {
+        let names: Vec<&str> = tasks::all().map(|t| t.name).collect();
+        bail!("no such task. There are:\n- {}", names.join("\n- "));
+    }
+    let mut report = Report {
+        karta: env!("CARGO_PKG_VERSION").into(),
+        provider: config.provider.kind.clone(),
+        model: model.clone(),
+        small_model: config.models.resolve("small"),
+        at: chrono::Local::now().to_rfc3339(),
+        finished: true,
+        tasks: Vec::new(),
+    };
+    // Whatever can go wrong with the files, before anything is spent.
+    let before = opts.against.as_deref().map(Report::load).transpose()?;
+    if let Some(b) = &before {
+        report.same_model(b)?;
+    }
+    if let Some(path) = &opts.save {
+        if path.exists() {
+            bail!("{} exists; choose another name", path.display());
+        }
+        if path.parent().is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
+            bail!("the folder of {} doesn't exist", path.display());
+        }
+    }
+
+    if !world::has_sandbox()? {
+        let skipped: Vec<&str> = tasks.iter().filter(|t| t.commands).map(|t| t.name).collect();
+        if !skipped.is_empty() {
+            println!("Skipped, because commands need a sandbox and there is none here:");
+            skipped.iter().for_each(|n| println!("- {n}"));
+            println!();
+        }
+        tasks.retain(|t| !t.commands);
+        if tasks.is_empty() {
+            return Ok(true);
+        }
+    }
+    if opts.only.is_empty() && !opts.aside {
+        let n = tasks::all().filter(|t| t.aside).count();
+        println!(
+            "{n} more tasks are set aside, so nobody fits the prompts to them (--set-aside runs them).\n"
+        );
+    }
+    let expected: u32 = tasks.iter().map(|t| t.requests).sum::<u32>() * opts.runs as u32;
+    println!("{model}: {} tasks, {} times each, about {expected} model requests.", tasks.len(), opts.runs);
+    match provider.quotas().await.ok().as_ref().and_then(describe_quota) {
+        Some(q) => println!("Your agents share this plan: {q}.\n"),
+        None => println!("This provider doesn't say what is left of a plan.\n"),
+    }
+
+    let setup = Setup { config, provider: provider.clone() };
+    let quotas = provider.clone();
+    let started = Instant::now();
+    let done = run_all(&tasks, opts.runs, setup, provider).await?;
+    report.finished = done.finished;
+    report.tasks = done.tasks;
+
+    println!("\n{}Took {} minutes.", report.show(), started.elapsed().as_secs().div_ceil(60));
+    // Plans may count requests in their own way.
+    if let Some(q) = quotas.quotas().await.ok().as_ref().and_then(describe_quota) {
+        println!("Your plan now: {q}.");
+    }
+    if let Some(why) = &done.stopped {
+        println!("\nStopped early: {why}\nWhat did run is counted above.");
+    }
+    if let Some(path) = &opts.save {
+        report.save(path)?;
+        println!("Saved to {}.", path.display());
+    }
+    if let Some(before) = &before {
+        if !before.finished {
+            println!("The saved eval had stopped early.");
+        }
+        println!("\n{}", compare(before, &report)?.show());
+    }
+    Ok(report.finished)
+}
+
+struct Done {
+    tasks: Vec<TaskResult>,
+    finished: bool,
+    stopped: Option<String>,
+}
+
+/// More of the same won't help: no key, no plan, no such model.
+fn hopeless(error: &str) -> bool {
+    [401, 402, 403, 404, 429].iter().any(|code| error.contains(&format!("returned {code}")))
+}
+
+async fn run_all(
+    tasks: &[&'static Task],
+    runs: usize,
+    setup: Setup,
+    chat: Arc<dyn Provider>,
+) -> anyhow::Result<Done> {
+    let slots = Arc::new(Semaphore::new(AT_ONCE));
+    let (stop, in_a_row) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+    let mut all = JoinSet::new();
+    // All tasks once, then all again: stopping early leaves something of each.
+    for _ in 0..runs {
+        for (i, task) in tasks.iter().copied().enumerate() {
+            let (slots, setup, chat) = (slots.clone(), setup.clone(), chat.clone());
+            let (stop, in_a_row) = (stop.clone(), in_a_row.clone());
+            all.spawn(async move {
+                let _slot = slots.acquire_owned().await.expect("never closed");
+                if stop.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let run = run_once(task, &setup, chat).await;
+                match &run.verdict {
+                    Verdict::Invalid(why) => {
+                        let n = in_a_row.fetch_add(1, Ordering::SeqCst) + 1;
+                        if hopeless(why) || n >= GIVE_UP {
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    _ => in_a_row.store(0, Ordering::SeqCst),
+                }
+                Some((i, run))
+            });
+        }
+    }
+    let total = tasks.len() * runs;
+    let mut results: Vec<TaskResult> = tasks
+        .iter()
+        .map(|t| TaskResult {
+            name: t.name.into(),
+            group: t.group,
+            fingerprint: t.fingerprint(),
+            runs: Vec::new(),
+        })
+        .collect();
+    let (mut n, mut last_error) = (0, None);
+    while let Some(r) = all.join_next().await {
+        let Some((i, run)) = r? else { continue };
+        n += 1;
+        let (sign, why) = match &run.verdict {
+            Verdict::Passed => ("✅", None),
+            Verdict::Failed(why) => ("❌", Some(why)),
+            Verdict::Invalid(why) => {
+                last_error = Some(why.clone());
+                ("⚠️", Some(why))
+            }
+        };
+        println!("[{n}/{total}] {sign} {} ({:.0} s, {} requests)", tasks[i].name, run.secs, run.requests);
+        if let Some(why) = why {
+            println!("      {}", why.chars().take(300).collect::<String>().replace('\n', " "));
+        }
+        results[i].runs.push(run);
+    }
+    results.retain(|t| !t.runs.is_empty());
+    let stopped = stop.load(Ordering::SeqCst).then(|| last_error.unwrap_or_default());
+    Ok(Done { tasks: results, finished: stopped.is_none(), stopped })
+}
+
+async fn run_once(task: &Task, setup: &Setup, chat: Arc<dyn Provider>) -> Run {
+    let (meter, started) = (Meter::new(chat), Instant::now());
+    let outcome = play(task, setup, meter.clone(), LIMIT).await;
+    let count = meter.count();
+    let (replies, calls) = match &outcome {
+        Ok(o) => (o.replies.clone(), o.calls.iter().map(world::Call::line).collect()),
+        Err(_) => Default::default(),
+    };
+    let verdict = match (outcome, count.errors.first()) {
+        // Also if the agent went on: it may have missed a summary.
+        (_, Some(e)) => Verdict::Invalid(e.clone()),
+        (Err(e), None) => Verdict::Invalid(format!("{e:#}")),
+        (Ok(o), None) => match (task.check.run)(&o) {
+            Ok(()) => Verdict::Passed,
+            Err(why) => Verdict::Failed(why),
+        },
+    };
+    Run {
+        verdict,
+        requests: count.requests,
+        prompt_tokens: count.usage.prompt_tokens,
+        completion_tokens: count.usage.completion_tokens,
+        secs: started.elapsed().as_secs_f32(),
+        replies,
+        calls,
+    }
+}

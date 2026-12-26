@@ -117,12 +117,8 @@ impl Daemon {
                     continue;
                 }
                 let origin = Origin::new("heartbeat", &def.file.name, owner.to_string());
-                let prompt = format!(
-                    "[Heartbeat] Go through this checklist. If nothing needs your owner's attention, answer exactly \
-                     HEARTBEAT_OK.\n\n{}",
-                    list.trim()
-                );
-                self.own_turn(origin.clone(), Incoming::automatic(prompt), Some("HEARTBEAT_OK")).await;
+                let msg = Incoming::automatic(heartbeat_prompt(&list));
+                self.own_turn(origin.clone(), msg, Some(NOTHING_TO_SAY)).await;
                 if let Some(m) = self.members.get(&def.file.name) {
                     m.agent.reset(&origin).await;
                 }
@@ -205,10 +201,27 @@ impl Fire for Daemon {
                 None => return warn!("scheduled task {} has nobody to report to", t.id),
             },
         };
-        let prompt = format!("[Scheduled task {}, which you set up earlier] {}", t.id, t.prompt);
+        let prompt = scheduled_prompt(&t.id, &t.prompt);
         let msg = Incoming { outside: t.outside, ..Incoming::automatic(prompt) };
         self.own_turn(Origin::new("telegram", &t.agent, chat), msg, None).await;
     }
+}
+
+/// The whole answer when a checklist has nothing for the owner.
+pub const NOTHING_TO_SAY: &str = "HEARTBEAT_OK";
+
+/// What an agent is sent to go through its `HEARTBEAT.md`.
+pub fn heartbeat_prompt(list: &str) -> String {
+    format!(
+        "[Heartbeat] Go through this checklist. If nothing needs your owner's attention, answer exactly \
+         {NOTHING_TO_SAY}.\n\n{}",
+        list.trim()
+    )
+}
+
+/// What an agent is sent when a task it scheduled is due.
+pub fn scheduled_prompt(id: &str, prompt: &str) -> String {
+    format!("[Scheduled task {id}, which you set up earlier] {prompt}")
 }
 
 /// Long handoffs are cut in the group; the agents still see all of it.

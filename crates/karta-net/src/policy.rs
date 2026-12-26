@@ -252,23 +252,33 @@ pub struct Policy {
     pub sites: Arc<Sites>,
     /// How far a site may lead that isn't listed as local. `Anything` only in tests.
     reach: Reach,
+    offline: bool,
     pub(crate) questions: Mutex<Questions>,
 }
 
 impl Policy {
     pub fn new(sites: Arc<Sites>) -> Arc<Self> {
-        Arc::new(Self { sites, reach: Reach::Public, questions: Mutex::default() })
+        Arc::new(Self { sites, reach: Reach::Public, offline: false, questions: Mutex::default() })
+    }
+
+    /// Nothing can be reached, whatever anyone approves. For `karta eval`.
+    pub fn offline() -> Arc<Self> {
+        let (sites, questions) = Default::default();
+        Arc::new(Self { sites, reach: Reach::Public, offline: true, questions })
     }
 
     /// Treats this machine as a public site, because test servers run on it.
     #[doc(hidden)]
     pub fn for_tests(sites: Arc<Sites>) -> Arc<Self> {
-        Arc::new(Self { sites, reach: Reach::Anything, questions: Mutex::default() })
+        Arc::new(Self { sites, reach: Reach::Anything, offline: false, questions: Mutex::default() })
     }
 
     /// For what needs no approval (an address the agent didn't make up, or a
     /// picture on a page): any public site, and what the owner listed as local.
     pub fn open(&self, site: &Site) -> anyhow::Result<Reach> {
+        if self.offline {
+            return Err(Refused::new("there is no network here").into());
+        }
         if let Some(Reach::Anything) = self.sites.approved(site) {
             return Ok(Reach::Anything);
         }
@@ -291,6 +301,9 @@ impl Policy {
 
     /// `None`: the owner has to be asked. `server`: for this MCP server.
     pub fn known(&self, site: &Site, server: Option<&str>) -> Option<Reach> {
+        if self.offline {
+            return None;
+        }
         let built_in = built_in(site);
         self.sites.approved_for(site, server).map(|r| r.max(self.reach)).or(built_in.then_some(self.reach))
     }
@@ -443,6 +456,16 @@ mod tests {
         assert!(sites.approve(&site("example.com"), "a", None).is_err());
         assert_eq!(sites.approved(&site("example.com")), None);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "local = [oops");
+    }
+
+    #[tokio::test]
+    async fn offline_reaches_nothing_even_when_approved() {
+        let p = Policy::offline();
+        for s in ["registry.npmjs.org", "example.com"] {
+            assert_eq!(p.known(&site(s), None), None);
+            assert!(p.open(&site(s)).is_err());
+            assert!(p.ask(&karta_core::guard::AllowAll, "a", None, &site(s), "").await.is_err());
+        }
     }
 
     #[test]
