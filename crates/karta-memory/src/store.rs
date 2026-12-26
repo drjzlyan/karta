@@ -11,7 +11,6 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 /// The first version. Later changes are in [`MIGRATIONS`].
 const SCHEMA: &str = "
-PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 CREATE TABLE IF NOT EXISTS episodes(
@@ -194,6 +193,24 @@ const NEXT_COL: usize = 11;
 
 const EPISODE_COLS: &str = "e.id, e.ts, e.conversation, e.role, e.text, e.typed, e.outside";
 
+/// Switch to write-ahead logging, which the file then remembers. If two programs
+/// do this at once, SQLite fails at once instead of waiting for the busy timeout,
+/// because each could be waiting for the other.
+fn use_wal(db: &Connection) -> anyhow::Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        match db.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())) {
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && started.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            done => return done.context("switching memory.db to write-ahead logging"),
+        }
+    }
+}
+
 /// Copy the database first, then bring it up to date. The service and
 /// `karta chat` may do this at the same time.
 fn migrate(db: &mut Connection, path: &Path, existed: bool) -> anyhow::Result<()> {
@@ -251,6 +268,7 @@ impl Store {
         let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let existed = db.table_exists(None, "facts")?;
+        use_wal(&db)?;
         db.execute_batch(SCHEMA)?;
         migrate(&mut db, path, existed)?;
         let store = Self { db };
@@ -829,14 +847,17 @@ INSERT INTO state VALUES('consolidated:a', '1');
 
     #[test]
     fn two_programs_can_upgrade_at_once() {
-        let d = tempfile::tempdir().unwrap();
-        let path = d.path().join("m.db");
-        Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
-        std::thread::scope(|t| {
-            for h in [0, 1].map(|_| t.spawn(|| Store::open(&path).map(|s| s.facts("a").unwrap().len()))) {
-                assert_eq!(h.join().unwrap().unwrap(), 1);
-            }
-        });
+        // Several times, as it depends on who comes first.
+        for _ in 0..20 {
+            let d = tempfile::tempdir().unwrap();
+            let path = d.path().join("m.db");
+            Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
+            std::thread::scope(|t| {
+                for h in [0, 1].map(|_| t.spawn(|| Store::open(&path).map(|s| s.facts("a").unwrap().len()))) {
+                    assert_eq!(h.join().unwrap().unwrap(), 1);
+                }
+            });
+        }
     }
 
     #[test]
