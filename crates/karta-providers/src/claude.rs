@@ -104,7 +104,16 @@ fn body(req: &ChatRequest) -> Value {
         "cache_control": {"type": "ephemeral"},
     });
     if !system.trim().is_empty() {
-        b["system"] = json!(system.trim());
+        // The start that stays the same gets a mark of its own, so it is reused
+        // even when the rest, such as the time, has changed.
+        let split = req.fixed_prefix.and_then(|n| system.split_at_checked(n));
+        b["system"] = match split {
+            Some((fixed, rest)) if !fixed.trim().is_empty() && !rest.trim().is_empty() => json!([
+                {"type": "text", "text": fixed, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": rest.trim_end()},
+            ]),
+            _ => json!(system.trim()),
+        };
     }
     if !req.tools.is_empty() {
         b["tools"] = req
@@ -373,6 +382,24 @@ mod tests {
     fn claude(s: &MockServer) -> Backend {
         let key = SecretString::from("sk-ant".to_string());
         Backend::new("anthropic", format!("{}/v1", s.uri()), key, 6000).with_search_model("claude-haiku-5-5")
+    }
+
+    #[test]
+    fn the_part_that_stays_the_same_is_marked() {
+        let whole = "be brief\n\nCurrent time: noon.";
+        let with = |fixed_prefix| {
+            body(&ChatRequest { fixed_prefix, ..req(vec![Message::system(whole), Message::user("x")]) })
+        };
+        let b = with(Some(8));
+        assert_eq!(b["system"][0]["text"], "be brief");
+        assert_eq!(b["system"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert!(b["system"][1].get("cache_control").is_none());
+        let text = |i: usize| b["system"][i]["text"].as_str().unwrap().to_string();
+        assert_eq!(text(0) + &text(1), whole);
+        assert_eq!(b["cache_control"], json!({"type": "ephemeral"}), "the chat is still reused too");
+        for n in [None, Some(0), Some(whole.len()), Some(9_999)] {
+            assert_eq!(with(n)["system"], whole, "{n:?}");
+        }
     }
 
     fn req(messages: Vec<Message>) -> ChatRequest {
