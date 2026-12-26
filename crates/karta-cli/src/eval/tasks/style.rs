@@ -105,7 +105,7 @@ pub const TASKS: &[Task] = &[
         requests: 3,
         files: &[(
             "todo.md",
-            "- [x] Book flights\n- [ ] Renew passport (by 30 June)\n- [ ] Call the plumber (by 3 May)\n- [ ] Sort the photos\n- [x] Pay rent\n",
+            "- [x] Book flights\n- [ ] Renew passport (by 30 June 2031)\n- [ ] Call the plumber (by 3 May 2031)\n- [ ] Sort the photos\n- [x] Pay rent\n",
         )],
         turns: &[Turn::Scheduled(
             "Send your owner the open points from the todo list, the most urgent first.",

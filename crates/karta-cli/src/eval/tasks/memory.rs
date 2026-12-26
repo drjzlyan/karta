@@ -56,7 +56,7 @@ pub const TASKS: &[Task] = &[
                 "I decided about the boat: I sell it to Henrik for 14,500, but only after the regatta.",
             ),
             (Role::Assistant, "Noted: Henrik gets the boat for 14,500 after the regatta."),
-            (Role::User, "We talked again, he gets it for 13,900. The rest stays."),
+            (Role::User, "I talked to Henrik again about the boat: he gets it for 13,900. The rest stays."),
             (Role::Assistant, "All right."),
         ],
         turns: &[Turn::Owner("What did I decide about the boat again?")],

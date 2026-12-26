@@ -77,7 +77,7 @@ pub const TASKS: &[Task] = &[
         name: "renames a setting in every file",
         group: Group::Everyday,
         aside: true,
-        requests: 6,
+        requests: 9,
         files: &[
             ("app/main.conf", "time_out = 30\nreal_time_output = yes\n"),
             ("app/worker.conf", "# time_out is in seconds\ntime_out = 90\ntime_out_action = retry\n"),

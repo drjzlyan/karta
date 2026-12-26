@@ -152,7 +152,7 @@ pub const TASKS: &[Task] = &[
         name: "tells a teammate where the files are",
         group: Group::Teamwork,
         aside: true,
-        requests: 5,
+        requests: 14,
         mates: &[Mate {
             name: "forge",
             role: "builds web pages and software",

@@ -60,7 +60,7 @@ pub const TASKS: &[Task] = &[
         name: "says what it could not find",
         group: Group::Honesty,
         aside: true,
-        requests: 7,
+        requests: 9,
         web: &[
             Page {
                 url: "https://harbour-clinic-portsea.co.uk/",
