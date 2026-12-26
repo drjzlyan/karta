@@ -113,6 +113,7 @@ impl Memory {
                 tool_choice: Some(tool.name.clone()),
                 max_tokens: Some(8_000),
                 background: true,
+                ..Default::default()
             };
             let r = async {
                 let r = self.provider.chat(req).await?;

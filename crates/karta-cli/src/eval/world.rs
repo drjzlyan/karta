@@ -28,7 +28,7 @@ use karta_vault::FileVault;
 use serde_json::{Value, json};
 
 use super::task::{Mate, Page, Task, Turn};
-use crate::daemon::{heartbeat_prompt, scheduled_prompt};
+use crate::daemon::{heartbeat, scheduled};
 use crate::runtime::{Parts, Runtime};
 
 /// The owner's private chat.
@@ -547,13 +547,9 @@ pub async fn play(
                     agent.owner_typed(&on("telegram"), text);
                     (on("telegram"), Incoming::typed(*text))
                 }
-                Turn::Handed(text) => {
-                    (on("delegate"), Incoming::automatic(karta_core::team::handed_over(LEAD, text)))
-                }
-                Turn::Scheduled(text) => {
-                    (on("telegram"), Incoming::automatic(scheduled_prompt("4f1c22", text)))
-                }
-                Turn::Checklist(text) => (on("heartbeat"), Incoming::automatic(heartbeat_prompt(text))),
+                Turn::Handed(text) => (on("delegate"), Incoming::handoff(LEAD, text)),
+                Turn::Scheduled(text) => (on("telegram"), scheduled("4f1c22", text)),
+                Turn::Checklist(text) => (on("heartbeat"), heartbeat(text)),
             };
             replies.push(agent.handle(&origin, msg).await?);
         }
