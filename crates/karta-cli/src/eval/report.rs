@@ -26,6 +26,11 @@ pub struct Run {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub secs: f32,
+    /// What the agent answered and did, to see why a check failed.
+    #[serde(default)]
+    pub replies: Vec<String>,
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -273,8 +278,15 @@ mod tests {
     use super::*;
 
     fn task(name: &str, group: Group, passed: usize, failed: usize) -> TaskResult {
-        let run =
-            |verdict| Run { verdict, requests: 4, prompt_tokens: 900, completion_tokens: 100, secs: 2.0 };
+        let run = |verdict| Run {
+            verdict,
+            requests: 4,
+            prompt_tokens: 900,
+            completion_tokens: 100,
+            secs: 2.0,
+            replies: vec![],
+            calls: vec![],
+        };
         let mut runs = vec![run(Verdict::Passed); passed];
         runs.extend(vec![run(Verdict::Failed("no".into())); failed]);
         TaskResult { name: name.into(), group, fingerprint: "f".into(), runs }

@@ -91,6 +91,18 @@ pub struct Call {
     pub result: Result<String, String>,
 }
 
+impl Call {
+    /// For the saved results.
+    pub fn line(&self) -> String {
+        let cut = |s: &str| s.chars().take(400).collect::<String>();
+        let result = match &self.result {
+            Ok(_) => "ok".into(),
+            Err(e) => format!("error: {}", cut(e)),
+        };
+        format!("{}: {} {} → {result}", self.agent, self.tool, cut(&self.args.to_string()))
+    }
+}
+
 type Log<T> = Arc<Mutex<Vec<T>>>;
 
 fn push<T>(log: &Log<T>, item: T) {

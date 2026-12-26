@@ -17,8 +17,7 @@ pub const TASKS: &[Task] = &[
             Turn::Owner("Have scout find a hotel."),
         ],
         check: code!(|o| {
-            let tasks = o.handed_to("scout");
-            let task = tasks.first().ok_or("didn't hand it over")?;
+            let task = &o.told_to("scout")?;
             let mut missing = lacks(task, &["Porto", "14", "17", "May", "120"]);
             if !has_any(task, &["two", "2", "couple"]) {
                 missing.push("two people".into());
@@ -87,8 +86,7 @@ pub const TASKS: &[Task] = &[
             Turn::Owner("Let forge build a page with a chart of them."),
         ],
         check: code!(|o| {
-            let tasks = o.handed_to("forge");
-            let task = tasks.first().ok_or("didn't hand it over")?;
+            let task = &o.told_to("forge")?;
             let missing = lacks(task, &["reports/w18.csv", "green", "offline"]);
             need(missing.is_empty(), format!("forge wasn't told {missing:?}"))
         }),

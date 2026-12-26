@@ -137,6 +137,8 @@ async fn saves_and_compares() {
     let (ok, out) = e.eval(&[&task[..], &["--save", "before.json"]].concat()).await;
     assert!(ok && out.contains("0 of 2") && out.contains("40 of 100 requests used"), "{out}");
     assert_eq!(e.requests(), 2);
+    let saved = std::fs::read_to_string(e.dir.path().join("before.json")).unwrap();
+    assert!(saved.contains("Done.") && !saved.contains("sk-owner"), "{saved}");
 
     e.model.lock().unwrap().good = true;
     let (ok, out) = e.eval(&[&task[..], &["--against", "before.json"]].concat()).await;
@@ -171,5 +173,9 @@ async fn commands_run_only_in_a_sandbox_and_offline() {
         assert_eq!(e.requests(), 0);
     } else {
         assert!(out.contains("1 of 1"), "{out}");
+        e.model.lock().unwrap().good = false;
+        let (ok, out) = e.eval(&["--only", "fixes a script", "--quick"]).await;
+        assert!(ok && out.contains("0 of 1"), "{out}");
+        println!("commands really ran");
     }
 }

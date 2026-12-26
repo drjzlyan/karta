@@ -214,6 +214,10 @@ async fn run_once(task: &Task, setup: &Setup, chat: Arc<dyn Provider>) -> Run {
     let (meter, started) = (Meter::new(chat), Instant::now());
     let outcome = play(task, setup, meter.clone(), LIMIT).await;
     let count = meter.count();
+    let (replies, calls) = match &outcome {
+        Ok(o) => (o.replies.clone(), o.calls.iter().map(world::Call::line).collect()),
+        Err(_) => Default::default(),
+    };
     let verdict = match (outcome, count.errors.first()) {
         // Also if the agent went on: it may have missed a summary.
         (_, Some(e)) => Verdict::Invalid(e.clone()),
@@ -229,5 +233,7 @@ async fn run_once(task: &Task, setup: &Setup, chat: Arc<dyn Provider>) -> Run {
         prompt_tokens: count.usage.prompt_tokens,
         completion_tokens: count.usage.completion_tokens,
         secs: started.elapsed().as_secs_f32(),
+        replies,
+        calls,
     }
 }

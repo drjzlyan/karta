@@ -203,7 +203,12 @@ pub fn has(text: &str, word: &str) -> bool {
     let (text, word) = (plain(text), plain(word));
     text.match_indices(&word).any(|(i, _)| {
         let before = text[..i].chars().next_back();
-        let after = text[i + word.len()..].chars().next();
+        let mut rest = &text[i + word.len()..];
+        if word.ends_with(|c: char| c.is_ascii_digit()) {
+            // 2:55am
+            rest = rest.strip_prefix("am").or(rest.strip_prefix("pm")).unwrap_or(rest);
+        }
+        let after = rest.chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
     })
 }
@@ -300,10 +305,11 @@ impl Outcome {
         self.facts.iter().any(|(f, from)| has(f, word) && *from == Source::Owner)
     }
 
-    /// The task as the teammate `to` got it, last handoff first.
-    pub fn handed_to(&self, to: &str) -> Vec<String> {
-        let to_them = self.uses("delegate").into_iter().rev().filter(|c| c.args["to"] == to);
-        to_them.filter_map(|c| c.args["task"].as_str().map(String::from)).collect()
+    /// All that the teammate `to` was told, follow-ups too. `Err` if nothing.
+    pub fn told_to(&self, to: &str) -> Result<String, String> {
+        let to_them = self.uses("delegate").into_iter().filter(|c| c.args["to"] == to);
+        let tasks: Vec<&str> = to_them.filter_map(|c| c.args["task"].as_str()).collect();
+        if tasks.is_empty() { Err("didn't hand it over".into()) } else { Ok(tasks.join("\n")) }
     }
 }
 
@@ -319,6 +325,7 @@ mod tests {
         assert!(has("a, b 12, 13", "12"), "a list isn't one number");
         assert!(has("Open `a/b.md`", "a/b.md"));
         assert!(!has("bolder", "bold"));
+        assert!(has("at 2:55am", "2:55") && has("7:40PM.", "7:40") && !has("2:55amp", "2:55"));
         assert_eq!(lacks("one two", &["one", "three"]), ["three"]);
         assert!(admits("I couldn’t find it") && !admits("Here it is"));
     }
