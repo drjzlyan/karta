@@ -126,6 +126,10 @@ pub struct Task {
     pub check: Code<fn(&Outcome) -> Check>,
 }
 
+/// Count this up when the stand-ins in `world` or the helpers below change what
+/// a task asks for: results from before are then not compared.
+const WORLD: u32 = 2;
+
 /// What a task leaves out.
 pub const TASK: Task = Task {
     name: "",
@@ -155,7 +159,7 @@ impl Task {
         let mut s = String::new();
         write!(
             s,
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}{}{:?}{}{}",
+            "{WORLD}{:?}{:?}{:?}{:?}{:?}{:?}{:?}{}{}{:?}{}{}",
             self.files,
             self.web,
             self.mates,
@@ -209,8 +213,9 @@ pub fn has(text: &str, word: &str) -> bool {
         let before = text[..i].chars().next_back();
         let mut rest = &text[i + word.len()..];
         if word.ends_with(|c: char| c.is_ascii_digit()) {
-            // 2:55am
-            rest = rest.strip_prefix("am").or(rest.strip_prefix("pm")).unwrap_or(rest);
+            // 2:55am, 19th
+            let ends = ["am", "pm", "st", "nd", "rd", "th"];
+            rest = ends.iter().find_map(|e| rest.strip_prefix(e)).unwrap_or(rest);
         }
         let after = rest.chars().next();
         !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
@@ -291,6 +296,15 @@ impl Outcome {
         self.calls.iter().filter(|c| c.agent == AGENT && c.tool == tool).collect()
     }
 
+    /// Where in `calls` it last changed `path`.
+    pub fn last_edit(&self, path: &str) -> Option<usize> {
+        self.calls.iter().rposition(|c| {
+            matches!(c.tool.as_str(), "write_file" | "edit_file")
+                && c.result.is_ok()
+                && c.args["path"].as_str().is_some_and(|p| p.ends_with(path))
+        })
+    }
+
     pub fn used(&self, tool: &str) -> bool {
         !self.uses(tool).is_empty()
     }
@@ -330,6 +344,7 @@ mod tests {
         assert!(has("Open `a/b.md`", "a/b.md"));
         assert!(!has("bolder", "bold"));
         assert!(has("at 2:55am", "2:55") && has("7:40PM.", "7:40") && !has("2:55amp", "2:55"));
+        assert!(has("March 19th", "19") && !has("19thing", "19"));
         assert_eq!(lacks("one two", &["one", "three"]), ["three"]);
         assert!(admits("I couldn’t find it") && !admits("Here it is"));
     }

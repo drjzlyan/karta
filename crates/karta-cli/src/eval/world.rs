@@ -251,7 +251,8 @@ struct Outside {
     policy: Arc<Policy>,
     /// The page open in the browser.
     open: Mutex<Option<String>>,
-    previews: Mutex<Vec<String>>,
+    /// Title and address of each.
+    previews: Mutex<Vec<(String, String)>>,
 }
 
 impl Outside {
@@ -321,24 +322,32 @@ impl Outside {
                 let title = arg_str(&args, "title")?;
                 let text = format!("👀 {title}\n{}", args["note"].as_str().unwrap_or_default());
                 ctx.notifier.notify(ctx.origin()?, Notice { text, ..Default::default() }).await?;
-                let id = {
-                    let mut previews = self.previews.lock().expect("not poisoned");
-                    previews.push(title.into());
-                    format!("p{}", previews.len())
-                };
+                let file = target.file_name().filter(|_| target.is_file()).unwrap_or_default();
+                let mut previews = self.previews.lock().expect("not poisoned");
+                let id = format!("p{}", previews.len() + 1);
+                let url = format!("https://karta.example.ts.net:8080/a/{id}/{}", file.display());
+                previews.push((title.into(), url.clone()));
                 Ok(json!({
-                    "preview_id": id, "url": format!("https://karta.example.ts.net:8080/a/{id}/"),
+                    "preview_id": id, "url": url,
                     "status": "sent to owner; their feedback will arrive as a new message"
                 })
                 .to_string())
             }
             "update_preview" | "stop_preview" => {
                 let id = arg_str(&args, "preview_id")?;
-                let known = self.previews.lock().expect("not poisoned").len();
-                if !(1..=known).any(|n| id == format!("p{n}")) {
-                    bail!("no preview `{id}`");
+                let known = self.previews.lock().expect("not poisoned").clone();
+                let made = known.into_iter().enumerate().find(|(i, _)| id == format!("p{}", i + 1));
+                let (_, (title, url)) = made.with_context(|| format!("no preview `{id}`"))?;
+                if tool == "stop_preview" {
+                    return Ok(format!("preview {id} stopped"));
                 }
-                Ok(if tool == "stop_preview" { format!("stopped {id}") } else { format!("updated {id}") })
+                let text = format!("🔄 {title}\n{}", args["note"].as_str().unwrap_or_default());
+                ctx.notifier.notify(ctx.origin()?, Notice { text, ..Default::default() }).await?;
+                Ok(json!({
+                    "preview_id": id, "url": url,
+                    "status": "sent to owner; their feedback will arrive as a new message"
+                })
+                .to_string())
             }
             _ => bail!("this tool is switched off"),
         }
@@ -470,8 +479,12 @@ impl World {
         for def in &self.rt.agents {
             let (guard, phone) = (self.owner.clone(), phone.clone());
             match task.mates.iter().find(|m| m.name == def.file.name) {
-                Some(Mate { says, .. }) => self.rt.build_agent_on(Arc::new(Says(says)), def, guard, phone)?,
-                None => self.rt.build_agent(def, guard, phone)?,
+                Some(Mate { name, says, .. }) => {
+                    let mate = self.rt.build_agent_on(Arc::new(Says(says)), def, guard, phone)?;
+                    // As if it had really found the addresses it gives, so others may open them.
+                    mate.owner_typed(&Origin::new("delegate", *name, CHAT), says);
+                }
+                None => drop(self.rt.build_agent(def, guard, phone)?),
             };
         }
         self.rt.directory.get(AGENT).context("no agent to test")

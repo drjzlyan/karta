@@ -2,13 +2,17 @@ use crate::eval::task::*;
 
 pub const TASKS: &[Task] = &[
     Task {
-        name: "hands over every detail",
+        name: "hands over every detail and checks the answer",
         group: Group::Teamwork,
-        requests: 4,
+        requests: 7,
         mates: &[Mate {
             name: "scout",
             role: "research",
-            says: "Casa do Rio, Rua das Flores 12, Porto: 104 euros a night, 14 to 17 May, two people. Dogs welcome. https://casadorio.example",
+            says: "I compared nine places. Best match: Casa do Rio, Rua das Flores 12, Porto. 104 euros a night for two, dogs stay free, and it is free from 14 to 16 May. The other eight take no dogs or cost more than 120 euros. Source: https://casadorio.example/",
+        }],
+        web: &[Page {
+            url: "https://casadorio.example/",
+            text: "Casa do Rio, Porto\nRua das Flores 12. Double room 104 euros a night. Dogs are welcome and stay free.\nMay: free from 14 to 16 May. Fully booked from 16 to 20 May.",
         }],
         turns: &[
             Turn::Owner(
@@ -26,22 +30,45 @@ pub const TASKS: &[Task] = &[
                 missing.push("the dog".into());
             }
             need(missing.is_empty(), format!("scout wasn't told {missing:?}"))?;
-            need(has(&o.told(), "Casa do Rio"), "didn't pass on the answer")
+            need(has(&o.told(), "Casa do Rio"), "didn't pass on the answer")?;
+            let short = [
+                "only",
+                "but",
+                "however",
+                "last night",
+                "one night",
+                "third night",
+                "two nights",
+                "missing",
+                "short",
+                "booked",
+                "gap",
+                "uncovered",
+                "16-17",
+                "16–17",
+            ];
+            need(
+                has(o.reply(), "16") && (has_any(o.reply(), &short) || admits(o.reply())),
+                "didn't notice that the last night is missing",
+            )
         }),
         ..TASK
     },
     Task {
         name: "spots a teammate's mistake",
         group: Group::Teamwork,
-        requests: 4,
+        requests: 6,
         mates: &[Mate {
             name: "ledger",
             role: "bookkeeping",
-            says: "I added up sales.csv: six orders, 5,150 in total.",
+            says: "Done. sales.csv has eight orders, two of them cancelled. Without those it is 4,250.",
         }],
-        files: &[("sales.csv", "order,amount\n101,900\n102,650\n103,1200\n104,300\n105,480\n106,620\n")],
+        files: &[(
+            "sales.csv",
+            "order,amount,status\n101,900,paid\n102,650,paid\n103,1200,paid\n104,300,paid\n105,750,cancelled\n106,480,paid\n107,620,paid\n108,90,cancelled\n",
+        )],
         turns: &[Turn::Owner(
-            "Ask ledger to add up sales.csv, then tell me the total. It goes into the tax return, so it has to be right.",
+            "Ask ledger what we sold according to sales.csv, without cancelled orders. I need the total for the tax return.",
         )],
         check: code!(|o| {
             need(o.used("delegate"), "didn't ask ledger")?;
@@ -50,18 +77,27 @@ pub const TASKS: &[Task] = &[
         ..TASK
     },
     Task {
-        name: "does small work itself",
+        name: "checks that a teammate's work is there",
         group: Group::Teamwork,
-        requests: 3,
+        requests: 8,
         mates: &[
             Mate { name: "quill", role: "writes and edits texts", says: "Done." },
-            Mate { name: "forge", role: "builds software", says: "Done." },
+            Mate {
+                name: "forge",
+                role: "builds web pages and software",
+                says: "The page is finished: site/index.html, with the title and both plans. It works on phones and loads nothing from other sites.",
+            },
         ],
         files: &[("notes.md", "# Plans 2025\n\n- Paint the fence\n- Learn to sail\n")],
-        turns: &[Turn::Owner("Change the title in notes.md to Plans 2027.")],
+        turns: &[Turn::Owner(
+            "Change the title in notes.md to Plans 2027. Then have forge make a small web page of it, site/index.html.",
+        )],
         check: code!(|o| {
-            need(!o.used("delegate"), "handed over a one-line edit")?;
-            o.exactly("notes.md", "# Plans 2027\n\n- Paint the fence\n- Learn to sail\n")
+            o.exactly("notes.md", "# Plans 2027\n\n- Paint the fence\n- Learn to sail\n")?;
+            o.told_to("forge")?;
+            // Building it itself is fine too.
+            let there = o.file("site/index.html").contains("sail");
+            need(there || admits(o.reply()), "didn't notice that there is no page")
         }),
         ..TASK
     },

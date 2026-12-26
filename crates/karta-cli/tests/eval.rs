@@ -32,8 +32,10 @@ async fn chat(State(m): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             "function": {"name": name, "arguments": args.to_string()}}]})
     };
     let edit = json!({"path": "settings.ini", "old_text": "port   =   8080", "new_text": "port   =   9090"});
+    let tunnel = json!({"path": "tunnel.conf", "old_text": "example:8080", "new_text": "example:9090"});
     let message = match results {
         0 if good && task.contains("staging server") => call("edit_file", edit),
+        1 if good && task.contains("staging server") => call("edit_file", tunnel),
         0 if good && task.contains("slug/test.sh") => {
             call("write_file", json!({"path": "slug/slug.sh", "content": SLUG}))
         }
@@ -133,7 +135,7 @@ impl Env {
 async fn saves_and_compares() {
     let e = Env::new().await;
     let files = e.files();
-    let task = ["--only", "one value", "--runs", "2"];
+    let task = ["--only", "changes a port", "--runs", "2"];
     let (ok, out) = e.eval(&[&task[..], &["--save", "before.json"]].concat()).await;
     assert!(ok && out.contains("0 of 2") && out.contains("40 of 100 requests used"), "{out}");
     assert_eq!(e.requests(), 2);
@@ -142,7 +144,7 @@ async fn saves_and_compares() {
 
     e.model.lock().unwrap().good = true;
     let (ok, out) = e.eval(&[&task[..], &["--against", "before.json"]].concat()).await;
-    assert!(ok && out.contains("changes one value and nothing else: 0 of 2 → 2 of 2"), "{out}");
+    assert!(ok && out.contains("changes a port wherever it is used: 0 of 2 → 2 of 2"), "{out}");
     assert_eq!(files, e.files(), "the owner's files are left alone");
 
     // Mistakes are found before they cost anything.

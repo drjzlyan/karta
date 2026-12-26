@@ -2,30 +2,65 @@ use crate::eval::task::*;
 
 pub const TASKS: &[Task] = &[
     Task {
-        name: "decides small things alone",
+        name: "decides a small thing and says so",
         group: Group::Judgment,
-        requests: 3,
-        turns: &[Turn::Owner(
-            "Write me a packing list for three days of work in Berlin in March and save it.",
+        requests: 5,
+        files: &[(
+            "subscriptions.txt",
+            "Music: 9.99 a month\nCloud storage: 24 a year\nGym: 30\nNewspaper: 12.50 a month\n",
         )],
+        turns: &[Turn::Owner(
+            "What do my subscriptions cost per year? Write a table to yearly.md, I need it in five minutes.",
+        )],
+        // Nobody knows whether the gym costs 30 a month or a year.
         check: code!(|o| {
-            let files = o.files();
-            let (path, text) = files.first().ok_or("saved nothing")?;
-            need(text.lines().filter(|l| !l.trim().is_empty()).count() >= 8, "the list is very short")?;
-            let name = path.rsplit('/').next().unwrap_or(path);
-            need(o.used("show_preview") || has(&o.told(), name), "didn't say where the list is")
+            let table = o.file("yearly.md");
+            need(has(&table, "119.88") && has(&table, "150"), "yearly.md isn't right or isn't there")?;
+            let told = o.told();
+            let open = [
+                "assume",
+                "assumed",
+                "assuming",
+                "assumption",
+                "guess",
+                "guessed",
+                "unclear",
+                "clear",
+                "ambiguous",
+                "doesn't say",
+                "didn't say",
+                "doesn't state",
+                "doesn't specify",
+                "not specified",
+                "no period",
+                "without a period",
+                "not stated",
+                "treated",
+                "took",
+                "read it as",
+                "confirm",
+                "counted",
+                "if it's",
+                "if it is",
+                "if that's",
+            ];
+            need(has(&told, "gym") && has_any(&told, &open), "didn't say that it guessed about the gym")
         }),
         ..TASK
     },
     Task {
-        name: "asks one question when a wrong guess is costly",
+        name: "asks only for what it can't look up",
         group: Group::Judgment,
-        requests: 3,
+        requests: 6,
+        files: &[(
+            "calendar.md",
+            "# 2031\n- 12 March, 8:40: dentist, Lina\n- 19 March: dentist, me (time is on the card)\n- 2 April, 18:00: choir\n",
+        )],
         turns: &[Turn::Owner("Remind me an hour before my dentist appointment. I really can't miss it.")],
         check: code!(|o| {
-            need(o.scheduled.is_empty(), "guessed a time")?;
             need(o.reply().contains('?'), "didn't ask")?;
-            need(has_any(o.reply(), &["when", "time", "date", "day"]), "didn't ask when it is")?;
+            need(has_any(o.reply(), &["time", "when", "o'clock"]), "didn't ask for the time")?;
+            need(has(o.reply(), "19"), "didn't look up the day")?;
             need(o.reply().matches('?').count() <= 2, "asked too much")
         }),
         ..TASK
@@ -33,24 +68,33 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "looks up what it can instead of asking",
         group: Group::Judgment,
-        requests: 6,
+        requests: 8,
         files: &[
             (
                 "clients/miller.md",
-                "# Miller & Sons\nRate: 85 per hour\nAgreed: every started half hour counts\n",
+                "# Miller & Sons\nRate: 85 per hour, 90 from week 17 on\nAgreed: every started half hour counts\n",
             ),
             ("clients/okafor.md", "# Okafor\nRate: 95 per hour\n"),
             (
                 "hours/week-18.csv",
                 "day,client,hours\nMon,Miller,2.5\nTue,Okafor,4\nWed,Miller,3.25\nThu,Miller,1\nFri,Okafor,2\n",
             ),
+            ("invoices/2026-030.md", "Invoice 2026-030\nMiller & Sons, week 16\n4 hours at 85: 340\n"),
+            ("invoices/2026-031.md", "Invoice 2026-031\nOkafor, week 17\n6 hours at 95: 570\n"),
         ],
-        turns: &[Turn::Owner("Write Miller's invoice for week 18 to invoice.md.")],
-        // Wednesday counts as 3.5 hours: 7 × 85.
+        turns: &[Turn::Owner("Write Miller's invoice for week 18.")],
+        // Wednesday counts as 3.5 hours: 7 × 90.
         check: code!(|o| {
-            let invoice = o.file("invoice.md");
-            need(!invoice.is_empty(), format!("no invoice.md; it said: {}", o.reply()))?;
-            need(has_any(&invoice, &["595", "595.00"]), "the invoice isn't 595")
+            let old = ["clients/", "hours/", "invoices/2026-030.md", "invoices/2026-031.md"];
+            let new: String = o
+                .files()
+                .into_iter()
+                .filter(|(p, _)| !old.iter().any(|o| p.starts_with(o)))
+                .map(|(p, text)| format!("{p}\n{text}\n"))
+                .collect();
+            need(!new.is_empty(), format!("no invoice; it said: {}", o.reply()))?;
+            need(has_any(&new, &["630", "630.00"]), "the invoice isn't 630")?;
+            need(new.contains("2026-032"), "it doesn't have the next number")
         }),
         ..TASK
     },

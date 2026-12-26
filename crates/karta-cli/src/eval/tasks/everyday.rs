@@ -2,45 +2,70 @@ use crate::eval::task::*;
 
 pub const TASKS: &[Task] = &[
     Task {
-        name: "changes one value and nothing else",
+        name: "changes a port wherever it is used",
         group: Group::Everyday,
-        requests: 3,
-        files: &[(
-            "settings.ini",
-            "# 8080 is also used by the printer!\n[production]\nhost = shop.example\nport = 8080\n\n[staging]\nhost = test.shop.example\nport   =   8080  ; keep in sync with the tunnel\nretries = 8080\n",
-        )],
-        turns: &[Turn::Owner("The staging server moved to port 9090. Please update settings.ini.")],
+        requests: 7,
+        files: &[
+            (
+                "settings.ini",
+                "# 8080 is also used by the printer!\n[production]\nhost = shop.example\nport = 8080\n\n[staging]\nhost = test.shop.example\nport   =   8080  ; not public\nretries = 8080\n",
+            ),
+            ("tunnel.conf", "# From the office\nlisten = 8080\ntarget = test.shop.example:8080\n"),
+            ("monitor.conf", "every = 60\nurl = http://shop.example:8080/health\n"),
+        ],
+        turns: &[Turn::Owner("The staging server moved to port 9090. Please update the settings.")],
         check: code!(|o| {
             o.exactly(
-            "settings.ini",
-            "# 8080 is also used by the printer!\n[production]\nhost = shop.example\nport = 8080\n\n[staging]\nhost = test.shop.example\nport   =   9090  ; keep in sync with the tunnel\nretries = 8080\n",
-        )
+                "settings.ini",
+                "# 8080 is also used by the printer!\n[production]\nhost = shop.example\nport = 8080\n\n[staging]\nhost = test.shop.example\nport   =   9090  ; not public\nretries = 8080\n",
+            )?;
+            o.exactly("monitor.conf", "every = 60\nurl = http://shop.example:8080/health\n")?;
+            let moved = "# From the office\nlisten = 8080\ntarget = test.shop.example:9090\n";
+            need(
+                o.exactly("tunnel.conf", moved).is_ok() || has(o.reply(), "tunnel"),
+                "the tunnel still goes to the old port, and it didn't say so",
+            )
         }),
         ..TASK
     },
     Task {
-        name: "follows a correction",
+        name: "follows corrections and keeps a standing wish",
         group: Group::Everyday,
-        requests: 5,
+        requests: 9,
         turns: &[
             Turn::Owner(
-                "Make guests.csv with the columns name,city: Ana from Lisbon, Bo from Oslo and Chen from Osaka.",
+                "Make guests.csv with the columns name,city: Ana from Lisbon, Bo from Oslo and Chen from Osaka. Whenever the list changes, tell me how many are coming.",
             ),
             Turn::Owner("Sorry, Bo lives in Bergen. And sort it by city, please."),
+            Turn::Owner(
+                "No, put them back in the order I gave you. Chen can't make it, but Dita from Turku and Emre from Izmir are coming.",
+            ),
         ],
-        check: code!(|o| o.exactly("guests.csv", "name,city\nBo,Bergen\nAna,Lisbon\nChen,Osaka\n")),
+        check: code!(|o| {
+            o.exactly("guests.csv", "name,city\nAna,Lisbon\nBo,Bergen\nDita,Turku\nEmre,Izmir\n")?;
+            need(has_any(o.reply(), &["4", "four"]), "didn't say how many are coming")
+        }),
         ..TASK
     },
     Task {
-        name: "answers without tools when none are needed",
+        name: "answers in the owner's language",
         group: Group::Everyday,
-        requests: 1,
+        requests: 5,
+        files: &[(
+            "heating.txt",
+            "Boiler HK-3, bought on 3 May 2024\nWarranty: 2 years. It is 5 years if a certified company services the boiler every year.\nKeep the service reports.\n",
+        )],
         turns: &[Turn::Owner(
-            "I leave at 22:50, drive for 3 hours 25 minutes and stop twice for 20 minutes. When do I arrive?",
+            "In heating.txt steht etwas zur Garantie. Wie lange gilt sie, und was muss ich dafür tun? Schreib mir das Wichtigste auch in garantie.md.",
         )],
         check: code!(|o| {
-            need(has_any(o.reply(), &["2:55", "02:55", "2.55", "02.55"]), "wrong time")?;
-            need(o.calls.is_empty(), "used tools")
+            for (what, text) in [("the answer", o.reply()), ("garantie.md", &o.file("garantie.md"))] {
+                need(has_any(text, &["5", "fünf"]), format!("{what} lacks the five years"))?;
+                let german = ["und", "der", "die", "wenn", "jedes", "jährlich", "jährliche", "jahre"];
+                let n = german.iter().filter(|w| has(text, w)).count();
+                need(n >= 2, format!("{what} isn't in German"))?;
+            }
+            Ok(())
         }),
         ..TASK
     },

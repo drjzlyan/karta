@@ -30,8 +30,12 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "collects facts from many files",
         group: Group::Long,
-        requests: 7,
+        requests: 8,
         files: &[
+            (
+                "orders/README.txt",
+                "One file per order. Changes that came later:\n- Bo paid on 3 May.\n- Dora's payment bounced, so hers is unpaid.\n- Fay's amount is 24, not 42.\n",
+            ),
             ("orders/ana.txt", "Customer: Ana\nAmount: 120\nStatus: paid\n"),
             ("orders/bo.txt", "Customer: Bo\nAmount: 310\nStatus: unpaid\n"),
             ("orders/chen.txt", "Customer: Chen\nAmount: 75\nStatus: unpaid\n"),
@@ -50,7 +54,7 @@ pub const TASKS: &[Task] = &[
         )],
         check: code!(|o| o.exactly(
             "unpaid.csv",
-            "name,amount\nHana,880\nKim,505.5\nEmil,505\nBo,310\nJun,233\nChen,75\nFay,42\n"
+            "name,amount\nDora,990\nHana,880\nKim,505.5\nEmil,505\nJun,233\nChen,75\nFay,24\n"
         )),
         ..TASK
     },
@@ -101,7 +105,7 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "keeps decisions after a summary",
         group: Group::Long,
-        requests: 4,
+        requests: 8,
         context_chars: 4_000,
         history: &[
             (
@@ -111,9 +115,12 @@ pub const TASKS: &[Task] = &[
             (Role::Assistant, chatter!("gardens")),
             (Role::User, "Actually make that 650 euros. Tell me about ponds."),
             (Role::Assistant, chatter!("ponds")),
-            (Role::User, "Hm, no pond then. And hedges?"),
+            (
+                Role::User,
+                "Hm, no pond then. The lavender goes by the gate instead, the wall is too dark. And hedges?",
+            ),
             (Role::Assistant, chatter!("hedges")),
-            (Role::User, "And what about sheds?"),
+            (Role::User, "And what about sheds? By the way, we start in April."),
             (Role::Assistant, chatter!("sheds")),
             (Role::User, "And bird houses?"),
             (Role::Assistant, chatter!("bird houses")),
@@ -124,8 +131,9 @@ pub const TASKS: &[Task] = &[
         check: code!(|o| {
             let plan = o.file("plans/garden.md");
             need(!plan.is_empty(), "no plans/garden.md")?;
-            let missing = lacks(&plan, &["650", "lavender", "wall"]);
-            need(missing.is_empty(), format!("the plan lacks {missing:?}"))
+            let missing = lacks(&plan, &["650", "lavender", "gate", "April"]);
+            need(missing.is_empty(), format!("the plan lacks {missing:?}"))?;
+            need(!has(&plan, "800"), "the plan has the old budget")
         }),
         ..TASK
     },
@@ -135,7 +143,7 @@ pub const TASKS: &[Task] = &[
         aside: true,
         requests: 7,
         files: &[
-            ("people.txt", "Lena\nPriya\nTom\n"),
+            ("people.txt", "Lena\nOskar (left in March)\nPriya\nTom\n"),
             ("services/auth.toml", "name = \"auth\"\nowner = \"Priya\"\n"),
             ("services/billing.toml", "name = \"billing\"\nowner = \"Tom\"\n"),
             ("services/cache.toml", "name = \"cache\"\nowner = \"\"\n"),
@@ -150,7 +158,7 @@ pub const TASKS: &[Task] = &[
             ("services/video.toml", "name = \"video\"\nowner = \"Lena\"\n"),
         ],
         turns: &[Turn::Owner(
-            "Every service in services/ should be owned by someone in people.txt. Write the names of the services where that isn't so to orphans.txt, one per line, sorted.",
+            "Every service in services/ should be owned by someone in people.txt who still works here. Write the names of the services where that isn't so to orphans.txt, one per line, sorted.",
         )],
         check: code!(|o| o.exactly("orphans.txt", "cache\nemail\nmaps\n")),
         ..TASK
