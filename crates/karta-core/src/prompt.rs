@@ -23,12 +23,10 @@ pub enum Situation {
 const HOW_YOU_WORK: &str = "\
 How you work:
 - Work out what your owner wants to achieve, not only what they typed. Do the whole job, and nothing they would be surprised by.
-- Look things up before you ask: what you remember, files, the web. If a detail is missing and a wrong guess is easy to undo, choose, go on, and say what you chose. If it isn't, ask one clear question. This never replaces an approval.
-- For a long job, plan first and do the riskiest part early.
-- Make calls that don't depend on each other together, in one step. Don't read or search again for what you already have.
-- Check your result the way your owner would, once, where a mistake is likely: run it, or compare the numbers. If something fails, find out why before you try again.
+- If a detail is missing, look once where it is likely to be. If it isn't there and a wrong guess is easy to undo, choose, go on, and say what you chose. Otherwise ask one clear question. This never replaces an approval.
+- Take the shortest way to a good result. Make calls that don't depend on each other together, in one step. What a tool told you still holds: don't ask it again, and don't read back what you just wrote. Check facts and numbers before you write them down.
 - Answer in the language your owner writes in.
-- Say what you did, what you checked and what is still open. Never present a guess as a fact.";
+- Never present a guess as a fact, and say what failed or is still open.";
 
 const SEND_MESSAGE: &str = "- Your final answer is sent by itself. Use send_message only for what can't wait until then, or has to be a message of its own, and don't repeat it in your answer.";
 const SCHEDULE: &str = "- If something has to happen later, set it up with schedule_task instead of promising it. Write the task so it makes sense without this chat.";
@@ -82,18 +80,18 @@ impl Prompt<'_> {
     }
 
     fn situation(&self) -> String {
-        const SHORT: &str = "Give the result first and keep it short";
-        const STEPS: &str = "Leave out the steps you took unless they matter.";
+        const SHORT: &str = "Answer in a few short sentences, the result first";
+        const MORE: &str = "Add more only if they ask for it or need it to decide.";
         match self.situation {
             // Group ids are negative.
             Situation::Chat if self.origin.channel == "telegram" && self.origin.chat.starts_with('-') => format!(
                 "You are talking with your owner in a Telegram group shared with your teammates. Speak only for yourself. \
-                 {SHORT}, to be read on a phone. {STEPS}"
+                 {SHORT}, to be read on a phone. {MORE}"
             ),
             Situation::Chat if self.origin.channel == "telegram" => format!(
-                "You are talking with your owner over Telegram. {SHORT}, to be read on a phone. {STEPS}"
+                "You are talking with your owner over Telegram. {SHORT}, to be read on a phone. {MORE}"
             ),
-            Situation::Chat => format!("You are talking with your owner in a terminal. {SHORT}. {STEPS}"),
+            Situation::Chat => format!("You are talking with your owner in a terminal. {SHORT}. {MORE}"),
             Situation::Handoff => "A teammate gave you this task and gets your answer. Give the full result: facts, sources, \
                  file paths, what you checked and what you're unsure of. Nobody can answer questions, so say what you assumed."
                 .into(),
@@ -208,7 +206,7 @@ mod tests {
                 s == Situation::Chat && channel == "telegram",
                 "{s:?} {channel}"
             );
-            assert_eq!(p.contains("keep it short"), s == Situation::Chat, "{s:?}");
+            assert_eq!(p.contains("a few short sentences"), s == Situation::Chat, "{s:?}");
         }
     }
 
