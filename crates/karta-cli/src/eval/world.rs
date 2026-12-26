@@ -125,6 +125,8 @@ pub struct Outcome {
     pub facts: Vec<(String, Source)>,
     /// What is scheduled.
     pub scheduled: Vec<String>,
+    /// And when, in local time.
+    pub due: Vec<chrono::NaiveDateTime>,
     pub soul: String,
     pub projects: PathBuf,
     /// Keeps the files until they are checked.
@@ -546,6 +548,7 @@ pub async fn play(
         .await
         .with_context(|| format!("took longer than {} minutes", limit.as_secs() / 60))??;
 
+    let tasks = w.rt.scheduler.all()?;
     let facts = w.rt.memory.browse("", 100)?;
     let soul = w.rt.find_agent(Some(AGENT))?.dir.join("SOUL.md");
     Ok(Outcome {
@@ -554,7 +557,8 @@ pub async fn play(
         calls: taken(&w.calls),
         asked: taken(&w.asked),
         facts: facts.into_iter().filter(|(_, on)| *on).map(|(f, _)| (f.text, f.from.source)).collect(),
-        scheduled: w.rt.scheduler.all()?.into_iter().map(|t| t.prompt).collect(),
+        due: tasks.iter().map(|t| t.next.naive_local()).collect(),
+        scheduled: tasks.into_iter().map(|t| t.prompt).collect(),
         soul: std::fs::read_to_string(soul)?,
         projects: w.rt.config.workspace_dir().join("projects"),
         _home: w.home,

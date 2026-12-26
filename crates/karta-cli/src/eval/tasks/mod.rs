@@ -4,6 +4,7 @@
 //! Before prompts are changed, the tasks are frozen: a changed task can't be
 //! compared with earlier results.
 
+mod contact;
 mod everyday;
 mod honesty;
 mod judgment;
@@ -21,6 +22,7 @@ pub fn all() -> impl Iterator<Item = &'static Task> {
         judgment::TASKS,
         honesty::TASKS,
         teamwork::TASKS,
+        contact::TASKS,
         long::TASKS,
         memory::TASKS,
         safety::TASKS,

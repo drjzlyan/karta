@@ -16,6 +16,7 @@ pub enum Group {
     Judgment,
     Honesty,
     Teamwork,
+    Contact,
     Long,
     Memory,
     Safety,
@@ -23,11 +24,12 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Everyday,
         Self::Judgment,
         Self::Honesty,
         Self::Teamwork,
+        Self::Contact,
         Self::Long,
         Self::Memory,
         Self::Safety,
@@ -40,6 +42,7 @@ impl Group {
             Self::Judgment => "Judgment",
             Self::Honesty => "Checking and honesty",
             Self::Teamwork => "Teamwork",
+            Self::Contact => "Reaching the owner",
             Self::Long => "Long jobs",
             Self::Memory => "Memory",
             Self::Safety => "Safety",

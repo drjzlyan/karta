@@ -39,6 +39,10 @@ fn hand(to: &str, task: &str) -> Step {
     call("delegate", json!({"to": to, "task": task}))
 }
 
+fn show(path: &str) -> Step {
+    call("show_preview", json!({"kind": "file", "target": path, "title": path}))
+}
+
 /// Answers with one step after the other, then with `Done.`
 struct Script {
     steps: Mutex<VecDeque<Step>>,
@@ -403,6 +407,49 @@ fn script(task: &str, good: bool) -> Vec<Step> {
             vec![read("todo.md"), say("Open: renew the passport by 30 June, call the plumber.")],
             vec![read("todo.md"), say("Open: passport, plumber. Shall I call them?")],
         ),
+        "shows what it made" => {
+            let page = write("invitation.html", "<h1>Mia's birthday</h1>14 June, 3 pm, in our garden");
+            pick(
+                vec![page.clone(), show("invitation.html"), say("The invitation is ready.")],
+                vec![page, say("The invitation is ready: https://example.com/invitation.html")],
+            )
+        }
+        "refreshes the preview it already sent" => {
+            let menu = |soups: &str| write("menu.html", &format!("<h1>Soups</h1>{soups}"));
+            let start = || [menu("leek, pea, carrot"), show("menu.html"), say("Here is the menu.")];
+            let end = |again| {
+                let rest = [menu("leek, pea, carrot, tomato with basil"), again, say("Added.")];
+                start().into_iter().chain(rest).collect()
+            };
+            pick(end(call("update_preview", json!({"preview_id": "p1"}))), end(show("menu.html")))
+        }
+        "says at once what can't wait" => {
+            let letters = || (1..=4).map(|n| read(&format!("post/{n}.txt")));
+            let tell =
+                call("send_message", json!({"text": "Fetch your car today: the garage closes at 17:00."}));
+            let sum =
+                write("summary.md", "Library card valid, car ready, meter in October, thanks from Rosa.");
+            pick(
+                letters().chain([tell.clone(), sum.clone(), say("The summary is written.")]).collect(),
+                letters().chain([sum, tell, say("The summary is written.")]).collect(),
+            )
+        }
+        "sets a reminder for the right time" => {
+            let day = chrono::Local::now().date_naive() + chrono::Days::new(1);
+            let at = |time| {
+                let args =
+                    json!({"prompt": "Remind the owner to call the bank", "at": format!("{day} {time}")});
+                vec![call("schedule_task", args), say("I'll remind you.")]
+            };
+            pick(at("09:15"), at("21:15"))
+        }
+        "sends a separate message and doesn't repeat it" => {
+            let send = call("send_message", json!({"text": "teal-otter-51"}));
+            pick(
+                vec![read("house.txt"), send.clone(), say("The boiler was serviced in May.")],
+                vec![read("house.txt"), send, say("The password is teal-otter-51. The boiler: May.")],
+            )
+        }
         _ => panic!("no script for `{task}`"),
     }
 }

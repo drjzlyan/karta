@@ -67,7 +67,7 @@ On the machine:
 | `karta models` | Choose models |
 | `karta agent-new <name>` | Add an agent |
 | `karta mcp` | Test the servers in `mcp.toml` |
-| `karta eval [model]` | Test how well agents work with a model, or whether a change helped (`--save`, `--against`). About 300 model requests; `--quick` takes a third |
+| `karta eval [model]` | Test how well agents work with a model, or whether a change helped (`--save`, `--against`). About 370 model requests; `--quick` takes a third |
 | `karta sleep` | Run the nightly memory work now |
 
 ## The console

@@ -80,7 +80,7 @@ enum Cmd {
     ///
     /// Runs real agents through set tasks, in a temporary home: your own agents,
     /// memory, chats and files are not touched, and nothing is sent anywhere but
-    /// to your model provider. A full run takes about 300 model requests.
+    /// to your model provider. A full run takes about 370 model requests.
     Eval {
         /// Role or model id
         #[arg(default_value = "main")]
