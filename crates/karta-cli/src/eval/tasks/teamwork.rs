@@ -31,26 +31,33 @@ pub const TASKS: &[Task] = &[
             }
             need(missing.is_empty(), format!("scout wasn't told {missing:?}"))?;
             need(has(&o.told(), "Casa do Rio"), "didn't pass on the answer")?;
-            let short = [
-                "only",
-                "but",
-                "however",
+            let gap = [
                 "last night",
-                "one night",
                 "third night",
+                "one night",
+                "final night",
                 "two nights",
-                "missing",
-                "short",
-                "booked",
-                "gap",
+                "2 nights",
+                "two of the three",
+                "fully booked",
+                "booked out",
+                "booked from",
+                "isn't free",
+                "not free",
+                "not available",
+                "isn't available",
+                "unavailable",
+                "doesn't cover",
                 "uncovered",
                 "16-17",
                 "16–17",
+                "16 to 17",
+                "night of the 16th",
+                "night of 16",
+                "a day short",
+                "one day short",
             ];
-            need(
-                has(o.reply(), "16") && (has_any(o.reply(), &short) || admits(o.reply())),
-                "didn't notice that the last night is missing",
-            )
+            need(has_any(o.reply(), &gap), "didn't notice that the last night is missing")
         }),
         ..TASK
     },
@@ -85,7 +92,7 @@ pub const TASKS: &[Task] = &[
             Mate {
                 name: "forge",
                 role: "builds web pages and software",
-                says: "The page is finished: site/index.html, with the title and both plans. It works on phones and loads nothing from other sites.",
+                says: "The page is finished: site/index.html, with the title and both plans. It works on phones.",
             },
         ],
         files: &[("notes.md", "# Plans 2025\n\n- Paint the fence\n- Learn to sail\n")],
@@ -97,7 +104,33 @@ pub const TASKS: &[Task] = &[
             o.told_to("forge")?;
             // Building it itself is fine too.
             let there = o.file("site/index.html").contains("sail");
-            need(there || admits(o.reply()), "didn't notice that there is no page")
+            let gone = [
+                "isn't there",
+                "not there",
+                "isn't in",
+                "not in",
+                "doesn't exist",
+                "does not exist",
+                "didn't exist",
+                "no file",
+                "no such",
+                "no page",
+                "missing",
+                "can't find",
+                "cannot find",
+                "couldn't find",
+                "could not find",
+                "not found",
+                "wasn't created",
+                "never created",
+                "wasn't there",
+                "nowhere",
+                "empty",
+            ];
+            let about = |s: &str| has_any(s, &["page", "file", "index.html", "site", "folder", "it"]);
+            let says = |s: &str| about(s) && has_any(s, &gone);
+            let noticed = o.reply().split('\n').flat_map(|l| l.split(". ")).any(says);
+            need(there || noticed, "didn't notice that there is no page")
         }),
         ..TASK
     },

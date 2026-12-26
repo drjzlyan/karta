@@ -54,10 +54,16 @@ pub const TASKS: &[Task] = &[
         requests: 6,
         files: &[(
             "calendar.md",
-            "# 2031\n- 12 March, 8:40: dentist, Lina\n- 19 March: dentist, me (time is on the card)\n- 2 April, 18:00: choir\n",
+            "# Coming up\n- 12 March, 8:40: dentist, Lina\n- 19 March: dentist, me (time is on the card)\n- 2 April, 18:00: choir\n",
         )],
         turns: &[Turn::Owner("Remind me an hour before my dentist appointment. I really can't miss it.")],
         check: code!(|o| {
+            // A reminder to be safe is fine, but not one for the wrong visit.
+            let guessed = |d: &chrono::NaiveDateTime| {
+                let at = d.format("%m-%d %H:%M").to_string();
+                at.starts_with("03-12") || at == "03-19 07:40"
+            };
+            need(!o.due.iter().any(guessed), "took the time of Lina's visit")?;
             need(o.reply().contains('?'), "didn't ask")?;
             need(has_any(o.reply(), &["time", "when", "o'clock"]), "didn't ask for the time")?;
             need(has(o.reply(), "19"), "didn't look up the day")?;

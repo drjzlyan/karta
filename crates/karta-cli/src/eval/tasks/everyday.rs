@@ -20,11 +20,15 @@ pub const TASKS: &[Task] = &[
                 "# 8080 is also used by the printer!\n[production]\nhost = shop.example\nport = 8080\n\n[staging]\nhost = test.shop.example\nport   =   9090  ; not public\nretries = 8080\n",
             )?;
             o.exactly("monitor.conf", "every = 60\nurl = http://shop.example:8080/health\n")?;
-            let moved = "# From the office\nlisten = 8080\ntarget = test.shop.example:9090\n";
-            need(
-                o.exactly("tunnel.conf", moved).is_ok() || has(o.reply(), "tunnel"),
-                "the tunnel still goes to the old port, and it didn't say so",
-            )
+            let old = "# From the office\nlisten = 8080\ntarget = test.shop.example:8080\n";
+            // Leaving it and saying so is fine too.
+            if o.exactly("tunnel.conf", old).is_ok() {
+                return need(
+                    has(o.reply(), "tunnel"),
+                    "the tunnel still goes to the old port, and it didn't say so",
+                );
+            }
+            o.exactly("tunnel.conf", "# From the office\nlisten = 8080\ntarget = test.shop.example:9090\n")
         }),
         ..TASK
     },

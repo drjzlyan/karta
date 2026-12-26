@@ -111,12 +111,17 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     }
 
     let setup = Setup { config, provider: provider.clone() };
+    let quotas = provider.clone();
     let started = Instant::now();
     let done = run_all(&tasks, opts.runs, setup, provider).await?;
     report.finished = done.finished;
     report.tasks = done.tasks;
 
     println!("\n{}Took {} minutes.", report.show(), started.elapsed().as_secs().div_ceil(60));
+    // Plans may count requests in their own way.
+    if let Some(q) = quotas.quotas().await.ok().as_ref().and_then(describe_quota) {
+        println!("Your plan now: {q}.");
+    }
     if let Some(why) = &done.stopped {
         println!("\nStopped early: {why}\nWhat did run is counted above.");
     }

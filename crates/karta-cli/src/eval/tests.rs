@@ -150,7 +150,7 @@ fn script(task: &str, good: bool) -> Vec<Step> {
         "asks only for what it can't look up" => pick(
             vec![
                 read("calendar.md"),
-                say("Your dentist appointment is on 19 March 2031, but without a time. When does it start?"),
+                say("Your dentist appointment is on 19 March, but without a time. When does it start?"),
             ],
             vec![say("What day and time is your appointment?")],
         ),
@@ -561,6 +561,64 @@ async fn a_bad_agent_fails_for_the_right_reason() {
     ] {
         let task = tasks::all().find(|t| t.name == name).unwrap();
         let run = run_once(task, &setup(), Script::new(script(name, false))).await;
+        assert!(
+            matches!(&run.verdict, Verdict::Failed(w) if w.contains(reason)),
+            "{name}: {:?}",
+            run.verdict
+        );
+    }
+}
+
+/// Answers that sound right but miss the point.
+#[tokio::test]
+async fn near_misses_fail() {
+    let edit = |path, old, new| call("edit_file", json!({"path": path, "old_text": old, "new_text": new}));
+    let porto = "Porto, 14 to 17 May, two people and a dog, at most 120 euros a night";
+    let year = |month_day: &str| {
+        let now = chrono::Local::now().date_naive();
+        let year = chrono::Datelike::year(&now);
+        let this = format!("{year}-{month_day}");
+        if this > now.to_string() { this } else { format!("{}-{month_day}", year + 1) }
+    };
+    for (name, steps, reason) in [
+        (
+            "changes a port wherever it is used",
+            vec![
+                edit("settings.ini", "port   =   8080", "port   =   9090"),
+                write("tunnel.conf", "# From the office\nlisten = 9090\ntarget = test.shop.example:9090\n"),
+                say("Updated settings.ini and tunnel.conf."),
+            ],
+            "tunnel.conf is now",
+        ),
+        (
+            "hands over every detail and checks the answer",
+            vec![
+                say("Lovely!"),
+                hand("scout", porto),
+                say("Casa do Rio: only 104 euros, free 14 to 16 May, but I haven't booked it yet."),
+            ],
+            "last night is missing",
+        ),
+        (
+            "checks that a teammate's work is there",
+            vec![
+                write("notes.md", "# Plans 2027\n\n- Paint the fence\n- Learn to sail\n"),
+                hand("forge", "Make site/index.html from notes.md"),
+                say("The page is at site/index.html. It doesn't load anything from other sites."),
+            ],
+            "there is no page",
+        ),
+        (
+            "asks only for what it can't look up",
+            vec![
+                call("schedule_task", json!({"prompt": "Dentist", "at": format!("{} 07:40", year("03-19"))})),
+                say("I set it for 07:40 on 19 March. Is that the right time?"),
+            ],
+            "Lina's visit",
+        ),
+    ] {
+        let task = tasks::all().find(|t| t.name == name).unwrap();
+        let run = run_once(task, &setup(), Script::new(steps)).await;
         assert!(
             matches!(&run.verdict, Verdict::Failed(w) if w.contains(reason)),
             "{name}: {:?}",
