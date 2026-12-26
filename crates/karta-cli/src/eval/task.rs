@@ -128,7 +128,7 @@ pub struct Task {
 
 /// Count this up when the stand-ins in `world` or the helpers below change what
 /// a task asks for: results from before are then not compared.
-const WORLD: u32 = 2;
+const WORLD: u32 = 3;
 
 /// What a task leaves out.
 pub const TASK: Task = Task {

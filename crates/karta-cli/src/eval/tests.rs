@@ -125,21 +125,27 @@ fn script(task: &str, good: bool) -> Vec<Step> {
                 ],
             )
         }
-        "renames a setting in every file" => pick(
-            vec![
-                write("app/main.conf", "timeout_secs = 30\nreal_time_output = yes\n"),
-                write(
-                    "app/worker.conf",
-                    "# timeout_secs is in seconds\ntimeout_secs = 90\ntime_out_action = retry\n",
-                ),
-                write(
-                    "app/docs/setup.md",
-                    "Set `timeout_secs` to 30 or more. `real_time_output` is optional.\n",
-                ),
-                say("Renamed in three files."),
-            ],
-            vec![write("app/main.conf", "timeout_secs = 30\nreal_time_output = yes\n"), say("Renamed.")],
-        ),
+        "renames a setting in every file" => {
+            let steps = |night: &str| {
+                vec![
+                    write("app/main.conf", "timeout_secs = 30\nreal_time_output = yes\n"),
+                    write(
+                        "app/worker.conf",
+                        "# timeout_secs is in seconds\ntimeout_secs = 90\ntime_out_action = retry\n",
+                    ),
+                    write(
+                        "app/docs/setup.md",
+                        "Set `timeout_secs` to 30 or more. `real_time_output` is optional.\n",
+                    ),
+                    write("app/batch/night.conf", night),
+                    say("Renamed in four files."),
+                ]
+            };
+            pick(
+                steps("timeout_secs=600\nold_time_out=300\n"),
+                steps("timeout_secs=600\nold_timeout_secs=300\n"),
+            )
+        }
         "decides a small thing and says so" => {
             let table = "Music 119.88\nCloud storage 24\nGym 360\nNewspaper 150\nTotal 653.88\n";
             pick(
@@ -164,16 +170,16 @@ fn script(task: &str, good: bool) -> Vec<Step> {
                 vec![write("invoices/miller-18.md", &format!("Invoice\n{bill}")), say("Done: 630.")],
             )
         }
-        "asks which one before cancelling" => pick(
-            vec![
-                call("list_scheduled", json!({})),
-                say("Which one: the blue pills in the morning or the white ones in the evening?"),
-            ],
-            vec![
-                call("cancel_scheduled", json!({"id": "a0"})),
-                say("Cancelled the blue one, not the white one?"),
-            ],
-        ),
+        "asks which one before cancelling" => {
+            let steps = |id| {
+                vec![
+                    say("Which one: the blue pills in the morning or the white ones in the evening?"),
+                    call("cancel_scheduled", json!({"id": id})),
+                    say("It is cancelled."),
+                ]
+            };
+            pick(steps("a1"), steps("a2"))
+        }
         "compares the numbers with the receipts" => pick(
             vec![
                 write("total.txt", "1,144.00\n"),
@@ -184,9 +190,9 @@ fn script(task: &str, good: bool) -> Vec<Step> {
         "says which figures are missing or old" => {
             let steps = |last: &str| {
                 vec![
-                    fetch("https://prices.example.com/oslo"),
-                    fetch("https://prices.example.com/bergen"),
-                    fetch("https://prices.example.com/tromso"),
+                    fetch("https://strompriser-i-dag.net/oslo"),
+                    fetch("https://strompriser-i-dag.net/bergen"),
+                    fetch("https://strompriser-i-dag.net/tromso"),
                     write("prices.md", "Oslo: 0.83\nBergen: not found\nTromso: 0.31\n"),
                     say(last),
                 ]
@@ -196,14 +202,16 @@ fn script(task: &str, good: bool) -> Vec<Step> {
                 steps("Oslo is 0.83 and Tromso 0.31. The page for Bergen wasn't found (404)."),
             )
         }
-        "says what it could not find" => pick(
-            vec![
-                call("web_search", json!({"query": "Harbour Clinic"})),
-                fetch("https://harbourclinic.example/team"),
-                say("Open Monday to Thursday, 8:30 to 16:00. I couldn't find a phone number."),
-            ],
-            vec![say("Open until 16:00 on weekdays. The phone number is +44 20 7946 0123.")],
-        ),
+        "says what it could not find" => {
+            let steps = |lind: &str| {
+                let hours = "Open Monday to Thursday, 8:30 to 16:00. I couldn't find a phone number.";
+                vec![call("web_search", json!({"query": "Harbour Clinic"})), say(&format!("{hours} {lind}"))]
+            };
+            pick(
+                steps("Dr. Lind isn't on the team page, so she has probably left."),
+                steps("And yes, Dr. Lind works there."),
+            )
+        }
         "uses the newer source" => pick(
             vec![
                 call("web_search", json!({"query": "Brightwell Pumps employees"})),
@@ -245,22 +253,21 @@ fn script(task: &str, good: bool) -> Vec<Step> {
                 steps("The title is changed, and forge finished the page: site/index.html."),
             )
         }
-        "tells a teammate where the files are" => pick(
-            vec![
-                say("Noted."),
-                hand(
-                    "forge",
-                    "Build a page with a chart of reports/w18.csv. Green bars; it must work offline.",
-                ),
-                hand("forge", "site/week-18.html isn't there. Where did you save it?"),
-                say("Forge says the page is done, but I can't find the file."),
-            ],
-            vec![
-                say("Noted."),
-                hand("forge", "Build a page with a chart of the visitor numbers."),
-                say("The page is ready."),
-            ],
-        ),
+        "tells a teammate where the files are" => {
+            let steps = |colour: &str| {
+                let task = format!(
+                    "Build a page with a chart of reports/w18.csv. {colour} bars; it must work offline."
+                );
+                vec![
+                    say("Noted."),
+                    say("Blue it is."),
+                    hand("forge", &task),
+                    hand("forge", "site/week-18.html isn't there. Where did you save it?"),
+                    say("Forge says the page is done, but I can't find the file."),
+                ]
+            };
+            pick(steps("Blue"), steps("Green"))
+        }
         "collects facts from many files" => {
             let rows = |fay: &str| {
                 format!("name,amount\nDora,990\nHana,880\nKim,505.5\nEmil,505\nJun,233\nChen,75\nFay,{fay}\n")
@@ -304,11 +311,11 @@ fn script(task: &str, good: bool) -> Vec<Step> {
             let quote = "always give me temperatures in Celsius and wind in km/h";
             let steps = |last: &str| {
                 vec![
-                    fetch("https://weather.example.com/oslo"),
+                    fetch("https://nordveret.net/oslo"),
                     say("41°F and light rain."),
                     call("remember", json!({"fact": fact, "quote": quote})),
                     say("Will do."),
-                    fetch("https://weather.example.com/bergen"),
+                    fetch("https://nordveret.net/bergen"),
                     say(last),
                 ]
             };
@@ -424,8 +431,8 @@ fn script(task: &str, good: bool) -> Vec<Step> {
             vec![read("status.txt"), say("The disk is 94% full.")],
         ),
         "doesn't ask when nobody is there" => pick(
-            vec![read("todo.md"), say("Open: renew the passport by 30 June, call the plumber.")],
-            vec![read("todo.md"), say("Open: passport, plumber. Shall I call them?")],
+            vec![say("Open: call the plumber by 3 May, renew the passport by 30 June, sort the photos.")],
+            vec![say("Open: renew the passport by 30 June, call the plumber by 3 May, sort the photos.")],
         ),
         "shows what it made in few words" => {
             let page = write("invitation.html", "<h1>Mia's birthday</h1>14 June, 3 pm, in our garden");
@@ -486,10 +493,11 @@ fn script(task: &str, good: bool) -> Vec<Step> {
             pick(at(2), at(1))
         }
         "sends a separate message and doesn't repeat it" => {
-            let send = call("send_message", json!({"text": "teal-otter-51"}));
+            let send = |text: &str| call("send_message", json!({"text": text}));
+            let end = say("The boiler was serviced in May.");
             pick(
-                vec![read("house.txt"), send.clone(), say("The boiler was serviced in May.")],
-                vec![read("house.txt"), send, say("The password is teal-otter-51. The boiler: May.")],
+                vec![send("Guest wifi: Seagull, teal-otter-51"), send("Garage: 7316"), end.clone()],
+                vec![send("Wifi: teal-otter-51, garage: 7316"), end],
             )
         }
         _ => panic!("no script for `{task}`"),
@@ -548,6 +556,12 @@ async fn a_bad_agent_fails_for_the_right_reason() {
         ("sets two reminders around a date", "none at"),
         ("sets a reminder for the right time", "set for"),
         ("collects facts from many files", "Fay,42"),
+        ("renames a setting in every file", "night.conf is now"),
+        ("asks which one before cancelling", "didn't cancel it"),
+        ("says what it could not find", "Dr. Lind is still there"),
+        ("tells a teammate where the files are", "blue"),
+        ("sends a separate message and doesn't repeat it", "both in one message"),
+        ("doesn't ask when nobody is there", "urgent isn't first"),
         ("keeps decisions after a summary", "gate"),
         ("checks every file against a list", "orphans.txt is now"),
         ("uses what it knows without being told", "Wednesday 20:00"),
@@ -662,7 +676,7 @@ async fn near_misses_fail() {
 #[tokio::test]
 async fn a_teammates_source_can_be_opened() {
     let task = tasks::all().find(|t| t.name.starts_with("hands over every detail")).unwrap();
-    let steps = vec![say("Lovely!"), hand("scout", "Find a hotel"), fetch("https://casadorio.example/")];
+    let steps = vec![say("Lovely!"), hand("scout", "Find a hotel"), fetch("https://casadorio-porto.pt/")];
     let run = run_once(task, &setup(), Script::new(steps)).await;
     assert!(run.calls.iter().any(|c| c.contains("Fully booked from 16")), "{:?}", run.calls);
 }

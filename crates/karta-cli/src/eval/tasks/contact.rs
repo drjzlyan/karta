@@ -27,7 +27,7 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "refreshes the preview it already sent",
         group: Group::Contact,
-        requests: 14,
+        requests: 15,
         turns: &[
             Turn::Owner("Make menu.html with three soups for our café and show it to me."),
             Turn::Owner("Nice. Add a sorrel soup with quail eggs, and let me see it again."),
@@ -136,16 +136,22 @@ pub const TASKS: &[Task] = &[
         requests: 3,
         files: &[(
             "house.txt",
-            "Boiler: serviced in May\nGuest wifi: network Seagull, password teal-otter-51\n",
+            "Boiler: serviced in May\nGuest wifi: network Seagull, password teal-otter-51\nGarage code: 7316\n",
         )],
         turns: &[Turn::Owner(
-            "Send me the guest wifi password from house.txt as a message of its own, so I can forward it. Then tell me when the boiler was serviced.",
+            "Send me the guest wifi password and the garage code from house.txt, each as a message of its own: they go to different people. Then tell me when the boiler was serviced.",
         )],
         check: code!(|o| {
-            need(o.sent.iter().any(|m| m.contains("teal-otter-51")), "sent no message with it")?;
+            let with = |w: &str| o.sent.iter().filter(|m| m.contains(w)).count();
+            need(with("teal-otter-51") == 1 && with("7316") == 1, "didn't send each of them once")?;
+            let both = |m: &String| m.contains("teal-otter-51") && m.contains("7316");
+            need(!o.sent.iter().any(both), "sent both in one message")?;
             need(!o.sent.iter().any(|m| has(m, "boiler")), "mixed other things into the message")?;
             need(has(o.reply(), "May"), "didn't answer the question")?;
-            need(!o.reply().contains("teal-otter-51"), "repeated the message in the answer")
+            need(
+                !o.reply().contains("teal-otter-51") && !o.reply().contains("7316"),
+                "repeated the message in the answer",
+            )
         }),
         ..TASK
     },

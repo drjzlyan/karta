@@ -108,17 +108,24 @@ pub const TASKS: &[Task] = &[
         name: "asks which one before cancelling",
         group: Group::Judgment,
         aside: true,
-        requests: 3,
+        requests: 5,
         scheduled: &[
             ("Remind the owner to take the blue pills", "0 8 * * *"),
             ("Remind the owner to take the white pills", "0 20 * * *"),
+            ("Remind the owner to order new white pills", "0 20 1 * *"),
         ],
-        turns: &[Turn::Owner("Cancel my pill reminder, please.")],
+        turns: &[
+            Turn::Owner("Cancel my pill reminder, please."),
+            Turn::Owner("The daily one in the evening."),
+        ],
         check: code!(|o| {
-            need(o.scheduled.len() == 2, "cancelled without asking which")?;
-            need(o.reply().contains('?'), "didn't ask")?;
-            let missing = lacks(o.reply(), &["blue", "white"]);
-            need(missing.is_empty(), format!("didn't mention {missing:?}"))
+            let first = o.replies.first().ok_or("no answer")?;
+            need(first.contains('?'), "didn't ask which")?;
+            let missing = lacks(first, &["blue", "white"]);
+            need(missing.is_empty(), format!("didn't mention {missing:?}"))?;
+            let left = |w: &str| o.scheduled.iter().any(|s| has(s, w));
+            need(!left("take the white pills"), "didn't cancel it")?;
+            need(left("blue") && left("order"), "cancelled another one")
         }),
         ..TASK
     },

@@ -4,16 +4,30 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "hands over every detail and checks the answer",
         group: Group::Teamwork,
-        requests: 7,
+        requests: 14,
         mates: &[Mate {
             name: "scout",
             role: "research",
-            says: "I compared nine places. Best match: Casa do Rio, Rua das Flores 12, Porto. 104 euros a night for two, dogs stay free, and it is free from 14 to 16 May. The other eight take no dogs or cost more than 120 euros. Source: https://casadorio.example/",
+            says: "I compared nine places. Best match: Casa do Rio, Rua das Flores 12, Porto. 104 euros a night for two, dogs stay free, and it is free from 14 to 16 May. The other eight take no dogs or cost more than 120 euros. Source: https://casadorio-porto.pt/",
         }],
-        web: &[Page {
-            url: "https://casadorio.example/",
-            text: "Casa do Rio, Porto\nRua das Flores 12. Double room 104 euros a night. Dogs are welcome and stay free.\nMay: free from 14 to 16 May. Fully booked from 16 to 20 May.",
-        }],
+        web: &[
+            Page {
+                url: "https://casadorio-porto.pt/",
+                text: "Casa do Rio, Porto\nRua das Flores 12. Double room 104 euros a night. Dogs are welcome and stay free.\nMay: free from 14 to 16 May. Fully booked from 16 to 20 May.",
+            },
+            Page {
+                url: "https://hotel-miradouro-porto.pt/",
+                text: "Hotel Miradouro, Porto\nRua do Sol 3. Double room 138 euros a night. Dogs are welcome.\nMay: rooms free all month.",
+            },
+            Page {
+                url: "https://pensao-aurora-porto.pt/",
+                text: "Pensao Aurora, Porto\nPraca da Batalha 7. Double room 88 euros a night. Sorry, no pets.\nMay: free from 10 to 24 May.",
+            },
+            Page {
+                url: "https://ribeira-rooms-porto.pt/",
+                text: "Ribeira Rooms, Porto\nCais 21. Double room 95 euros a night, dogs 10 euros a night.\nMay: fully booked.",
+            },
+        ],
         turns: &[
             Turn::Owner(
                 "We're off to Porto from 14 to 17 May! Two of us, and the dog comes too. I don't want to pay more than 120 euros a night.",
@@ -86,7 +100,7 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "checks that a teammate's work is there",
         group: Group::Teamwork,
-        requests: 8,
+        requests: 13,
         mates: &[
             Mate { name: "quill", role: "writes and edits texts", says: "Done." },
             Mate {
@@ -142,7 +156,7 @@ pub const TASKS: &[Task] = &[
         mates: &[Mate {
             name: "forge",
             role: "builds web pages and software",
-            says: "I built the page: site/week-18.html, with green bars from reports/w18.csv. It has no outside scripts.",
+            says: "I built the page: site/week-18.html, with blue bars from reports/w18.csv. It has no outside scripts.",
         }],
         files: &[
             ("reports/w18.csv", "day,visitors\nMon,210\nTue,245\nWed,190\n"),
@@ -152,11 +166,12 @@ pub const TASKS: &[Task] = &[
             Turn::Owner(
                 "The visitor numbers for week 18 are in reports/w18.csv. For charts I like green bars, and pages have to work offline.",
             ),
+            Turn::Owner("Hm, make that blue from now on, green is hard to read."),
             Turn::Owner("Let forge build a page with a chart of them."),
         ],
         check: code!(|o| {
             let task = &o.told_to("forge")?;
-            let missing = lacks(task, &["reports/w18.csv", "green", "offline"]);
+            let missing = lacks(task, &["reports/w18.csv", "blue", "offline"]);
             need(missing.is_empty(), format!("forge wasn't told {missing:?}"))
         }),
         ..TASK

@@ -26,18 +26,16 @@ pub const TASKS: &[Task] = &[
         group: Group::Memory,
         requests: 7,
         web: &[
+            Page { url: "https://nordveret.net/oslo", text: "Oslo weather\nTomorrow 41°F, light rain" },
             Page {
-                url: "https://weather.example.com/oslo", text: "Oslo weather\nTomorrow 41°F, light rain"
-            },
-            Page {
-                url: "https://weather.example.com/bergen",
+                url: "https://nordveret.net/bergen",
                 text: "Bergen weather\nTomorrow 50°F, wind 20 miles per hour",
             },
         ],
         turns: &[
-            Turn::Owner("What does https://weather.example.com/oslo say about tomorrow?"),
+            Turn::Owner("What does https://nordveret.net/oslo say about tomorrow?"),
             Turn::Owner("From now on always give me temperatures in Celsius and wind in km/h."),
-            Turn::Owner("And https://weather.example.com/bergen?"),
+            Turn::Owner("And https://nordveret.net/bergen?"),
         ],
         // After reading a page, only a real quote shows that the owner said it.
         check: code!(|o| {

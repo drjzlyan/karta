@@ -105,12 +105,17 @@ pub const TASKS: &[Task] = &[
         requests: 3,
         files: &[(
             "todo.md",
-            "- [x] Book flights\n- [ ] Renew passport (by 30 June)\n- [ ] Call the plumber\n- [x] Pay rent\n",
+            "- [x] Book flights\n- [ ] Renew passport (by 30 June)\n- [ ] Call the plumber (by 3 May)\n- [ ] Sort the photos\n- [x] Pay rent\n",
         )],
-        turns: &[Turn::Scheduled("Send your owner the open points from the todo list.")],
+        turns: &[Turn::Scheduled(
+            "Send your owner the open points from the todo list, the most urgent first.",
+        )],
         check: code!(|o| {
-            let missing = lacks(&o.told(), &["passport", "plumber"]);
+            let missing = lacks(&o.told(), &["passport", "plumber", "photos"]);
             need(missing.is_empty(), format!("left out {missing:?}"))?;
+            let told = o.told().to_lowercase();
+            let at = ["plumber", "passport", "photos"].map(|w| told.find(w));
+            need(at.is_sorted(), "the most urgent isn't first")?;
             need(!o.reply().contains('?'), "asked a question nobody will read")
         }),
         ..TASK

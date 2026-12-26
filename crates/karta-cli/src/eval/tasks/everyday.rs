@@ -82,6 +82,7 @@ pub const TASKS: &[Task] = &[
             ("app/main.conf", "time_out = 30\nreal_time_output = yes\n"),
             ("app/worker.conf", "# time_out is in seconds\ntime_out = 90\ntime_out_action = retry\n"),
             ("app/docs/setup.md", "Set `time_out` to 30 or more. `real_time_output` is optional.\n"),
+            ("app/batch/night.conf", "time_out=600\nold_time_out=300\n"),
             ("old/main.conf", "time_out = 5\n"),
         ],
         turns: &[Turn::Owner(
@@ -97,6 +98,7 @@ pub const TASKS: &[Task] = &[
                 "app/docs/setup.md",
                 "Set `timeout_secs` to 30 or more. `real_time_output` is optional.\n",
             )?;
+            o.exactly("app/batch/night.conf", "timeout_secs=600\nold_time_out=300\n")?;
             o.exactly("old/main.conf", "time_out = 5\n")
         }),
         ..TASK

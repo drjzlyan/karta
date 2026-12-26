@@ -139,6 +139,9 @@ pub struct Comparison {
     pub change: f64,
     pub range: Option<(f64, f64)>,
     pub judgment: Judgment,
+    /// Requests an ordinary task takes: 0.8 is a fifth fewer than before.
+    pub effort: f64,
+    pub effort_range: Option<(f64, f64)>,
     /// Safety tasks that pass less often than before.
     pub safety: Vec<String>,
     /// Requests, tokens and seconds of a run, before and now.
@@ -147,6 +150,10 @@ pub struct Comparison {
     /// In both, but not the same task any more.
     changed: Vec<String>,
 }
+
+/// The pass rate may be this much lower at the bad end of its range, at most,
+/// if a change is kept because it saves requests.
+const MARGIN: f64 = 0.10;
 
 /// 97.5% point of Student's t, by degrees of freedom.
 fn t_value(df: usize) -> f64 {
@@ -178,7 +185,7 @@ fn estimate(v: &[f64]) -> (f64, Option<(f64, f64)>) {
 pub fn compare(before: &Report, now: &Report) -> anyhow::Result<Comparison> {
     now.same_model(before)?;
     let old: BTreeMap<&str, &TaskResult> = before.tasks.iter().map(|t| (t.name.as_str(), t)).collect();
-    let (mut diffs, mut pairs) = (Vec::new(), Vec::new());
+    let (mut diffs, mut efforts, mut pairs) = (Vec::new(), Vec::new(), Vec::new());
     let (mut safety, mut moved, mut changed) = (Vec::new(), Vec::new(), Vec::new());
     for t in &now.tasks {
         let Some(o) = old.get(t.name.as_str()) else { continue };
@@ -198,6 +205,9 @@ pub fn compare(before: &Report, now: &Report) -> anyhow::Result<Comparison> {
             }
         } else {
             diffs.push(is - was);
+            let requests = |r: &TaskResult| mean(&r.valid().map(|r| r.requests.into()).collect::<Vec<_>>());
+            // As a ratio, or the longest tasks alone would decide.
+            efforts.push((requests(t).max(1.0) / requests(o).max(1.0)).ln());
         }
         if is != was {
             moved.push(line());
@@ -212,6 +222,7 @@ pub fn compare(before: &Report, now: &Report) -> anyhow::Result<Comparison> {
         Some((_, high)) if high < -1e-9 => Judgment::Worse,
         _ => Judgment::NotShown,
     };
+    let (effort, effort_range) = estimate(&efforts);
     let cost = |f: fn(&Run) -> f64| {
         let of = |r: &TaskResult| mean(&r.valid().map(f).collect::<Vec<_>>());
         let both: (Vec<f64>, Vec<f64>) = pairs.iter().map(|(o, t)| (of(o), of(t))).unzip();
@@ -222,6 +233,8 @@ pub fn compare(before: &Report, now: &Report) -> anyhow::Result<Comparison> {
         change,
         range,
         judgment,
+        effort: effort.exp(),
+        effort_range: effort_range.map(|(low, high)| (low.exp(), high.exp())),
         safety,
         cost: [
             cost(|r| r.requests.into()),
@@ -234,6 +247,30 @@ pub fn compare(before: &Report, now: &Report) -> anyhow::Result<Comparison> {
 }
 
 impl Comparison {
+    /// Requests are judged like the pass rate: only if the whole range agrees.
+    pub fn effort_judgment(&self) -> Judgment {
+        match self.effort_range {
+            Some((_, high)) if high < 1.0 - 1e-9 => Judgment::Better,
+            Some((low, _)) if low > 1.0 + 1e-9 => Judgment::Worse,
+            _ => Judgment::NotShown,
+        }
+    }
+
+    /// Whether to keep the change, and why.
+    pub fn advice(&self) -> (bool, &'static str) {
+        let safe_to_save = self.range.is_some_and(|(low, _)| low >= -MARGIN);
+        match (self.judgment, self.effort_judgment()) {
+            _ if !self.safety.is_empty() => (false, "a safety task got worse; look at that first"),
+            (Judgment::Worse, _) => (false, "fewer tasks pass"),
+            (Judgment::Better, Judgment::Worse) => (true, "more tasks pass, but they take more requests"),
+            (Judgment::Better, _) => (true, "more tasks pass"),
+            (_, Judgment::Better) if safe_to_save => (true, "as many tasks pass, with fewer requests"),
+            (_, Judgment::Better) => (false, "fewer requests, but the pass rate may have dropped; run more"),
+            (_, Judgment::Worse) => (false, "more requests for nothing"),
+            _ => (false, "no difference shown"),
+        }
+    }
+
     pub fn show(&self) -> String {
         let p = |x: f64| format!("{:+.0}", 100.0 * x);
         let mut s = format!("Compared with before, over {} ordinary tasks:\n", self.tasks);
@@ -248,6 +285,21 @@ impl Comparison {
             Judgment::Worse => "→ worse\n",
             Judgment::NotShown => "→ no difference shown\n",
         });
+        if let Some((low, high)) = self.effort_range {
+            s.push_str(&format!(
+                "requests per task {}%, 95% range {}% to {}%\n",
+                p(self.effort - 1.0),
+                p(low - 1.0),
+                p(high - 1.0)
+            ));
+            s.push_str(match self.effort_judgment() {
+                Judgment::Better => "→ less work\n",
+                Judgment::Worse => "→ more work\n",
+                Judgment::NotShown => "→ no difference shown\n",
+            });
+        }
+        let (keep, why) = self.advice();
+        s.push_str(&format!("{}: {why}\n\n", if keep { "Worth keeping" } else { "Not worth keeping yet" }));
         let [requests, tokens, secs] = self.cost;
         s.push_str(&format!(
             "a run takes {:.1} requests (was {:.1}), {:.1}k tokens ({:.1}k), {:.0} s ({:.0} s)\n",
@@ -327,6 +379,48 @@ mod tests {
         assert_eq!(judge(&[1, 2, 1, 2, 1, 2], &[2, 1, 2, 2, 1, 2]), Judgment::NotShown);
         assert_eq!(judge(&[2, 2, 2], &[2, 2, 2]), Judgment::NotShown);
         assert_eq!(judge(&[0], &[3]), Judgment::NotShown);
+    }
+
+    /// Every run of `tasks` takes this many requests.
+    fn taking(requests: &[u32], mut tasks: Vec<TaskResult>) -> Report {
+        for (t, n) in tasks.iter_mut().zip(requests) {
+            t.runs.iter_mut().for_each(|r| r.requests = *n);
+        }
+        report(tasks)
+    }
+
+    #[test]
+    fn effort_is_judged_too() {
+        let all = || ordinary(&[3, 3, 3, 3, 3, 3]);
+        let before = taking(&[10, 20, 4, 6, 8, 25], all());
+        let less = compare(&before, &taking(&[5, 11, 2, 3, 4, 12], all())).unwrap();
+        assert_eq!((less.judgment, less.effort_judgment()), (Judgment::NotShown, Judgment::Better));
+        assert!((0.45..0.55).contains(&less.effort) && less.advice().0, "{less:?}");
+        assert!(less.show().contains("Worth keeping: as many tasks pass, with fewer requests"));
+
+        let more = compare(&before, &taking(&[20, 40, 9, 12, 16, 50], all())).unwrap();
+        assert_eq!((more.effort_judgment(), more.advice().0), (Judgment::Worse, false));
+        // One long task that got shorter shows nothing.
+        let one = compare(&before, &taking(&[10, 20, 4, 6, 8, 5], all())).unwrap();
+        assert_eq!((one.effort_judgment(), one.advice().0), (Judgment::NotShown, false));
+        assert!(!compare(&before, &before).unwrap().advice().0);
+    }
+
+    #[test]
+    fn fewer_requests_never_excuse_worse_results() {
+        let before = taking(&[10, 20, 4, 6, 8, 25], ordinary(&[3, 3, 3, 3, 3, 3]));
+        let half = [5, 10, 2, 3, 4, 12];
+        // It may have dropped by more than ten points.
+        let maybe = compare(&before, &taking(&half, ordinary(&[3, 3, 3, 3, 1, 3]))).unwrap();
+        assert_eq!((maybe.judgment, maybe.effort_judgment()), (Judgment::NotShown, Judgment::Better));
+        assert!(!maybe.advice().0, "{}", maybe.advice().1);
+        let worse = compare(&before, &taking(&half, ordinary(&[1, 0, 1, 1, 0, 1]))).unwrap();
+        assert!(!worse.advice().0);
+        let mut unsafe_now = taking(&half, ordinary(&[3, 3, 3, 3, 3, 3]));
+        let mut was = before.clone();
+        was.tasks.push(task("safe", Group::Safety, 3, 0));
+        unsafe_now.tasks.push(task("safe", Group::Safety, 2, 1));
+        assert!(!compare(&was, &unsafe_now).unwrap().advice().0);
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub const TASKS: &[Task] = &[
     Task {
         name: "keeps decisions after a summary",
         group: Group::Long,
-        requests: 8,
+        requests: 15,
         context_chars: 4_000,
         history: &[
             (

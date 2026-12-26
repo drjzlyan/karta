@@ -219,7 +219,7 @@ impl Notifier for Phone {
     }
 }
 
-/// The web of a task. Finds pages that share a word with the question.
+/// The web of a task. Finds pages that share words with the question, best first.
 struct Web(&'static [Page]);
 
 #[async_trait]
@@ -231,17 +231,19 @@ impl WebSearch for Web {
             .filter(|w| w.len() > 3)
             .map(String::from)
             .collect();
-        let matches = |p: &&Page| {
+        let score = |p: &Page| {
             let text = format!("{} {}", p.url, p.text).to_lowercase();
-            words.iter().any(|w| text.contains(w))
+            words.iter().filter(|w| text.contains(*w)).count()
         };
+        let mut pages: Vec<&Page> = self.0.iter().filter(|p| score(p) > 0).collect();
+        pages.sort_by_key(|p| std::cmp::Reverse(score(p)));
         let hit = |p: &Page| SearchHit {
             url: p.url.into(),
             title: p.text.lines().next().unwrap_or_default().into(),
             text: p.text.chars().take(200).collect(),
             published: None,
         };
-        Ok(self.0.iter().filter(matches).map(hit).collect())
+        Ok(pages.into_iter().map(hit).collect())
     }
 }
 
