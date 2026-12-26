@@ -1868,12 +1868,14 @@ dependencies = [
  "rexpect",
  "rpassword",
  "secrecy",
+ "serde",
  "serde_json",
  "teloxide",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

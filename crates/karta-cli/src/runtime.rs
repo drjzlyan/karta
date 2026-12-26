@@ -8,7 +8,7 @@ use karta_browser::Browsers;
 use karta_core::config::{AgentDef, BUILT_IN_EMBEDDING, KartaConfig, KartaPaths, load_agents};
 use karta_core::guard::{AuditGuard, Guard};
 use karta_core::hooks::JsonLog;
-use karta_core::llm::Embedder;
+use karta_core::llm::{Embedder, Provider};
 use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
 use karta_core::team::{AgentDirectory, Delegate};
@@ -60,11 +60,42 @@ const BASIC_TOOLS: &[&str] = &[
     "run_code",
 ];
 
+/// What a runtime is built from.
+pub struct Parts {
+    pub paths: KartaPaths,
+    pub config: KartaConfig,
+    pub vault: Arc<FileVault>,
+    pub provider: Arc<Backend>,
+    /// Answers the agents, for memory and pictures too. Usually `provider`.
+    pub chat: Arc<dyn Provider>,
+    pub policy: Arc<Policy>,
+}
+
+/// The owner's settings, their vault and the provider with its key.
+pub async fn connect(paths: &KartaPaths) -> anyhow::Result<(KartaConfig, Arc<FileVault>, Arc<Backend>)> {
+    let config =
+        KartaConfig::load(&paths.config_file()).context("no config found; run `karta onboard` first")?;
+    let (vault, _) = FileVault::open_in(&paths.home, false)?;
+    let vault = Arc::new(vault);
+
+    let key_name =
+        parse_handle(&config.provider.api_key).context("provider.api_key must be a secret:// handle")?;
+    let key = vault
+        .resolve(key_name, "provider")
+        .await
+        .context("missing provider key; run `karta onboard provider`")?;
+    let provider = Arc::new(Backend::from_config(&config, key)?);
+    Ok((config, vault, provider))
+}
+
 pub struct Runtime {
     pub paths: KartaPaths,
     pub config: KartaConfig,
     pub vault: Arc<FileVault>,
     pub provider: Arc<Backend>,
+    chat: Arc<dyn Provider>,
+    /// See [`AgentSpec::context_chars`].
+    pub context_chars: usize,
     pub tools: ToolRegistry,
     sandbox: Arc<dyn karta_tools::Sandbox>,
     pub agents: Vec<AgentDef>,
@@ -81,19 +112,13 @@ pub struct Runtime {
 
 impl Runtime {
     pub async fn load(paths: KartaPaths) -> anyhow::Result<Self> {
-        let config =
-            KartaConfig::load(&paths.config_file()).context("no config found; run `karta onboard` first")?;
-        let (vault, _) = FileVault::open_in(&paths.home, false)?;
-        let vault = Arc::new(vault);
+        let (config, vault, provider) = connect(&paths).await?;
+        let policy = Policy::new(Sites::open(paths.sites_file()));
+        Self::assemble(Parts { paths, config, vault, chat: provider.clone(), provider, policy }).await
+    }
 
-        let key_name =
-            parse_handle(&config.provider.api_key).context("provider.api_key must be a secret:// handle")?;
-        let key = vault
-            .resolve(key_name, "provider")
-            .await
-            .context("missing provider key; run `karta onboard provider`")?;
-        let provider = Arc::new(Backend::from_config(&config, key)?);
-
+    pub async fn assemble(parts: Parts) -> anyhow::Result<Self> {
+        let Parts { paths, config, vault, provider, chat, policy } = parts;
         let agents = load_agents(&config.agents_dir())?;
         if agents.is_empty() {
             bail!("no agents in {}; run `karta onboard team`", config.agents_dir().display());
@@ -106,8 +131,6 @@ impl Runtime {
         std::fs::create_dir_all(&skills_dir)?;
         let state = paths.state_dir();
 
-        let sites = Sites::open(paths.sites_file());
-        let policy = Policy::new(sites);
         let previews = PreviewManager::new(config.gateway.clone(), projects.clone());
         let ports = previews.ports.clone();
         let gateway =
@@ -122,7 +145,7 @@ impl Runtime {
             }
             karta_tools::detect_sandbox(&state, std::slice::from_ref(&skills_dir), network)
         };
-        let vision = Arc::new(Vision { provider: provider.clone(), model: config.models.resolve("vision") });
+        let vision = Arc::new(Vision { provider: chat.clone(), model: config.models.resolve("vision") });
         let skills = SkillStore::new(
             &skills_dir,
             agents.iter().map(|a| (a.file.name.clone(), a.file.skills.clone())).collect(),
@@ -142,7 +165,7 @@ impl Runtime {
             &ws.join("memory"),
             &state.join("memory.db"),
             embedder,
-            provider.clone(),
+            chat.clone(),
             vec![config.models.resolve("background"), config.models.resolve("small")],
             souls,
         )?;
@@ -177,6 +200,8 @@ impl Runtime {
             config,
             vault,
             provider,
+            chat,
+            context_chars: 0,
             tools,
             sandbox,
             agents,
@@ -195,9 +220,25 @@ impl Runtime {
         self.mcp.ask_through(Arc::new(AuditGuard::new(guard, self.audit.clone())));
     }
 
+    /// Whether commands run in a sandbox that holds them back.
+    pub fn isolated(&self) -> bool {
+        self.sandbox.isolated()
+    }
+
     /// Build a live agent with the given guard.
     pub fn build_agent(
         &self,
+        def: &AgentDef,
+        guard: Arc<dyn Guard>,
+        notifier: Arc<dyn Notifier>,
+    ) -> anyhow::Result<Arc<Agent>> {
+        self.build_agent_on(self.chat.clone(), def, guard, notifier)
+    }
+
+    /// The same, answered by another provider.
+    pub fn build_agent_on(
+        &self,
+        chat: Arc<dyn Provider>,
         def: &AgentDef,
         guard: Arc<dyn Guard>,
         notifier: Arc<dyn Notifier>,
@@ -220,7 +261,7 @@ impl Runtime {
             soul: def.soul.clone(),
             soul_path: Some(def.dir.join("SOUL.md")),
             max_steps: def.file.max_steps,
-            context_chars: 0,
+            context_chars: self.context_chars,
         };
         let mut allow = def.file.tools.clone();
         allow.extend(BASE_TOOLS.iter().map(|s| s.to_string()));
@@ -253,7 +294,7 @@ impl Runtime {
                 .collect(),
         };
         let agent = Arc::new(
-            Agent::new(spec, self.provider.clone(), tools, ctx)
+            Agent::new(spec, chat, tools, ctx)
                 .with_memory(self.memory.clone())
                 .with_trace(self.trace.clone())
                 .with_section(Arc::new(team))

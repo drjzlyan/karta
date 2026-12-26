@@ -76,11 +76,33 @@ enum Cmd {
     Mcp,
     /// Run the nightly memory consolidation now.
     Sleep,
-    /// Test how well a model drives an agent (uses about 25 requests).
+    /// Test how well agents work, or whether a change made them better.
+    ///
+    /// Runs real agents through set tasks, in a temporary home: your own agents,
+    /// memory, chats and files are not touched, and nothing is sent anywhere but
+    /// to your model provider. A full run takes about 300 model requests.
     Eval {
         /// Role or model id
         #[arg(default_value = "main")]
         model: String,
+        /// Each task once, for a first look
+        #[arg(long, conflicts_with = "runs")]
+        quick: bool,
+        /// How often to run each task
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=50))]
+        runs: u8,
+        /// Only tasks with this in their name (repeatable)
+        #[arg(long, value_name = "TEXT", conflicts_with = "set_aside")]
+        only: Vec<String>,
+        /// The tasks kept back for a final check, instead of the others
+        #[arg(long)]
+        set_aside: bool,
+        /// Write the results to a new file
+        #[arg(long, value_name = "FILE")]
+        save: Option<std::path::PathBuf>,
+        /// Compare with saved results
+        #[arg(long, value_name = "FILE")]
+        against: Option<std::path::PathBuf>,
     },
     /// Runs a command inside a sandbox without a network (started by Karta).
     #[command(hide = true)]
@@ -110,14 +132,16 @@ enum SecretCmd {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    // Agents in an eval fail on purpose; it reports what matters itself.
+    let log = match cli.cmd {
+        Cmd::Eval { .. } => "off",
+        _ => "info,teloxide=warn,rmcp=warn,chromiumoxide=off",
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,teloxide=warn,rmcp=warn,chromiumoxide=off".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| log.into()))
         .with_writer(std::io::stderr)
         .init();
-    let cli = Cli::parse();
     // First, because there is no Karta home inside the sandbox.
     if let Cmd::SandboxRelay { inbound, argv } = &cli.cmd {
         use karta_net::relay::{IN, Inbound, OUT, run};
@@ -131,7 +155,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let paths = KartaPaths::discover();
     // These run agent tools or MCP servers, which must never happen as root.
-    if std::env::var_os("SUDO_UID").is_some() && matches!(cli.cmd, Cmd::Run | Cmd::Chat { .. } | Cmd::Mcp) {
+    if std::env::var_os("SUDO_UID").is_some()
+        && matches!(cli.cmd, Cmd::Run | Cmd::Chat { .. } | Cmd::Mcp | Cmd::Eval { .. })
+    {
         bail!("don't run this with sudo: agents would act as root. Use your Telegram bot instead");
     }
     let result = dispatch(paths.clone(), cli.cmd).await;
@@ -195,11 +221,10 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             }
             Ok(())
         }
-        Cmd::Eval { model } => {
-            let rt = Runtime::load(paths).await?;
-            let model = rt.config.models.resolve(&model);
-            eval::run(rt.provider.clone(), rt.vault.clone(), &model).await?;
-            Ok(())
+        Cmd::Eval { model, quick, runs, only, set_aside, save, against } => {
+            let runs = if quick { 1 } else { runs.into() };
+            return eval::run(paths, eval::Options { model, runs, only, aside: set_aside, save, against })
+                .await;
         }
         Cmd::Chat { agent } => chat(paths, agent).await,
         Cmd::Secret { cmd } => secret(&paths, cmd).await,

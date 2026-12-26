@@ -259,6 +259,16 @@ pub fn plain_soul(name: &str, role: &str) -> String {
     format!("You are {name}, {role}. You prefer doing over describing, verify your work, and report briefly.")
 }
 
+/// The agent of an owner who chose one agent instead of a team.
+pub fn only_member(name: &str, role: &str) -> MemberSpec {
+    MemberSpec {
+        soul: "You are a calm, capable personal agent. You prefer doing over describing, verify your work, \
+               show results with show_preview, and keep your owner informed with short, concrete updates."
+            .into(),
+        ..plain_member(name, role, true)
+    }
+}
+
 /// A member nobody designed: a name and what it does.
 pub fn plain_member(name: &str, role: &str, lead: bool) -> MemberSpec {
     MemberSpec {
