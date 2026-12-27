@@ -56,6 +56,8 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     let (mut config, _, provider) = connect(&paths).await?;
     let model = config.models.resolve(&opts.model);
     config.models.roles.insert("main".into(), model.clone());
+    // A result belongs to one model: nobody steps in for it.
+    config.models.backup.clear();
 
     let mut tasks = chosen(&opts.only, opts.aside);
     if tasks.is_empty() {

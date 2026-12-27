@@ -189,7 +189,7 @@ impl Daemon {
              above all: a new name means a new bot. For a member whose character stays the same, write {SAME} as its soul."
         );
         let mut new = team::generate(
-            self.rt.provider.as_ref(),
+            self.rt.chat.as_ref(),
             &self.rt.config.models.resolve("main"),
             &about,
             Some(&old),

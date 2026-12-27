@@ -5,24 +5,26 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use karta_browser::Browsers;
-use karta_core::config::{AgentDef, BUILT_IN_EMBEDDING, KartaConfig, KartaPaths, load_agents};
+use karta_core::config::{AgentDef, KartaConfig, KartaPaths, load_agents};
 use karta_core::guard::{AuditGuard, Guard};
 use karta_core::hooks::JsonLog;
-use karta_core::llm::{Embedder, Provider};
+use karta_core::llm::Provider;
 use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
 use karta_core::team::{AgentDirectory, Delegate};
 use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
-use karta_memory::{BuiltIn, Memory};
+use karta_memory::Memory;
 use karta_net::policy::{Policy, Sites};
-use karta_providers::Backend;
+use karta_providers::{Backend, Backups};
 use karta_scheduler::Scheduler;
 use karta_skills::SkillStore;
 use karta_tools::sandbox::Network;
 use karta_tools::web::Vision;
 use karta_vault::FileVault;
+
+use crate::search_model::SearchModels;
 
 /// Every agent has these, whatever its allowlist says: they are how it
 /// remembers, learns, asks, shows its work and keeps in touch.
@@ -93,7 +95,10 @@ pub struct Runtime {
     pub config: KartaConfig,
     pub vault: Arc<FileVault>,
     pub provider: Arc<Backend>,
-    chat: Arc<dyn Provider>,
+    /// Answers with the owner's lists of models.
+    pub chat: Arc<Backups>,
+    /// The models for memory search, if any.
+    pub search: Option<Arc<SearchModels>>,
     /// See [`AgentSpec::context_chars`].
     pub context_chars: usize,
     pub tools: ToolRegistry,
@@ -119,6 +124,7 @@ impl Runtime {
 
     pub async fn assemble(parts: Parts) -> anyhow::Result<Self> {
         let Parts { paths, config, vault, provider, chat, policy } = parts;
+        let chat = Backups::new(chat, &config.models);
         let agents = load_agents(&config.agents_dir())?;
         if agents.is_empty() {
             bail!("no agents in {}; run `karta onboard team`", config.agents_dir().display());
@@ -153,31 +159,24 @@ impl Runtime {
         let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone(), policy.clone());
         let souls: BTreeMap<_, _> =
             agents.iter().map(|a| (a.file.name.clone(), a.dir.join("SOUL.md"))).collect();
-        let embedding = config.models.resolve("embedding");
-        let built_in = embedding == BUILT_IN_EMBEDDING;
-        let embedder: Option<Arc<dyn Embedder>> = if built_in {
-            Some(Arc::new(BuiltIn::load()?))
-        } else {
-            provider.embeds().then(|| provider.clone() as _)
-        };
-        let embeds = embedder.is_some();
+        let search = SearchModels::open(&config.models, &provider)?;
         let memory = Memory::open(
             &ws.join("memory"),
             &state.join("memory.db"),
-            embedder,
+            search.clone().map(|s| s as _),
             chat.clone(),
-            config.models.background().to_vec(),
+            config.models.list("background"),
             souls,
         )?;
-        if embeds {
-            memory.uses_embeddings_of(if built_in { BuiltIn::NAME } else { &embedding })?;
-        }
-        // After a change of model, don't wait for the night.
-        if built_in {
-            memory.fill_in().await; // takes no time
-        } else if embeds {
-            let memory = memory.clone();
-            tokio::spawn(async move { memory.fill_in().await });
+        if let Some(search) = &search {
+            search.choose(&memory).await?.into_iter().for_each(|n| chat.tell(n));
+            // After a change of model, don't wait for the night.
+            if search.is_built_in() {
+                memory.fill_in().await; // takes no time
+            } else {
+                let memory = memory.clone();
+                tokio::spawn(async move { memory.fill_in().await });
+            }
         }
         let browsers = Browsers::new(state.join("browser"), policy.clone(), ports);
         let scheduler = Scheduler::open(state.join("schedule.json"));
@@ -201,6 +200,7 @@ impl Runtime {
             vault,
             provider,
             chat,
+            search,
             context_chars: 0,
             tools,
             sandbox,

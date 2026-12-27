@@ -126,6 +126,15 @@ impl Daemon {
         }
     }
 
+    /// Say when another model of the owner's list has to step in.
+    async fn model_notes(self: Arc<Self>) {
+        loop {
+            for note in self.rt.chat.next_notes().await {
+                self.tell_owners(&note).await;
+            }
+        }
+    }
+
     /// Keep the last requests of the plan for the owner, and say so once.
     async fn quota_watch(self: Arc<Self>) {
         let mut told = false;
@@ -172,6 +181,14 @@ impl Daemon {
 /// something should be checked.
 pub async fn consolidate(rt: &Runtime) -> Option<String> {
     let mut notes = Vec::new();
+    // Before anything is learned: new facts are compared by it.
+    if let Some(search) = &rt.search {
+        match search.choose(&rt.memory).await {
+            Ok(note) => notes.extend(note),
+            Err(e) => error!("could not choose the model for memory search: {e:#}"),
+        }
+        rt.memory.fill_in().await;
+    }
     for a in &rt.agents {
         let name = &a.file.name;
         match rt.memory.sleep(name).await {
@@ -318,8 +335,11 @@ impl CommandHandler for Commands {
             "model" => {
                 let models = &d.rt.config.models;
                 if args.is_empty() {
-                    let roles: Vec<String> =
-                        models.roles.iter().map(|(r, m)| format!("• {r} = {m}")).collect();
+                    let roles: Vec<String> = models
+                        .roles
+                        .keys()
+                        .map(|r| format!("• {r} = {}", models.list(r).join(", then ")))
+                        .collect();
                     format!(
                         "I use {}.\n\nChange it with /model <role or id>:\n{}",
                         agent.model(),
@@ -571,6 +591,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     tokio::spawn(d.clone().heartbeat());
     tokio::spawn(d.clone().checkups());
     tokio::spawn(d.clone().quota_watch());
+    tokio::spawn(d.clone().model_notes());
     let mcp = d.rt.mcp.clone();
     tokio::spawn(async move { mcp.warm_up().await });
 

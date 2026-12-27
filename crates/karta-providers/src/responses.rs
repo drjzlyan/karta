@@ -132,9 +132,9 @@ impl Backend {
         finish(self.ask_openai(&body(&req), cost).await?, &req.model)
     }
 
-    pub(crate) async fn openai_search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+    pub(crate) async fn openai_search(&self, model: &str, query: &str) -> anyhow::Result<Vec<SearchHit>> {
         let mut b = body(&ChatRequest {
-            model: self.search_model.clone(),
+            model: model.into(),
             messages: vec![Message::user(format!(
                 "Search the web for: {query}\n\nThen say what the results tell, in at most 150 words, with sources."
             ))],
@@ -178,7 +178,8 @@ mod tests {
 
     fn openai(s: &MockServer) -> Backend {
         let key = SecretString::from("sk-o".to_string());
-        Backend::new("openai", format!("{}/v1", s.uri()), key, 6000).with_search_model("gpt-6-luna")
+        Backend::new("openai", format!("{}/v1", s.uri()), key, 6000)
+            .with_search_models(vec!["gpt-6-luna".into()])
     }
 
     fn message(text: &str) -> Value {
@@ -254,7 +255,15 @@ mod tests {
             json!({"status": "completed", "output": [{"type": "web_search_call"}, message("It is so.")]}),
         )
         .await;
-        let hits = openai(&s).search("x").await.unwrap();
+        // Not on this plan. The next one in the owner's list searches.
+        wiremock::Mock::given(wiremock::matchers::body_partial_json(json!({"model": "gone"})))
+            .respond_with(wiremock::ResponseTemplate::new(404))
+            .with_priority(1)
+            .expect(1)
+            .mount(&s)
+            .await;
+        let b = openai(&s).with_search_models(vec!["gone".into(), "gpt-6-luna".into()]);
+        let hits = b.search("x").await.unwrap();
         assert_eq!((hits[0].text.as_str(), hits[1].url.as_str(), hits.len()), ("It is so.", "https://a", 2));
     }
 }

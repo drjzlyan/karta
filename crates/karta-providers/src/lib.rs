@@ -9,12 +9,14 @@
 //! `infinite:` models must be streamed (long pauses would time out a plain
 //! request), so those go through the SSE path automatically.
 
+mod backup;
 mod claude;
 mod kind;
 mod limiter;
 mod responses;
 mod stream;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
+pub use backup::Backups;
 pub use kind::{CHOICES, Choice, Kind, NO_EMBEDDING, choice, switch_to};
 pub use limiter::RateLimiter;
 use stream::STREAM_IDLE;
@@ -44,7 +47,8 @@ pub struct Backend {
     max_retries: u32,
     embedding_model: String,
     /// Searches the web for providers whose models do that themselves.
-    search_model: String,
+    /// In the order they are tried.
+    search_models: Vec<String>,
     saving: AtomicBool,
 }
 
@@ -77,7 +81,7 @@ impl Backend {
             limiter: RateLimiter::per_minute(requests_per_minute),
             max_retries: 3,
             embedding_model: "hf:nomic-ai/nomic-embed-text-v1.5".into(),
-            search_model: String::new(),
+            search_models: vec![],
             saving: AtomicBool::new(false),
         }
     }
@@ -103,12 +107,17 @@ impl Backend {
         }
         Ok(Self::new(p.kind.clone(), p.base_url.clone(), api_key, p.requests_per_minute)
             .with_embedding_model(cfg.models.resolve("embedding"))
-            .with_search_model(cfg.models.resolve("small")))
+            .with_search_models(cfg.models.list("small")))
     }
 
-    pub fn with_search_model(mut self, model: impl Into<String>) -> Self {
-        self.search_model = model.into();
+    pub fn with_search_models(mut self, models: Vec<String>) -> Self {
+        self.search_models = models;
         self
+    }
+
+    /// Memory search by a certain model of this provider.
+    pub fn embedder(self: &Arc<Self>, model: &str) -> Arc<dyn Embedder> {
+        Arc::new(EmbeddingModel(self.clone(), model.into()))
     }
 
     /// Whether this provider has models that turn text into vectors.
@@ -431,17 +440,30 @@ impl Provider for Backend {
     }
 }
 
+/// One model of a provider for memory search.
+struct EmbeddingModel(Arc<Backend>, String);
+
 #[async_trait]
-impl Embedder for Backend {
+impl Embedder for EmbeddingModel {
     fn closeness(&self) -> Closeness {
-        // OpenAI's scores are much lower than nomic's for the same texts.
-        if self.embedding_model.starts_with("text-embedding-3") {
-            return Closeness { found: 0.3, related: 0.55, prefixes: ["", ""] };
-        }
-        Closeness::default()
+        closeness(&self.1)
     }
 
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.0.embed_with(&self.1, texts).await
+    }
+}
+
+fn closeness(model: &str) -> Closeness {
+    // OpenAI's scores are much lower than nomic's for the same texts.
+    if model.starts_with("text-embedding-3") {
+        return Closeness { found: 0.3, related: 0.55, prefixes: ["", ""] };
+    }
+    Closeness::default()
+}
+
+impl Backend {
+    async fn embed_with(&self, model: &str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         #[derive(Deserialize)]
         struct Resp {
             data: Vec<Item>,
@@ -451,10 +473,10 @@ impl Embedder for Backend {
             index: usize,
             embedding: Vec<f32>,
         }
-        if !self.embeds() {
+        if !self.can_embed() || [NO_EMBEDDING, BUILT_IN_EMBEDDING].contains(&model) {
             bail!("{} has no embeddings", self.name);
         }
-        let body = json!({"model": self.embedding_model, "input": texts});
+        let body = json!({"model": model, "input": texts});
         let raw = self
             .send_json(self.http.post(format!("{}/embeddings", self.base_url)).json(&body), Cost::Free)
             .await?;
@@ -468,12 +490,35 @@ impl Embedder for Backend {
 }
 
 #[async_trait]
+impl Embedder for Backend {
+    fn closeness(&self) -> Closeness {
+        closeness(&self.embedding_model)
+    }
+
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_with(&self.embedding_model, texts).await
+    }
+}
+
+#[async_trait]
 impl WebSearch for Backend {
     async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
-        match self.kind {
-            Kind::Compatible => {}
-            Kind::OpenAi => return self.openai_search(query).await,
-            Kind::Claude => return self.claude_search(query).await,
+        if self.kind != Kind::Compatible {
+            let mut wrong = None;
+            for model in &self.search_models {
+                let found = match self.kind {
+                    Kind::OpenAi => self.openai_search(model, query).await,
+                    _ => self.claude_search(model, query).await,
+                };
+                match found {
+                    Ok(hits) => return Ok(hits),
+                    Err(e) => {
+                        warn!(model, "a model couldn't search the web: {e:#}");
+                        wrong = wrong.or(Some(e));
+                    }
+                }
+            }
+            return Err(wrong.context("no model to search the web with")?);
         }
         let req = self.http.post(format!("{}/v2/search", self.root())).json(&json!({"query": query}));
         let v = self.send_json(req, Cost::Interactive).await?;

@@ -657,6 +657,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
     // Question → keys. Everything else gets Enter, the default.
     let answers = [
         ("API key (hidden)", "sk-model"),
+        ("If infinite:small:vision doesn't answer", "\x1b[B\x1b[B"),
         ("What should your agents call you", "Kim"),
         ("How should they talk to you", "short, in English"),
         ("One agent, or a team?", DOWN),
@@ -770,6 +771,9 @@ async fn onboarding_from_nothing_to_a_working_team() {
 
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
     assert!(cfg.contains("group = -1005"), "{cfg}");
+    for want in ["[models.backup]", "background = [\"hf:a/b\"]", "main = []"] {
+        assert!(cfg.contains(want), "{want}: {cfg}");
+    }
 
     // The team was designed for this owner, and every agent knows them.
     let about = std::fs::read_to_string(e.dir.path().join("ws/memory/USER.md")).unwrap();
@@ -1071,7 +1075,7 @@ async fn onboarding_without_questions() {
     let answers = format!(
         "workspace = \"{}\"\nsystem_changes = true\n\
          [provider]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\nkey = {{ env = \"T_KEY\" }}\n\
-         [models]\nmain = \"hf:a/b\"\n[profile]\nname = \"Kim\"\n\
+         [models]\nmain = \"hf:a/b\"\n[models.backup]\nmain = [\"hf:c/d\"]\n[profile]\nname = \"Kim\"\n\
          [[agents]]\nname = \"vega\"\nrole = \"leads\"\nlead = true\n\
          [[agents]]\nname = \"scout\"\nrole = \"looks around\"\n\
          [telegram]\nowners = [{OWNER}]\n[telegram.bots]\nvega = {{ env = \"T_LEAD\" }}\n\
@@ -1097,6 +1101,7 @@ async fn onboarding_without_questions() {
     // Another server never gets a key that was saved for this one.
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
     assert!(cfg.contains("secret://openai-compatible"), "{cfg}");
+    assert!(cfg.contains("[models.backup]\nmain = [\"hf:c/d\"]"), "{cfg}");
     let elsewhere = "[provider]\nkind = \"openai-compatible\"\nbase_url = \"http://127.0.0.1:1/v1\"\n";
     let (ok, out) = run(elsewhere, true).await;
     assert!(!ok && out.contains("nothing was changed") && out.contains("provider.key"), "{out}");

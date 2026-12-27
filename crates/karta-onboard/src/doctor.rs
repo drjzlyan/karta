@@ -1,13 +1,15 @@
 //! `karta doctor`: the same checks as the wizard, read-only.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use karta_channels::Owners;
 use karta_channels::telegram::make_bot;
 use karta_core::SecretStore;
-use karta_core::config::{KartaConfig, KartaPaths, load_agents};
-use karta_core::llm::{ChatRequest, Embedder, Message, Provider};
+use karta_core::config::{BUILT_IN_EMBEDDING, KartaConfig, KartaPaths, load_agents};
+use karta_core::llm::{ChatRequest, Message, Provider};
 use karta_core::secret::parse_handle;
+use karta_providers::NO_EMBEDDING;
 use secrecy::ExposeSecret;
 use teloxide::prelude::*;
 
@@ -209,11 +211,13 @@ async fn provider(r: &mut Report, ob: &Onboard) {
     };
     let checked = async { p.check_key().await.and(p.list_models().await) };
     match checked.await {
-        Ok(models) => {
-            r.add(true, Level::Fail, format!("provider answers ({} models)", models.len()), "");
-            for (role, id) in &ob.cfg.models.roles {
+        Ok(available) => {
+            r.add(true, Level::Fail, format!("provider answers ({} models)", available.len()), "");
+            let models = &ob.cfg.models;
+            let all = models.roles.keys().flat_map(|r| models.list(r).into_iter().map(move |id| (r, id)));
+            for (role, id) in all {
                 // Aliases (`syn:`, `infinite:`) may not be in the list.
-                if role != "embedding" && id.starts_with("hf:") && !models.contains(id) {
+                if role != "embedding" && id.starts_with("hf:") && !available.contains(&id) {
                     r.add(
                         false,
                         Level::Warn,
@@ -233,7 +237,8 @@ async fn provider(r: &mut Report, ob: &Onboard) {
         }
     }
     // The others count against the plan, so they aren't asked just to check.
-    let [background, helper] = ob.cfg.models.background();
+    let list = ob.cfg.models.list("background");
+    let background = &list[0];
     if background.starts_with("infinite:") {
         let messages = vec![Message::user("Answer with ok.")];
         let req = ChatRequest { model: background.clone(), messages, background: true, ..Default::default() };
@@ -247,22 +252,44 @@ async fn provider(r: &mut Report, ob: &Onboard) {
             r.add(
                 false,
                 Level::Warn,
-                format!("nightly learning: `{background}` doesn't answer ({e}); `{helper}` does it, which may count against your plan"),
+                match list.get(1..).filter(|l| !l.is_empty()) {
+                    Some(l) => format!(
+                        "nightly learning: `{background}` doesn't answer ({e}); next in your list: `{}`, which may count against your plan",
+                        l.join("`, `")
+                    ),
+                    None => format!("nightly learning: `{background}` doesn't answer ({e}), and there is no other in your list"),
+                },
                 "`karta onboard models`, or a plan that has it",
             );
         }
     }
     let quota = p.quotas().await.ok().as_ref().and_then(karta_providers::describe_quota);
-    let embedding = ob.cfg.models.resolve("embedding");
-    if p.embeds()
-        && let Err(e) = p.with_embedding_model(embedding).embed(&["test".into()]).await
-    {
-        r.add(
-            false,
-            Level::Warn,
-            format!("embeddings: {e:#}; memory finds things by words only"),
-            "`karta onboard models`",
-        );
+    let p = Arc::new(p);
+    let mut wrong: Option<String> = None;
+    let mut helper = None;
+    for model in ob.cfg.models.list("embedding") {
+        if model == NO_EMBEDDING || (model != BUILT_IN_EMBEDDING && !p.can_embed()) {
+            continue;
+        }
+        let answer = if model == BUILT_IN_EMBEDDING {
+            Ok(vec![])
+        } else {
+            p.embedder(&model).embed(&["test".into()]).await
+        };
+        match answer {
+            Ok(_) => {
+                helper = Some(model);
+                break;
+            }
+            Err(e) => wrong = wrong.or(Some(format!("{e:#}"))),
+        }
+    }
+    if let Some(e) = wrong {
+        let then = match helper {
+            Some(m) => format!("memory search uses `{m}` from your list, from the next start or night"),
+            None => "memory finds things by words only".into(),
+        };
+        r.add(false, Level::Warn, format!("embeddings: {e}; {then}"), "`karta onboard models`");
     }
     if let Some(q) = quota {
         r.add(true, Level::Warn, format!("quota: {q}"), "");

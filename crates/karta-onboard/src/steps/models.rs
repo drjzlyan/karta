@@ -26,61 +26,97 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     live.sort();
     ui::info(&format!("{} models available", live.len()));
 
+    let aliases = if ob.cfg.provider.kind == "synthetic" { ALIASES } else { &[] };
+    let chat: Vec<String> = aliases.iter().map(|s| s.to_string()).collect();
+    let chat: Vec<String> =
+        chat.into_iter().chain(live.iter().filter(|m| !m.contains("embed")).cloned()).collect();
+
+    ui::info("If a model doesn't answer, the next one in your list does. Karta tells you when that happens.");
     for (role, what) in ROLES {
         let current = ob.cfg.models.resolve(role);
         if *role == "embedding" && current == BUILT_IN_EMBEDDING && !p.can_embed() {
             continue; // nothing else to choose
         }
-        let mut choices: Vec<String> = vec![format!("keep {current}")];
-        if *role == "embedding" {
+        let all: Vec<String> = if *role == "embedding" {
             ui::info("Memory search: `built-in` runs on this machine, is free and knows English.");
-            choices.extend((current != BUILT_IN_EMBEDDING).then(|| BUILT_IN_EMBEDDING.to_string()));
-            choices.extend(live.iter().filter(|m| p.can_embed() && m.contains("embed")).cloned());
+            let own = live.iter().filter(|m| p.can_embed() && m.contains("embed"));
+            std::iter::once(BUILT_IN_EMBEDDING.to_string()).chain(own.cloned()).collect()
         } else {
-            if ob.cfg.provider.kind == "synthetic" {
-                choices.extend(ALIASES.iter().map(|s| s.to_string()));
-            }
-            choices.extend(live.iter().filter(|m| !m.contains("embed")).cloned());
-        }
-        choices.push("type a model id…".into());
-        let i = ui::select(&format!("{role}: {what}"), &choices, 0)?;
-        let chosen = if i == 0 {
-            current
-        } else if i == choices.len() - 1 {
-            ui::input("Model id", &current)?
-        } else {
-            choices[i].clone()
+            chat.clone()
         };
-        ob.cfg.models.roles.insert(role.to_string(), chosen);
+        let mut list: Vec<String> = Vec::new();
+        let first = loop {
+            if let Some(Some(m)) = choose(&format!("{role}: {what}"), Some(current.clone()), &all, &list)? {
+                break m;
+            }
+        };
+        ob.cfg.models.roles.insert(role.to_string(), first.clone());
+        list.push(first);
+        // Enter keeps the list as it is.
+        let mut before = ob.cfg.models.list(role).into_iter().skip(1);
+        let mut current = before.next();
+        while let Some(last) = list.last() {
+            let asks = format!("If {last} doesn't answer, who steps in?");
+            match choose(&asks, current.clone().filter(|m| !list.contains(m)), &all, &list)? {
+                Some(Some(m)) => {
+                    list.push(m);
+                    current = before.next();
+                }
+                Some(None) => break,
+                None => {}
+            }
+        }
+        ob.cfg.models.backup.insert(role.to_string(), list.split_off(1));
     }
     ob.save()?;
     test(ob, &p).await;
     Ok(())
 }
 
+/// Ask for one more model of a list. `Some(None)`: nobody. `None`: ask again.
+fn choose(
+    prompt: &str,
+    current: Option<String>,
+    all: &[String],
+    list: &[String],
+) -> anyhow::Result<Option<Option<String>>> {
+    let mut choices: Vec<(String, Option<String>)> = Vec::new();
+    choices.extend(current.iter().map(|m| (format!("keep {m}"), Some(m.clone()))));
+    if !list.is_empty() {
+        choices.push(("nobody".into(), None));
+    }
+    let others = all.iter().filter(|m| !list.contains(m) && Some(*m) != current.as_ref());
+    choices.extend(others.map(|m| (m.clone(), Some(m.clone()))));
+    let mut labels: Vec<String> = choices.iter().map(|c| c.0.clone()).collect();
+    labels.push("type a model id…".into());
+    let i = ui::select(prompt, &labels, 0)?;
+    if let Some((_, chosen)) = choices.into_iter().nth(i) {
+        return Ok(Some(chosen));
+    }
+    let typed = ui::input_allow_empty("Model id (Enter to go back)")?.trim().to_string();
+    if list.contains(&typed) {
+        ui::warn("that one is in the list already");
+        return Ok(None);
+    }
+    Ok((!typed.is_empty()).then_some(Some(typed)))
+}
+
 pub async fn test(ob: &Onboard, p: &Backend) {
     ui::info("Testing tool calling (this is what agents rely on)…");
-    for role in ["main", "small", "vision"] {
-        let model = ob.cfg.models.resolve(role);
-        let (ok, ms, note) = tool_call_test(p, &model).await;
-        if ok {
-            ui::ok(&format!("{role} = {model}: tool call ✓ ({ms} ms)"));
-        } else {
-            ui::warn(&format!(
-                "{role} = {model}: tool call failed ({note}). Consider another model: `karta onboard models`"
-            ));
-        }
-    }
-    let [background, helper] = ob.cfg.models.background();
-    if background.starts_with("infinite:") {
-        let (ok, ms, note) = tool_call_test(p, &background).await;
-        if ok {
-            ui::ok(&format!("background = {background}: tool call ✓ ({ms} ms)"));
-        } else {
-            ui::warn(&format!(
-                "background = {background}: tool call failed ({note}). {helper} will do the nightly work instead, \
-                 which may count against your plan"
-            ));
+    for role in ["main", "small", "vision", "background"] {
+        let list = ob.cfg.models.list(role);
+        for (i, model) in list.iter().enumerate() {
+            let (ok, ms, note) = tool_call_test(p, model).await;
+            let what = if i == 0 { format!("{role} = {model}") } else { format!("{role}, then {model}") };
+            if ok {
+                ui::ok(&format!("{what}: tool call ✓ ({ms} ms)"));
+                continue;
+            }
+            let advice = match list.get(i + 1) {
+                Some(next) => format!("{next} steps in"),
+                None => "consider another model: `karta onboard models`".into(),
+            };
+            ui::warn(&format!("{what}: tool call failed ({note}); {advice}"));
         }
     }
 }

@@ -31,7 +31,7 @@ struct Answers {
     seal_vault_key: bool,
     team: Option<String>,
     provider: ProviderAnswers,
-    models: BTreeMap<String, String>,
+    models: ModelAnswers,
     profile: ProfileAnswers,
     agents: Vec<AgentAnswers>,
     telegram: TelegramAnswers,
@@ -44,6 +44,14 @@ struct ProviderAnswers {
     kind: Option<String>,
     base_url: Option<String>,
     key: Option<Secret>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ModelAnswers {
+    backup: BTreeMap<String, Vec<String>>,
+    #[serde(flatten)]
+    roles: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -241,7 +249,7 @@ async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec
             if a.provider.base_url.is_none() {
                 bad.push("provider.base_url: the address of your server".into());
             }
-            if !a.models.contains_key("main") {
+            if !a.models.roles.contains_key("main") {
                 bad.push("models.main: the model to use on your server".into());
             }
         }
@@ -256,7 +264,7 @@ async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec
             bad.push("provider.key: where the provider's API key is".into());
         }
     }
-    for role in a.models.keys().filter(|r| !ROLES.contains(&r.as_str())) {
+    for role in a.models.roles.keys().chain(a.models.backup.keys()).filter(|r| !ROLES.contains(&r.as_str())) {
         bad.push(format!("models.{role}: roles are {}", ROLES.join(", ")));
     }
 
@@ -386,7 +394,8 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
             if moving {
                 next.provider.api_key = karta_core::secret::handle(OWN_KEY);
             }
-            if switching && let Some(main) = p.answers.models.get("main") {
+            if switching && let Some(main) = p.answers.models.roles.get("main") {
+                next.models.backup.clear();
                 for r in ROLES {
                     next.models.roles.insert(r.into(), main.clone());
                 }
@@ -416,7 +425,8 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
 }
 
 async fn models(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
-    ob.cfg.models.roles.extend(p.answers.models.clone());
+    ob.cfg.models.roles.extend(p.answers.models.roles.clone());
+    ob.cfg.models.backup.extend(p.answers.models.backup.clone());
     ob.save()?;
     steps::models::test(ob, &ob.provider().await?).await;
     Ok(())

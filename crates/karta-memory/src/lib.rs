@@ -80,6 +80,11 @@ impl Memory {
         self.db().uses_embeddings_of(model)
     }
 
+    /// The model that made the vectors there are.
+    pub fn embeddings_are_of(&self) -> anyhow::Result<String> {
+        self.db().embeddings_are_of()
+    }
+
     fn closeness(&self) -> Closeness {
         self.embedder.as_ref().map(|e| e.closeness()).unwrap_or_default()
     }

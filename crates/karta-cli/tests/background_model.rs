@@ -14,6 +14,8 @@ use tokio::process::Command;
 #[derive(Default)]
 struct Plan {
     has_infinite: bool,
+    /// These don't answer.
+    broken: Vec<&'static str>,
     /// Models that were asked.
     asked: Vec<String>,
 }
@@ -23,6 +25,9 @@ async fn chat(State(p): State<Shared>, Json(req): Json<Value>) -> Response {
     let model = req["model"].as_str().unwrap().to_string();
     let mut p = p.lock().unwrap();
     p.asked.push(model.clone());
+    if p.broken.contains(&model.as_str()) {
+        return (StatusCode::PAYMENT_REQUIRED, "not on your plan").into_response();
+    }
     if model.starts_with("infinite:") {
         if !p.has_infinite {
             let error = json!({"error": "Infinite models require a plan with Infinite mode."});
@@ -46,11 +51,21 @@ async fn chat(State(p): State<Shared>, Json(req): Json<Value>) -> Response {
     Json(json!({"choices": [{"message": message}]})).into_response()
 }
 
+async fn embed(State(p): State<Shared>, Json(req): Json<Value>) -> Response {
+    if p.lock().unwrap().broken.contains(&req["model"].as_str().unwrap()) {
+        return (StatusCode::PAYMENT_REQUIRED, "no such embeddings").into_response();
+    }
+    let n = req["input"].as_array().unwrap().len();
+    let data: Vec<Value> = (0..n).map(|i| json!({"index": i, "embedding": [1.0, 0.0]})).collect();
+    Json(json!({"data": data})).into_response()
+}
+
 #[tokio::test]
 async fn another_model_helps_out_and_the_owner_knows() {
     let plan = Shared::default();
     let app = Router::new()
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embed))
         .route("/v1/models", get(async || Json(json!({"data": []}))))
         .route("/v2/quotas", get(async || Json(json!({}))))
         .with_state(plan.clone());
@@ -105,6 +120,16 @@ async fn another_model_helps_out_and_the_owner_knows() {
         doctor.lines().find(|l| l.contains("infinite:small:vision")).unwrap_or_else(|| panic!("{doctor}"));
     assert!(line.contains("`syn:small:vision`") && line.contains("Infinite mode"), "{line}");
 
+    // The owner's own list, in its order.
+    let file = dir.path().join("home/config.toml");
+    let before = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{before}[models.backup]\nbackground = [\"infinite:b\", \"c\"]\n"))
+        .unwrap();
+    let (note, asked) = night().await;
+    assert_eq!(asked, ["infinite:small:vision", "infinite:b", "c"]);
+    assert!(note.contains("`c`"), "{note}");
+    std::fs::write(&file, &before).unwrap();
+
     // It works again, and then not: that is news.
     plan.lock().unwrap().has_infinite = true;
     let (note, asked) = night().await;
@@ -113,4 +138,32 @@ async fn another_model_helps_out_and_the_owner_knows() {
     assert!(!doctor.contains("infinite:small:vision"), "{doctor}");
     plan.lock().unwrap().has_infinite = false;
     assert!(night().await.0.contains("`syn:small:vision`"));
+
+    // The same for the owner's messages and for memory search.
+    let lists = before.replace("\"none\"", "\"e\"")
+        + "[models.backup]\nmain = [\"m2\"]\nembedding = [\"e2\", \"built-in\"]\n";
+    std::fs::write(&file, lists).unwrap();
+    let (out, _) = karta(&["chat"], "hello\n").await;
+    assert!(!out.contains("didn't answer"), "{out}");
+    plan.lock().unwrap().broken = vec!["m", "e"];
+    let (out, _) = karta(&["chat"], "hello\n").await;
+    for part in [
+        "Hello!",
+        "`m` (main)",
+        "`m2`",
+        "`e` (memory search)",
+        "`e2`",
+        "not on your plan",
+        "no such embeddings",
+    ] {
+        assert!(out.contains(part), "{part}: {out}");
+    }
+    let (doctor, _) = karta(&["doctor"], "").await;
+    assert!(doctor.contains("memory search uses `e2`"), "{doctor}");
+    // It is known by now, also after a restart.
+    let (out, _) = karta(&["chat"], "hello\n").await;
+    assert!(!out.contains("memory search"), "{out}");
+    plan.lock().unwrap().broken = vec!["e", "e2"];
+    let (out, _) = karta(&["chat"], "hello\n").await;
+    assert!(out.contains("`built-in`"), "{out}");
 }

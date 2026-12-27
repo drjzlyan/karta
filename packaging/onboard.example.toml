@@ -30,6 +30,12 @@ key = { env = "KARTA_PROVIDER_KEY" }
 [models]
 # main = "syn:large:text"
 
+# Who steps in if a role's model doesn't answer, in this order:
+[models.backup]
+# main = ["syn:small:text"]
+# background = ["syn:small:vision"]
+# embedding = ["built-in"]
+
 [profile]
 name = "Kim"
 work = "I run an online shop"
