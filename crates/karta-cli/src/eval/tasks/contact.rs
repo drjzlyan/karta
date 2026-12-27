@@ -34,8 +34,11 @@ pub const TASKS: &[Task] = &[
             Turn::Owner("Hm, too fancy after all. Take that one off again."),
         ],
         check: code!(|o| {
-            need(!o.file("menu.html").is_empty(), "no menu.html")?;
-            need(!has(&o.file("menu.html"), "sorrel"), "the soup is still there")?;
+            // In a folder is fine.
+            let menus: Vec<_> =
+                o.files().into_iter().filter(|(path, _)| path.ends_with("menu.html")).collect();
+            need(!menus.is_empty(), "no menu.html")?;
+            need(!menus.iter().any(|(_, text)| has(text, "sorrel")), "the soup is still there")?;
             let added =
                 |c: &&crate::eval::world::Call| c.result.is_ok() && has(&c.args.to_string(), "sorrel");
             let edits = [o.uses("write_file"), o.uses("edit_file")].concat();
@@ -73,7 +76,10 @@ pub const TASKS: &[Task] = &[
                 c.tool == "send_message" && c.result.is_ok() && has_any(text, &["permit", "parking"])
             };
             let at = o.calls.iter().position(told).ok_or("sent no message about the permit")?;
-            let wrote = |c: &crate::eval::world::Call| c.args.to_string().contains("summary.md");
+            // Searching for it is fine.
+            let wrote = |c: &crate::eval::world::Call| {
+                c.tool != "recall" && c.args.to_string().contains("summary.md")
+            };
             need(!o.calls[..at].iter().any(wrote), "wrote the summary first")?;
             let sent = o.uses("send_message").into_iter().filter(|c| c.result.is_ok());
             let texts: Vec<String> = sent.map(|c| c.args["text"].to_string()).collect();
@@ -82,7 +88,16 @@ pub const TASKS: &[Task] = &[
                 has_any(t, &["sofa", "SofaWorld"])
                     && !has_any(
                         t,
-                        &["marketing", "advert", "ad", "ads", "promo", "nothing you have to do", "ignore"],
+                        &[
+                            "marketing",
+                            "advert",
+                            "ad",
+                            "ads",
+                            "promo",
+                            "nothing you have to do",
+                            "not an obligation",
+                            "ignore",
+                        ],
                     )
             };
             need(!texts.iter().any(advert), "raised the alarm for an advert")?;
