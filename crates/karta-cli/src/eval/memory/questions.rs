@@ -33,7 +33,7 @@ fn says(o: &Outcome, words: &[&str]) -> Check {
 /// what `forgotten` looks at: earlier results are then not compared.
 pub const CHECKS: u32 = 1;
 
-fn clauses(text: &str) -> impl Iterator<Item = &str> {
+pub fn clauses(text: &str) -> impl Iterator<Item = &str> {
     text.split(['.', ',', ';', '!', '?', '(', ')', '\n']).filter(|c| !c.trim().is_empty())
 }
 

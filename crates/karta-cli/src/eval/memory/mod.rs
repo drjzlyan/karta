@@ -27,7 +27,7 @@ use super::task::{Group, Task, hash};
 use super::world::{AGENT, Meter, Setup};
 use crate::runtime::open_memory;
 use life::{Life, TEXT, TODAY};
-use questions::{CHECKS, QUESTIONS, mentions};
+use questions::{CHECKS, QUESTIONS, clauses, mentions};
 
 /// Background requests for one life, for the estimate: one for each day with
 /// chats, and one more if facts must be compared.
@@ -100,6 +100,11 @@ pub async fn learner(list: &[String], chat: Arc<dyn Provider>) -> anyhow::Result
     bail!("nothing can be learned: {}", wrong.join(", "))
 }
 
+/// "Not at 80 degrees" doesn't say that it is 80.
+fn says_so(fact: &str, word: &str) -> bool {
+    clauses(fact).any(|c| mentions(c, word) && !mentions(c, "not") && !mentions(c, "never"))
+}
+
 /// What is left after six months.
 pub struct Left {
     pub db: PathBuf,
@@ -170,7 +175,7 @@ pub async fn live(setup: &Setup, chat: Arc<dyn Provider>, dir: &Path) -> Lived {
             learned.missing.push(name.clone());
         }
         let old = |f: &String| {
-            mentions(f, q.finds[0]) && !mentions(f, answer) && q.wrong.iter().any(|w| mentions(f, w))
+            mentions(f, q.finds[0]) && !mentions(f, answer) && q.wrong.iter().any(|w| says_so(f, w))
         };
         if own().any(old) {
             learned.outdated.push(name);
@@ -231,5 +236,17 @@ impl Learned {
             }
         }
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::says_so;
+
+    #[test]
+    fn a_warning_is_not_out_of_date() {
+        assert!(!says_so("Hide glue should not be kept at 80 degrees; that ruins it.", "80"));
+        assert!(says_so("Hide glue is kept at 80 degrees.", "80"));
+        assert!(says_so("The lesson moved; Thursdays from today, not Tuesdays.", "Thursdays"));
     }
 }
