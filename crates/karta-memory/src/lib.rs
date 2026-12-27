@@ -55,9 +55,12 @@ pub struct Memory {
     models: Vec<String>,
     /// Who did it last, since the owner was last told.
     learner: Mutex<Option<Learner>>,
-    /// What was just forgotten in a chat (agent, conversation), until the next
-    /// message there.
-    forgotten: Mutex<HashMap<(String, String), Vec<String>>>,
+    /// The words of what was forgotten, with [`Store::forgets`] after each.
+    forgotten: Mutex<Vec<(u64, Vec<String>)>>,
+    /// [`Store::forgets`] when the last turn began in a chat (agent, conversation).
+    turns: Mutex<HashMap<(String, String), u64>>,
+    /// The first message of a chat that the agent has word for word.
+    summarized: Mutex<HashMap<(String, String), i64>>,
     places: Mutex<Vec<PathBuf>>,
     user_file: PathBuf,
     /// agent → its SOUL.md
@@ -78,7 +81,14 @@ impl Memory {
         if !user_file.exists() {
             std::fs::write(&user_file, "# About my owner\n")?;
         }
-        let store = Mutex::new(Store::open(db)?);
+        let store = Store::open(db)?;
+        // Karta was stopped before it could, or someone was in the way.
+        if store.needs_cleaning()?
+            && let Err(e) = store.clean()
+        {
+            tracing::warn!("could not clean the memory's files yet: {e:#}");
+        }
+        let store = Mutex::new(store);
         Ok(Arc::new(Self {
             store,
             missed: AtomicU32::new(0),
@@ -87,6 +97,8 @@ impl Memory {
             models,
             learner: Mutex::default(),
             forgotten: Mutex::default(),
+            turns: Mutex::default(),
+            summarized: Mutex::default(),
             places: Mutex::default(),
             user_file,
             souls,
@@ -232,34 +244,60 @@ impl Memory {
         Ok(done)
     }
 
-    /// Remove exactly these, in every chat of every agent. `words` are what it
-    /// was found by: the answer in `chat` (agent, conversation) that is still
-    /// to come won't be saved with them. `false`: the files are cleaned later.
-    pub async fn forget(
-        self: &Arc<Self>,
-        chat: Option<(&str, &str)>,
-        t: Traces,
-        words: &[String],
-    ) -> anyhow::Result<bool> {
+    /// Remove exactly these, in every chat of every agent. What turns that are
+    /// still running say about it won't be saved. `false`: the files couldn't be
+    /// cleaned yet, which is tried again.
+    pub async fn forget(self: &Arc<Self>, t: Traces) -> anyhow::Result<bool> {
         let m = self.clone();
         let cleaned = tokio::task::spawn_blocking(move || {
             let mut db = m.db();
             db.remove(&t)?;
+            guard(&m.forgotten).push((db.forgets()?, t.words));
             // It is gone from the chats and the search, whatever happens now.
-            anyhow::Ok(db.clean().unwrap_or_else(|e| {
-                tracing::warn!("could not clean the memory's files yet: {e:#}");
-                false
-            }))
+            anyhow::Ok(try_to_clean(&db))
         })
         .await??;
-        if let Some((agent, conversation)) = chat {
-            self.just_forgotten().insert((agent.into(), conversation.into()), words.to_vec());
+        if !cleaned {
+            let m = Arc::downgrade(self);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(CLEAN_AGAIN).await;
+                    let Some(m) = m.upgrade() else { return };
+                    let again = move || {
+                        let db = m.db();
+                        db.needs_cleaning().is_ok_and(|needed| !needed) || try_to_clean(&db)
+                    };
+                    if tokio::task::spawn_blocking(again).await.unwrap_or(true) {
+                        return;
+                    }
+                }
+            });
         }
         Ok(cleaned)
     }
 
-    fn just_forgotten(&self) -> MutexGuard<'_, HashMap<(String, String), Vec<String>>> {
-        self.forgotten.lock().unwrap_or_else(|e| e.into_inner())
+    /// The first message of a chat that isn't only in a summary.
+    fn first_in_view(&self, agent: &str, conversation: &str) -> i64 {
+        let chat = (agent.to_string(), conversation.to_string());
+        guard(&self.summarized).get(&chat).copied().unwrap_or(0)
+    }
+
+    /// Does `text`, from the turn that is running in this chat, have what was
+    /// forgotten since it began? `None` if another program did that: its words
+    /// aren't kept anywhere.
+    fn just_forgotten(&self, agent: &str, conversation: &str, text: &str) -> Option<bool> {
+        let chat = (agent.to_string(), conversation.to_string());
+        let Some(began) = guard(&self.turns).get(&chat).copied() else { return Some(false) };
+        let now = self.db().forgets().unwrap_or(began);
+        if now <= began {
+            return Some(false);
+        }
+        let known = guard(&self.forgotten);
+        let since: Vec<_> = known.iter().filter(|(n, _)| (began + 1..=now).contains(n)).collect();
+        if since.iter().any(|(_, words)| forget::mentions(text, words)) {
+            return Some(true);
+        }
+        (since.len() as u64 == now - began).then_some(false)
     }
 
     pub fn delete(&self, agent: &str, id: i64) -> anyhow::Result<bool> {
@@ -290,6 +328,22 @@ impl Memory {
             .map(|d| d.format("%Y-%m-%d").to_string())
             .unwrap_or_default()
     }
+}
+
+#[cfg(not(test))]
+const CLEAN_AGAIN: Duration = Duration::from_secs(5 * 60);
+#[cfg(test)]
+const CLEAN_AGAIN: Duration = Duration::from_millis(50);
+
+fn try_to_clean(db: &Store) -> bool {
+    db.clean().unwrap_or_else(|e| {
+        tracing::warn!("could not clean the memory's files yet: {e:#}");
+        false
+    })
+}
+
+fn guard<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[async_trait]
@@ -327,10 +381,10 @@ impl MemoryHook for Memory {
     }
 
     async fn record(&self, agent: &str, conversation: &str, mut said: Said<'_>) {
-        let chat = (agent.to_string(), conversation.to_string());
         if said.role == Role::User {
-            self.just_forgotten().remove(&chat);
-        } else if self.just_forgotten().get(&chat).is_some_and(|w| forget::mentions(said.text, w)) {
+            let began = self.db().forgets().unwrap_or_default();
+            guard(&self.turns).insert((agent.into(), conversation.into()), began);
+        } else if self.just_forgotten(agent, conversation, said.text) != Some(false) {
             said.text = REMOVED;
         }
         if let Err(e) = self.db().add_episode(agent, conversation, said) {
@@ -339,6 +393,7 @@ impl MemoryHook for Memory {
     }
 
     async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message> {
+        guard(&self.summarized).remove(&(agent.to_string(), conversation.to_string()));
         let db = self.db();
         let since = db.now() - store::LOADED;
         db.recent(agent, conversation, 30, since).unwrap_or_default()
@@ -349,6 +404,11 @@ impl MemoryHook for Memory {
             tracing::error!("could not read the conversation: {e:#}");
             Some("earlier messages".into())
         })
+    }
+
+    async fn summarized(&self, agent: &str, conversation: &str) {
+        let last = self.db().last_episode(agent, conversation).unwrap_or(i64::MAX);
+        guard(&self.summarized).insert((agent.into(), conversation.into()), last);
     }
 
     async fn forgets(&self) -> u64 {
@@ -422,16 +482,56 @@ mod tests {
         m.record("a", chat, owner("Forget the code 5093")).await;
         let t = m.traces(&[], &words).unwrap();
         assert_eq!(t.messages.len(), 1);
-        m.forget(Some(("a", chat)), t, &words).await.unwrap();
-        m.record("b", chat, reply("someone else's 5093")).await;
+        // Two more agents are at work, one of them for the owner in this chat.
+        m.record("b", chat, owner("have a forget it")).await;
+        m.record("c", chat, owner("hello")).await;
+        m.forget(t).await.unwrap();
+        m.forget(m.traces(&[], &["7741".into()]).unwrap()).await.unwrap();
+        m.record("b", chat, reply("a forgot 5093 for you")).await;
+        m.record("c", chat, reply("hello to you")).await;
         m.record("a", chat, reply("Code 5093 is gone")).await;
+        let last = async |agent: &str| m.recent(agent, chat).await.pop().unwrap().content;
+        assert_eq!((last("b").await.as_str(), last("c").await.as_str()), (REMOVED, "hello to you"));
         assert_eq!(m.outside("a", chat).await.as_deref(), Some("a.com"));
         // From then on it may be said again.
         m.record("a", chat, owner("The new code is 5093")).await;
         m.record("a", chat, reply("5093, got it")).await;
         let said: Vec<String> = m.recent("a", chat).await.into_iter().map(|m| m.content).collect();
         assert_eq!(said, [REMOVED, REMOVED, "The new code is 5093", "5093, got it"]);
-        assert_eq!(m.forgets().await, 1);
+        assert_eq!(m.forgets().await, 2);
+
+        // Another program did it, so nobody here knows the words.
+        m.record("a", chat, owner("What was the code?")).await;
+        let mut other = Store::open(&d.path().join("memory.db")).unwrap();
+        other.remove(&other.traces(&[], &words).unwrap()).unwrap();
+        m.record("a", chat, reply("It was fifty ninety-three")).await;
+        assert_eq!(last("a").await, REMOVED);
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_is_running_cannot_remember_it_again() {
+        let (_d, m) = scripted(vec![]);
+        m.record("a", "telegram:1", owner("The code is 5093")).await;
+        m.forget(m.traces(&[], &["5093".into()]).unwrap()).await.unwrap();
+        let (reg, ctx) = tools(&m);
+        let save = async |fact: &str| reg.get("remember").unwrap().call(&ctx, json!({"fact": fact})).await;
+        assert!(save("The code is 5093").await.unwrap_err().to_string().contains("forgotten"));
+        save("The owner has a bike").await.unwrap();
+        m.record("a", "telegram:1", owner("The new code is 5093")).await;
+        save("The code is 5093").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_is_only_in_a_summary_is_found_again() {
+        let (_d, m) = scripted(vec![]);
+        let (reg, ctx) = tools(&m);
+        let find = async || reg.get("recall").unwrap().call(&ctx, json!({"query": "plumber"})).await.unwrap();
+        m.record("a", "telegram:1", owner("my plumber is Adaeze")).await;
+        m.record("a", "telegram:1", owner("who is my plumber?")).await;
+        assert_eq!(find().await, "nothing found");
+        m.summarized("a", "telegram:1").await;
+        let found = find().await;
+        assert!(found.contains("Adaeze") && !found.contains("who is"), "{found}");
     }
 
     /// The owner has something forgotten while this model reads about it.
@@ -450,7 +550,7 @@ mod tests {
             let fact = |t: &str| json!({"facts": [{"text": t, "importance": 3, "entities": [], "about_owner_or_team": true}]});
             let arguments = if first {
                 let (m, words) = (self.0.get().unwrap(), ["5093".to_string()]);
-                m.forget(None, m.traces(&[], &words).unwrap(), &words).await.unwrap();
+                m.forget(m.traces(&[], &words).unwrap()).await.unwrap();
                 fact("The code is 5093")
             } else {
                 fact("The owner rides a bike")
@@ -476,16 +576,33 @@ mod tests {
         assert_eq!(m.browse("", 10).unwrap().len(), 1);
     }
 
-    #[tokio::test]
-    async fn cleaning_that_had_to_wait_is_done_at_night() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cleaning_that_had_to_wait_is_done_soon() {
         let d = tempfile::tempdir().unwrap();
-        let m = plain_memory(d.path(), Arc::new(Script(Mutex::default(), Mutex::default())));
+        let open = || plain_memory(d.path(), Arc::new(Script(Mutex::default(), Mutex::default())));
+        let m = open();
         m.record("a", "telegram:1", owner("The code is 5093")).await;
-        let t = m.traces(&[], &["5093".into()]).unwrap();
-        m.db().remove(&t).unwrap();
+        let mut reader = Store::open(&d.path().join("memory.db")).unwrap();
+        let reading = reader.db.transaction().unwrap();
+        reading.query_row("SELECT count(*) FROM episodes", [], |_| Ok(())).unwrap();
+        assert!(!m.forget(m.traces(&[], &["5093".into()]).unwrap()).await.unwrap());
         assert!(m.db().needs_cleaning().unwrap());
+        drop(reading);
+        for _ in 0..200 {
+            if !m.db().needs_cleaning().unwrap() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!m.db().needs_cleaning().unwrap());
+
+        // Stopped halfway: at the next start, or at night.
+        m.db().set_state("clean", "needed").unwrap();
         m.fade().unwrap();
         assert!(!m.db().needs_cleaning().unwrap());
+        m.db().set_state("clean", "needed").unwrap();
+        drop(m);
+        assert!(!open().db().needs_cleaning().unwrap());
     }
 
     #[tokio::test]
@@ -785,10 +902,11 @@ mod tests {
         let long = format!("{} The code is 5093. {}", "Oak and wax. ".repeat(500), "More wax. ".repeat(100));
         m.record("a", "telegram:1", owner(&long)).await;
         m.record("b", "telegram:1", owner("Tell nobody:\n5093, near Joris")).await;
+        m.record("a", "telegram:2", owner("5093 is what they said")).await;
         m.remember("a", "The unit's code is 5093", 3.0, vec![], true, owners()).await.unwrap();
         let (out, asked) = forget(&m, false, unit()).await;
         assert!(out.is_err());
-        assert_eq!(m.traces(&[], &["5093".into()]).unwrap().messages.len(), 2, "after a no, all is there");
+        assert_eq!(m.traces(&[], &["5093".into()]).unwrap().messages.len(), 3, "after a no, all is there");
         let a = &asked[0];
         assert_eq!((a.tool.as_str(), a.risk, asked.len()), ("forget", Risk::High, 1));
         for part in [
@@ -797,16 +915,20 @@ mod tests {
             "2. You to a",
             "The code is 5093. More",
             "3. You to b",
+            "4. Owner to a",
             "Tell nobody: 5093, near Joris",
             "whole message",
         ] {
             assert!(a.summary.contains(part), "{part}: {}", a.summary);
         }
         assert!(a.summary.lines().all(|l| l.chars().count() < 220), "{}", a.summary);
-        assert_eq!(a.log.as_deref(), Some("remove 1 memory and 2 messages"));
+        assert_eq!(
+            a.private.as_ref().map(|p| (p.log.as_str(), p.chat.as_str())),
+            Some(("remove 1 memory and 3 messages", "1"))
+        );
 
         let out = forget(&m, true, unit()).await.0.unwrap();
-        assert!(out.contains("1 memory and 1 message") && out.contains("1 more of other agents"), "{out}");
+        assert!(out.contains("1 memory and 2 messages") && out.contains("1 more of other agents"), "{out}");
         assert!(!out.contains("Joris") && out.contains("Telegram"), "{out}");
         assert!(m.traces(&[], &["5093".into()]).unwrap().is_empty());
     }
@@ -824,6 +946,15 @@ mod tests {
         assert!(out.unwrap_err().to_string().contains("`words`"));
         assert!(asked.is_empty());
         assert_eq!(m.traces(&[], &["birthday".into()]).unwrap().messages.len(), 21);
+    }
+
+    #[tokio::test]
+    async fn wrong_facts_go_together_or_not_at_all() {
+        let (_d, m) = scripted(vec![]);
+        let id = m.remember("a", "The shop opens at 9", 3.0, vec![], true, owners()).await.unwrap();
+        let (out, _) = forget(&m, true, json!({"ids": [id, 99], "only_fact": true})).await;
+        assert_eq!(out.unwrap_err().to_string(), "no fact #99");
+        assert_eq!(m.browse("shop", 5).unwrap().len(), 1);
     }
 
     #[tokio::test]

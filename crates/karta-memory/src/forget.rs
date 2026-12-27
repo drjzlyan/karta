@@ -21,6 +21,9 @@ pub const REMOVED: &str = "[removed at the owner's request]";
 pub struct Traces {
     pub facts: Vec<Fact>,
     pub messages: Vec<Episode>,
+    /// What only the copies made before upgrades still have.
+    pub copies: usize,
+    pub words: Vec<String>,
 }
 
 /// More can't be checked in one question.
@@ -31,7 +34,7 @@ const EXCERPT: usize = 120;
 
 impl Traces {
     pub fn is_empty(&self) -> bool {
-        self.facts.is_empty() && self.messages.is_empty()
+        self.facts.is_empty() && self.messages.is_empty() && self.copies == 0
     }
 
     /// "2 memories and 1 message"
@@ -41,8 +44,11 @@ impl Traces {
             1 => Some(format!("1 {one}")),
             n => Some(format!("{n} {more}")),
         };
-        let parts =
-            [n(self.facts.len(), "memory", "memories"), n(self.messages.len(), "message", "messages")];
+        let parts = [
+            n(self.facts.len(), "memory", "memories"),
+            n(self.messages.len(), "message", "messages"),
+            n(self.copies, "old entry in Karta's copies", "old entries in Karta's copies"),
+        ];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" and ")
     }
 
@@ -51,23 +57,34 @@ impl Traces {
         let (facts, others_facts) =
             self.facts.into_iter().partition(|f| f.agent.is_empty() || f.agent == agent);
         let (messages, others_messages) = self.messages.into_iter().partition(|m| m.agent == agent);
-        (Self { facts, messages }, Self { facts: others_facts, messages: others_messages })
+        let others =
+            Self { facts: others_facts, messages: others_messages, copies: 0, words: self.words.clone() };
+        (Self { facts, messages, copies: self.copies, words: self.words }, others)
     }
 
-    /// Only those the owner was shown. An error if one of them is gone.
-    pub fn only(self, facts: &[i64], messages: &[i64]) -> anyhow::Result<Self> {
-        let (shown_facts, shown_messages) = (facts.len(), messages.len());
+    /// Changes with any of the texts.
+    pub fn mark(&self) -> String {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.facts.iter().for_each(|f| (f.id, &f.text).hash(&mut h));
+        self.messages.iter().for_each(|m| (m.id, &m.text).hash(&mut h));
+        format!("{:016x}", h.finish())
+    }
+
+    /// Only those the owner was shown, when they had this `mark`.
+    pub fn only(self, facts: &[i64], messages: &[i64], mark: &str) -> anyhow::Result<Self> {
         let facts: Vec<Fact> = self.facts.into_iter().filter(|f| facts.contains(&f.id)).collect();
         let messages: Vec<Episode> = self.messages.into_iter().filter(|m| messages.contains(&m.id)).collect();
-        if (facts.len(), messages.len()) != (shown_facts, shown_messages) {
+        let only = Self { facts, messages, ..self };
+        if only.mark() != mark {
             bail!("the list has changed in the meantime; look at it again");
         }
-        Ok(Self { facts, messages })
+        Ok(only)
     }
 
     /// For the owner, who decides about each of them. An error if there are too
-    /// many for that.
-    pub fn list(&self, words: &[String]) -> anyhow::Result<String> {
+    /// many for that. `chat` is the one they are in.
+    pub fn list(&self, chat: Option<&str>) -> anyhow::Result<String> {
         let too_many = || {
             anyhow::anyhow!(
                 "{} match, which is more than your owner can check at once. Be more specific: use rarer words or a phrase",
@@ -78,7 +95,7 @@ impl Traces {
             return Err(too_many());
         }
         let lines: Vec<String> =
-            self.items(words).into_iter().enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect();
+            self.items(chat).into_iter().enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect();
         let list = lines.join("\n");
         if list.chars().count() > MAX_LIST {
             return Err(too_many());
@@ -87,7 +104,8 @@ impl Traces {
     }
 
     /// One line for each, the facts first.
-    pub fn items(&self, words: &[String]) -> Vec<String> {
+    pub fn items(&self, chat: Option<&str>) -> Vec<String> {
+        let words = &self.words;
         let facts = self.facts.iter().map(|f| {
             let whose = if f.agent.is_empty() { String::new() } else { format!(" of {}", f.agent) };
             format!("Memory{whose} ({}): {}", Memory::day(f.created), excerpt(&f.text, words))
@@ -95,7 +113,9 @@ impl Traces {
         let messages = self.messages.iter().map(|m| {
             let who = match (m.role.as_str(), &m.typed) {
                 ("assistant", _) => m.agent.clone(),
-                (_, Some(_)) => format!("You to {}", m.agent),
+                (_, Some(_)) if chat == Some(m.conversation.as_str()) => format!("You to {}", m.agent),
+                // There may be several.
+                (_, Some(_)) => format!("Owner to {}", m.agent),
                 _ => format!("Message to {}", m.agent),
             };
             let length = m.text.chars().count();
@@ -106,7 +126,10 @@ impl Traces {
             };
             format!("{who} ({}): {}{whole}", Memory::day(m.ts), excerpt(&m.text, words))
         });
-        facts.chain(messages).collect()
+        let copies = (self.copies > 0).then(|| {
+            format!("{} more with these words, only in Karta's copies from before an upgrade", self.copies)
+        });
+        facts.chain(messages).chain(copies).collect()
     }
 }
 
@@ -214,8 +237,8 @@ impl Store {
     /// The facts with these numbers or words, with their older and newer
     /// versions; the messages with the words or a fact's quote; and what an
     /// agent answered to a quoted one. Of all agents.
-    pub fn traces(&self, ids: &[i64], words: &[String]) -> anyhow::Result<Traces> {
-        let words = parse(words)?;
+    pub fn traces(&self, ids: &[i64], names: &[String]) -> anyhow::Result<Traces> {
+        let words = parse(names)?;
         let named = |text: &str| {
             let text = plain(text);
             words.iter().any(|w| w.are_in(&text))
@@ -276,7 +299,14 @@ impl Store {
             }
         }
         messages.sort_by_key(|m| m.id);
-        Ok(Traces { facts, messages })
+        let mut t = Traces { facts, messages, copies: 0, words: names.to_vec() };
+        for copy in self.copies() {
+            let (facts, messages) = named_in_copy(&Connection::open(&copy)?, &words)
+                .with_context(|| format!("reading the copy {}", copy.display()))?;
+            t.copies += facts.iter().filter(|k| !t.facts.iter().any(|f| (f.id, f.created) == **k)).count();
+            t.copies += messages.iter().filter(|k| !t.messages.iter().any(|m| (m.id, m.ts) == **k)).count();
+        }
+        Ok(t)
     }
 
     /// Remove exactly these, or nothing if one of them has changed. Then
@@ -326,6 +356,14 @@ impl Store {
     /// Overwrite what is left of removed things in the files. `false` if someone
     /// else is using the database; then it has to be done later.
     pub fn clean(&self) -> anyhow::Result<bool> {
+        // Everyone waits for this, and it is tried again.
+        self.db.busy_timeout(std::time::Duration::from_millis(500))?;
+        let done = self.try_to_clean();
+        self.db.busy_timeout(std::time::Duration::from_secs(5))?;
+        done
+    }
+
+    fn try_to_clean(&self) -> anyhow::Result<bool> {
         let busy = |e: &rusqlite::Error| {
             matches!(
                 e.sqlite_error_code(),
@@ -352,39 +390,66 @@ impl Store {
     }
 }
 
-/// The copy may be older than some columns, and have an older wording.
+/// The number and second of a row. They stay when its text changes.
+type Key = (i64, i64);
+
+/// The facts and messages of a copy that have one of `words`. It may be older
+/// than some columns, and have what was deleted or changed since.
+fn named_in_copy(db: &Connection, words: &[Words]) -> anyhow::Result<(Vec<Key>, Vec<Key>)> {
+    if words.is_empty() {
+        return Ok((vec![], vec![]));
+    }
+    let find = |sql: &str| -> anyhow::Result<Vec<Key>> {
+        let mut found = vec![];
+        let mut st = db.prepare(sql)?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let text = plain(&r.get::<_, String>(2)?);
+            if words.iter().any(|w| w.are_in(&text)) {
+                found.push((r.get(0)?, r.get(1)?));
+            }
+        }
+        Ok(found)
+    };
+    let quote = if db.column_exists(None, "facts", "quote")? { "quote" } else { "''" };
+    let typed = if db.column_exists(None, "episodes", "typed")? { "COALESCE(typed, '')" } else { "''" };
+    let about = "COALESCE((SELECT group_concat(name, ' . ') FROM entities WHERE fact = facts.id), '')";
+    Ok((
+        find(&format!("SELECT id, created, text || ' . ' || {quote} || ' . ' || {about} FROM facts"))?,
+        find(&format!("SELECT id, ts, text || ' . ' || {typed} FROM episodes"))?,
+    ))
+}
+
 fn remove_from_copy(path: &Path, t: &Traces) -> anyhow::Result<()> {
     let made = std::fs::metadata(path)?.modified()?;
     let mut db = Connection::open(path)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
+    db.execute_batch("PRAGMA secure_delete = ON")?;
     let typed = db.column_exists(None, "episodes", "typed")?;
-    let mut changed = 0;
+    let (mut facts, mut messages) = named_in_copy(&db, &parse(&t.words)?)?;
+    facts.extend(t.facts.iter().map(|f| (f.id, f.created)));
+    messages.extend(t.messages.iter().map(|m| (m.id, m.ts)));
     let tx = db.transaction()?;
-    for f in &t.facts {
-        let n = tx.execute("DELETE FROM facts WHERE id=? AND created=?", [f.id, f.created])?;
-        if n > 0 {
-            forget_links(&tx, f.id)?;
+    for (id, created) in facts {
+        if tx.execute("DELETE FROM facts WHERE id=? AND created=?", [id, created])? > 0 {
+            forget_links(&tx, id)?;
         }
-        changed += n;
     }
-    for m in &t.messages {
-        let n = tx.execute("UPDATE episodes SET text=? WHERE id=? AND ts=?", params![REMOVED, m.id, m.ts])?;
-        if n > 0 {
-            tx.execute("DELETE FROM episodes_fts WHERE rowid=?", [m.id])?;
+    for (id, ts) in messages {
+        if tx.execute("UPDATE episodes SET text=? WHERE id=? AND ts=?", params![REMOVED, id, ts])? > 0 {
+            tx.execute("DELETE FROM episodes_fts WHERE rowid=?", [id])?;
             if typed {
-                tx.execute("UPDATE episodes SET typed=NULL WHERE id=?", [m.id])?;
+                tx.execute("UPDATE episodes SET typed=NULL WHERE id=?", [id])?;
             }
         }
-        changed += n;
     }
     tx.commit()?;
-    if changed > 0 {
-        db.execute_batch(
-            "INSERT INTO episodes_fts(episodes_fts) VALUES('optimize');
-             INSERT INTO facts_fts(facts_fts) VALUES('optimize');
-             VACUUM;",
-        )?;
-    }
+    // Always: the last time may have been cut off before this.
+    db.execute_batch(
+        "INSERT INTO episodes_fts(episodes_fts) VALUES('optimize');
+         INSERT INTO facts_fts(facts_fts) VALUES('optimize');
+         VACUUM;",
+    )?;
     drop(db);
     // Or it would be kept for another 30 days.
     std::fs::File::options().write(true).open(path)?.set_modified(made)?;
@@ -585,8 +650,8 @@ mod tests {
     #[test]
     fn searches_leave_out_what_the_agent_still_sees() {
         let (_d, mut s) = store();
-        let found = |s: &Store, chat| {
-            let found = s.search_episodes("a", "varnish", 50, chat).unwrap();
+        let found = |s: &Store, chat: Option<&str>| {
+            let found = s.search_episodes("a", "varnish", 50, chat.map(|c| (c, 0))).unwrap();
             found.into_iter().map(|e| e.text).collect::<Vec<_>>()
         };
         let days_ago = |s: &mut Store, days: i64| {
@@ -601,6 +666,9 @@ mod tests {
         }
         assert_eq!(found(&s, Some(CHAT)), ["varnish of May"]);
         assert_eq!(found(&s, Some("web:1")).len(), 11);
+        // After a summary the agent has only the last one word for word.
+        let last = s.last_episode("a", CHAT).unwrap();
+        assert_eq!(s.search_episodes("a", "varnish", 50, Some((CHAT, last))).unwrap().len(), 10);
         assert_eq!(found(&s, None).len(), 11);
         s.clear("a", CHAT).unwrap();
         assert_eq!(found(&s, Some(CHAT)).len(), 11, "after a reset the agent doesn't see them any more");
@@ -632,21 +700,25 @@ mod tests {
         let id = unit(&mut s);
         // As it was before the first upgrade, with an older wording.
         let copy = d.path().join("memory.v0.db");
+        let gone = fact(&mut s, "", "The gate has 5093, too", "");
         s.db.execute("VACUUM INTO ?", [copy.to_str().unwrap()]).unwrap();
+        s.delete("", gone).unwrap();
         let old = Connection::open(&copy).unwrap();
         old.execute_batch(
             "ALTER TABLE episodes DROP COLUMN typed; ALTER TABLE episodes DROP COLUMN outside;
              ALTER TABLE facts DROP COLUMN source; ALTER TABLE facts DROP COLUMN origin;
-             ALTER TABLE facts DROP COLUMN quote; UPDATE facts SET text = 'code 5093, I think'; PRAGMA user_version = 0;",
+             ALTER TABLE facts DROP COLUMN quote; UPDATE facts SET text = 'code 5093, I think' WHERE id = 1; PRAGMA user_version = 0;",
         )
         .unwrap();
         drop(old);
         let then = SystemTime::now() - Duration::from_secs(20 * 86_400);
         std::fs::File::options().write(true).open(&copy).unwrap().set_modified(then).unwrap();
-        let t = s.traces(&[id], &[]).unwrap();
+        let t = s.traces(&[id], &words(&["5093"])).unwrap();
+        assert_eq!(t.copies, 1, "the one deleted since");
         s.remove(&t).unwrap();
         assert!(s.clean().unwrap());
         assert_eq!(in_files(d.path(), "5093"), Vec::<String>::new());
+        assert_eq!(s.traces(&[], &words(&["5093"])).unwrap().copies, 0);
         let age = std::fs::metadata(&copy).unwrap().modified().unwrap().elapsed().unwrap();
         assert!(age > Duration::from_secs(19 * 86_400), "{age:?}");
         let old = Connection::open(&copy).unwrap();
@@ -655,10 +727,23 @@ mod tests {
     }
 
     #[test]
+    fn only_what_was_shown_is_removed() {
+        let (_d, mut s) = store();
+        let id = unit(&mut s);
+        let shown = s.traces(&[id], &[]).unwrap();
+        let ids: Vec<i64> = shown.messages.iter().map(|m| m.id).collect();
+        owner(&mut s, "a", "5093 again");
+        let now = |s: &Store| s.traces(&[id], &words(&["5093"])).unwrap();
+        assert_eq!(now(&s).only(&[id], &ids, &shown.mark()).unwrap().messages.len(), 2);
+        assert!(now(&s).only(&[id], &ids[..1], &shown.mark()).is_err());
+        s.edit(id, "The code 5093 is Joris's", 3.0, false).unwrap();
+        assert!(now(&s).only(&[id], &ids, &shown.mark()).is_err(), "it says something else now");
+    }
+
+    #[test]
     fn a_busy_database_is_cleaned_later() {
         let (d, mut s) = store();
         let id = unit(&mut s);
-        s.db.busy_timeout(Duration::from_millis(50)).unwrap();
         let reader = Connection::open(d.path().join("memory.db")).unwrap();
         reader.execute_batch("BEGIN; SELECT count(*) FROM episodes;").unwrap();
         let t = s.traces(&[id], &[]).unwrap();

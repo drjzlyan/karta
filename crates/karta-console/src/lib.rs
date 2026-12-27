@@ -705,6 +705,8 @@ struct ForgetIn {
     facts: Vec<i64>,
     #[serde(default)]
     messages: Vec<i64>,
+    #[serde(default)]
+    mark: String,
 }
 
 /// What belongs to a memory, for the owner to look at before it goes.
@@ -715,15 +717,19 @@ async fn traces(State(c): Shared, Path(id): Path<i64>, Json(b): Json<ForgetIn>) 
         bail_with(&format!("{} have these words. Use rarer ones.", t.count()))?;
     }
     Ok(Json(json!({
-        "items": t.items(&b.words),
+        "items": t.items(None),
+        "mark": t.mark(),
         "facts": t.facts.iter().map(|f| f.id).collect::<Vec<_>>(),
         "messages": t.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
     })))
 }
 
 async fn forget(State(c): Shared, Path(id): Path<i64>, Json(b): Json<ForgetIn>) -> Reply {
-    let t = c.memory.traces(&[id], &b.words)?.only(&b.facts, &b.messages)?;
-    let cleaned = c.memory.forget(None, t, &b.words).await?;
+    if b.words.is_empty() {
+        bail_with("say which words give it away; without them it can't be found in chats and files")?;
+    }
+    let t = c.memory.traces(&[id], &b.words)?.only(&b.facts, &b.messages, &b.mark)?;
+    let cleaned = c.memory.forget(t).await?;
     let (files, all) = c.memory.still_mentioned(&b.words).await;
     Ok(Json(json!({"cleaned": cleaned, "files": files, "all": all})))
 }

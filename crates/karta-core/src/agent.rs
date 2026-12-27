@@ -323,7 +323,7 @@ impl Agent {
         };
         let mut results: HashMap<(String, String, String), usize> = HashMap::new();
         for step in 0..self.spec.max_steps {
-            self.compact(history).await;
+            self.shorten(origin, history).await;
             let resp = self.provider.chat(request(history)).await?;
             stats.count(&resp.usage);
             let msg = resp.message;
@@ -361,7 +361,7 @@ impl Agent {
         }
 
         // Asked for in this request only: the next message has steps again.
-        self.compact(history).await;
+        self.shorten(origin, history).await;
         let mut last = history.clone();
         let asked = add_note(
             &mut last,
@@ -393,15 +393,24 @@ impl Agent {
     }
 
     /// Replace older messages with a summary once the conversation gets too big.
-    async fn compact(&self, history: &mut Vec<Message>) {
+    async fn shorten(&self, origin: &Origin, history: &mut Vec<Message>) {
+        if self.compact(history).await
+            && let Some(m) = &self.memory
+        {
+            m.summarized(&self.spec.name, &origin.key()).await;
+        }
+    }
+
+    /// `true` if the history is shorter now.
+    async fn compact(&self, history: &mut Vec<Message>) -> bool {
         let budget =
             if self.spec.context_chars == 0 { DEFAULT_CONTEXT_CHARS } else { self.spec.context_chars };
         if history.iter().map(Message::chars).sum::<usize>() <= budget {
-            return;
+            return false;
         }
         let cut = compaction_point(history, budget / 3);
         if cut == 0 {
-            return;
+            return false;
         }
         let mut transcript = String::new();
         for m in &history[..cut] {
@@ -445,6 +454,7 @@ impl Agent {
         };
         debug!(agent = %self.spec.name, dropped = cut, "compacted conversation");
         history.splice(..cut, [Message::user(format!("[Summary of the conversation so far]\n{summary}"))]);
+        true
     }
 
     async fn run_tool(&self, ctx: &ToolCtx, name: &str, raw_args: &str) -> Ran {
@@ -891,10 +901,12 @@ mod tests {
             context_chars: 800,
             ..Default::default()
         };
-        let agent = Agent::new(spec, provider.clone(), ToolRegistry::new(), ctx);
+        let book = Arc::new(Notebook::default());
+        let agent = Agent::new(spec, provider.clone(), ToolRegistry::new(), ctx).with_memory(book.clone());
         let o = Origin::new("test", "t", "1");
         agent.handle(&o, Incoming::typed("one")).await.unwrap();
         assert_eq!(agent.handle(&o, Incoming::typed("two")).await.unwrap(), "ok");
+        assert_eq!(book.summaries.load(std::sync::atomic::Ordering::Relaxed), 1);
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen[1].model, "small");
         for keep in ["the goal", "a later correction replaces", "file paths", "open points"] {
@@ -914,11 +926,15 @@ mod tests {
         recalls: Option<String>,
         before: Option<String>,
         forgets: std::sync::atomic::AtomicU64,
+        summaries: std::sync::atomic::AtomicU64,
         /// What is left of the chat.
         left: StdMutex<Vec<Message>>,
     }
     #[async_trait]
     impl MemoryHook for Notebook {
+        async fn summarized(&self, _: &str, _: &str) {
+            self.summaries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         async fn forgets(&self) -> u64 {
             self.forgets.load(std::sync::atomic::Ordering::Relaxed)
         }

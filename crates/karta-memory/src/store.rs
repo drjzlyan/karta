@@ -381,7 +381,8 @@ impl Store {
         Ok(())
     }
 
-    /// `open` is the conversation the agent is in. What it still has in front of
+    /// `open` is the conversation the agent is in, and the first message there
+    /// that isn't only in a summary. What it still has in front of
     /// it there isn't found: the last messages. Only those, as a chat may go on
     /// for years.
     pub fn search_episodes(
@@ -389,22 +390,28 @@ impl Store {
         agent: &str,
         query: &str,
         limit: usize,
-        open: Option<&str>,
+        open: Option<(&str, i64)>,
     ) -> anyhow::Result<Vec<Episode>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {EPISODE_COLS} FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
              WHERE episodes_fts MATCH ?1 AND e.agent = ?2 AND e.id NOT IN (
                SELECT id FROM (
-                 SELECT id, ts FROM episodes WHERE agent = ?2 AND conversation = ?4
+                 SELECT id, ts FROM episodes WHERE agent = ?2 AND conversation = ?4 AND id >= ?6
                  AND id > COALESCE((SELECT upto FROM cleared WHERE agent = ?2 AND conversation = ?4), 0)
                  ORDER BY id DESC LIMIT {IN_VIEW})
                WHERE ts >= ?5)
              ORDER BY rank LIMIT ?3"
         ))?;
         let since = self.now() - LOADED;
-        let rows = st.query_map(params![q, agent, limit as i64, open, since], episode)?;
+        let (open, from) = open.unzip();
+        let rows = st.query_map(params![q, agent, limit as i64, open, since, from.unwrap_or(0)], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn last_episode(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
+        let sql = "SELECT COALESCE(MAX(id), 0) FROM episodes WHERE agent=? AND conversation=?";
+        Ok(self.db.query_row(sql, [agent, conv], |r| r.get(0))?)
     }
 
     pub fn episodes_after(&self, agent: &str, after: i64, limit: usize) -> anyhow::Result<Vec<Episode>> {

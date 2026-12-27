@@ -925,10 +925,12 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     let n = shown["messages"].as_array().unwrap().len();
     e.say(OWNER, "The telescope is at Joris's place");
     messages(n + 1).await;
-    let forget = |facts: &Value, messages: &Value| json!({"words": ["telescope"], "facts": facts, "messages": messages});
+    let forget = |facts: &Value, messages: &Value| json!({"words": ["telescope"], "facts": facts, "messages": messages, "mark": shown["mark"]});
     let path = format!("/memory/{id}/forget");
     let (status, v) = me("POST", &path, forget(&json!([id, 999_999]), &json!([]))).await;
     assert!(status == 400 && v["error"].as_str().unwrap().contains("changed"), "{v}");
+    let (status, v) = me("POST", &path, json!({"facts": [id], "mark": shown["mark"]})).await;
+    assert!(status == 400 && v["error"].as_str().unwrap().contains("words"), "{v}");
     ok("POST", &path, forget(&shown["facts"], &shown["messages"])).await;
     assert_eq!(ok("GET", "/memory?q=telescope", NONE).await["facts"], json!([]));
     let db = std::fs::read(e.home().join("state/memory.db")).unwrap();

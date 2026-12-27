@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::Value;
 
-use crate::guard::{Action, Decision, Guard, Risk};
+use crate::guard::{Action, Decision, Guard, Private, Risk};
 use crate::llm::ToolSpec;
 use crate::notify::{Notifier, Origin};
 use crate::secret::SecretStore;
@@ -67,7 +67,7 @@ impl ToolCtx {
         self.ask(tool, summary.into(), None, risk).await
     }
 
-    /// The same, for a summary that only the owner should see. The log gets
+    /// The same, for a summary that only the owner in this chat should see. The log gets
     /// `log`, and the question goes once it is answered.
     pub async fn authorize_private(
         &self,
@@ -76,17 +76,24 @@ impl ToolCtx {
         log: impl Into<String>,
         risk: Risk,
     ) -> anyhow::Result<()> {
-        self.ask(tool, summary.into(), Some(log.into()), risk).await
+        let chat = self.origin.as_ref().map(|o| o.chat.clone()).unwrap_or_default();
+        self.ask(tool, summary.into(), Some(Private { log: log.into(), chat }), risk).await
     }
 
-    async fn ask(&self, tool: &str, summary: String, log: Option<String>, risk: Risk) -> anyhow::Result<()> {
+    async fn ask(
+        &self,
+        tool: &str,
+        summary: String,
+        private: Option<Private>,
+        risk: Risk,
+    ) -> anyhow::Result<()> {
         let action = Action {
             agent: self.agent.clone(),
             tool: tool.to_string(),
             summary,
             risk,
             offer_always: false,
-            log,
+            private,
         };
         match self.guard.check(&action).await {
             Decision::Allow | Decision::AllowAlways => Ok(()),

@@ -238,7 +238,7 @@ impl Approver for TelegramApprover {
         let summary = shorten(&action.summary, 3_000);
         let button = |label: &str, answer: u8| Button::Callback {
             label: label.into(),
-            data: approval(id, answer, action.log.is_some()),
+            data: approval(id, answer, action.private.is_some()),
         };
         let (text, buttons) = if action.offer_always {
             let buttons = vec![button("Allow once", 1), button("Always allow", 2), button("❌ No", 0)];
@@ -249,7 +249,7 @@ impl Approver for TelegramApprover {
         };
         let notice = Notice { text, buttons: vec![buttons], photo: None };
         let mut sent = false;
-        for o in owners {
+        for o in ask_whom(owners.into_iter().collect(), action.private.as_ref().map(|p| p.chat.as_str())) {
             let chat = ChatId(o as i64);
             let ok = match send_notice(&self.bot, chat, &notice).await {
                 Ok(()) => true,
@@ -552,6 +552,13 @@ pub async fn send_text(bot: &Bot, chat: ChatId, text: &str) {
     }
 }
 
+/// A private question goes to the owner in whose chat it came up, if there is
+/// one, and any other to all of them.
+fn ask_whom(owners: Vec<u64>, private: Option<&str>) -> Vec<u64> {
+    let one = private.and_then(|chat| owners.iter().copied().find(|o| o.to_string() == chat));
+    one.map_or(owners, |o| vec![o])
+}
+
 /// What a button of a question sends back. A private question is deleted once
 /// it is answered.
 fn approval(id: &str, answer: u8, private: bool) -> String {
@@ -669,6 +676,14 @@ pub fn split_message(s: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_question_goes_to_one_owner() {
+        assert_eq!(ask_whom(vec![1, 22], None), [1, 22]);
+        assert_eq!(ask_whom(vec![1, 22], Some("22")), [22]);
+        // A group, or a scheduled task: someone has to be asked.
+        assert_eq!(ask_whom(vec![1, 22], Some("-100")), [1, 22]);
+    }
 
     #[test]
     fn buttons_say_whether_the_question_is_private() {
