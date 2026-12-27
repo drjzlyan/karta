@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Context;
+use karta_core::Clock;
 use karta_core::hooks::Said;
 use karta_core::llm::{Message, Role};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -125,10 +126,7 @@ pub struct Episode {
 
 pub struct Store {
     db: Connection,
-}
-
-pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    pub clock: Clock,
 }
 
 fn to_blob(v: &[f32]) -> Vec<u8> {
@@ -271,7 +269,7 @@ impl Store {
         use_wal(&db)?;
         db.execute_batch(SCHEMA)?;
         migrate(&mut db, path, existed)?;
-        let store = Self { db };
+        let store = Self { db, clock: Clock::default() };
         store.remove_old_copies();
         Ok(store)
     }
@@ -288,15 +286,20 @@ impl Store {
         }
     }
 
+    pub fn now(&self) -> i64 {
+        self.clock.now().timestamp()
+    }
+
     // ---- episodes ---------------------------------------------------------
 
     pub fn add_episode(&mut self, agent: &str, conv: &str, said: Said<'_>) -> anyhow::Result<()> {
         let text = said.text;
         let role = if said.role == Role::User { "user" } else { "assistant" };
+        let t = self.now();
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO episodes(ts, agent, conversation, role, text, typed, outside) VALUES(?,?,?,?,?,?,?)",
-            params![now(), agent, conv, role, text, said.typed, said.outside.unwrap_or_default()],
+            params![t, agent, conv, role, text, said.typed, said.outside.unwrap_or_default()],
         )?;
         tx.execute("INSERT INTO episodes_fts(rowid, text) VALUES(last_insert_rowid(), ?)", [text])?;
         tx.commit()?;
@@ -376,7 +379,7 @@ impl Store {
     // ---- facts ------------------------------------------------------------
 
     pub fn add_fact(&mut self, f: &NewFact) -> anyhow::Result<i64> {
-        let t = now();
+        let t = self.now();
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote)
@@ -483,7 +486,7 @@ impl Store {
         ids.sort_by_key(|(id, n)| (std::cmp::Reverse(*n), std::cmp::Reverse(*id)));
         add(&ids.iter().take(20).map(|(id, _)| *id).collect::<Vec<_>>(), 0.4);
 
-        let t = now();
+        let t = self.now();
         let mut hits: Vec<(f64, Fact)> = all
             .into_iter()
             .filter_map(|(f, _)| {
@@ -523,7 +526,7 @@ impl Store {
     pub fn strengthen(&self, id: i64, by: f64) -> anyhow::Result<()> {
         self.db.execute(
             "UPDATE facts SET uses = uses + 1, last_used = ?, strength = MIN(strength + ?, 5) WHERE id = ?",
-            params![now(), by, id],
+            params![self.now(), by, id],
         )?;
         Ok(())
     }
@@ -569,12 +572,13 @@ impl Store {
 
     /// The owner corrects or confirms a fact by hand. A faded one comes back.
     pub fn edit(&mut self, id: i64, text: &str, importance: f64, share: bool) -> anyhow::Result<bool> {
+        let t = self.now();
         let tx = self.db.transaction()?;
         let n = tx.execute(
             "UPDATE facts SET embedding = CASE WHEN text = ?2 THEN embedding END, text = ?2, importance = ?3,
              strength = max(strength, 1), last_used = ?4, status = 'active',
              source = 'owner', origin = '', quote = '', agent = CASE WHEN ?5 THEN '' ELSE agent END WHERE id = ?1",
-            params![id, text, importance.clamp(1.0, 5.0), now(), share],
+            params![id, text, importance.clamp(1.0, 5.0), t, share],
         )?;
         if n > 0 {
             tx.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
@@ -598,7 +602,7 @@ impl Store {
 
     /// Let unused facts fade; returns how many dropped out of recall.
     pub fn fade(&self, days: f64) -> anyhow::Result<usize> {
-        let idle = now() - 7 * DAY as i64;
+        let idle = self.now() - 7 * DAY as i64;
         // Important facts fade more slowly; 4 and 5 never disappear.
         for importance in 1..=5 {
             let factor = 0.985f64.powf(days * f64::from(6 - importance) / 3.0);

@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use karta_core::Clock;
 use karta_core::hooks::{MemoryHook, Recalled, Said};
 use karta_core::llm::{Closeness, Embedder, Message, Provider};
 
@@ -63,6 +64,11 @@ impl Memory {
 
     fn db(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Everything here happens at the time `clock` shows.
+    pub fn use_clock(&self, clock: Clock) {
+        self.db().clock = clock;
     }
 
     /// Vectors of different models can't be compared. After a change, the old
@@ -231,8 +237,9 @@ impl MemoryHook for Memory {
     }
 
     async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message> {
-        let since = store::now() - 7 * 86_400;
-        self.db().recent(agent, conversation, 30, since).unwrap_or_default()
+        let db = self.db();
+        let since = db.now() - 7 * 86_400;
+        db.recent(agent, conversation, 30, since).unwrap_or_default()
     }
 
     async fn outside(&self, agent: &str, conversation: &str) -> Option<String> {
@@ -578,6 +585,35 @@ mod tests {
         m.sleep("a").await.unwrap();
         let sources = facts.map(|f| found(&m, f).from.source);
         assert_eq!(sources, [Source::Owner, Source::Outside, Source::Owner]);
+    }
+
+    /// What a test of many months needs: saving, fading and the nightly
+    /// prompt all follow the clock they are given.
+    #[tokio::test]
+    async fn memory_lives_in_its_own_time() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Arc::new(Script(Mutex::new(vec![json!({"facts": []})]), Mutex::new(vec![])));
+        let db = d.path().join("m.db");
+        let m = Memory::open(d.path(), &db, None, p.clone(), vec!["small".into()], BTreeMap::new()).unwrap();
+        let noon = |date: &str| {
+            let t: chrono::NaiveDateTime = format!("{date}T12:00:00").parse().unwrap();
+            t.and_local_timezone(chrono::Local).unwrap().timestamp()
+        };
+        let clock = Clock::fixed(noon("2026-01-05"));
+        m.use_clock(clock.clone());
+        m.record("a", "telegram:1", owner("the ferry leaves at nine")).await;
+        m.remember("a", "Owner saw a ferry", 1.0, vec![], true, owners()).await.unwrap();
+        m.sleep("a").await.unwrap();
+        m.fade().unwrap();
+        let system = p.1.lock().unwrap()[0].messages[0].content.clone();
+        assert!(format!("{system:?}").contains("Today is 2026-01-05"), "{system:?}");
+
+        clock.set(noon("2026-07-24"));
+        assert!(m.recent("a", "telegram:1").await.is_empty(), "months ago");
+        assert_eq!(m.fade().unwrap(), 1);
+        let (reg, ctx) = tools(&m);
+        let found = reg.get("recall").unwrap().call(&ctx, json!({"query": "ferry"})).await.unwrap();
+        assert!(found.contains("[2026-01-05] user: the ferry leaves") && !found.contains("saw a ferry"));
     }
 
     /// The owner confirms an old outside fact in the same round in which

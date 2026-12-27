@@ -12,7 +12,7 @@ use karta_core::llm::{Embedder, Provider};
 use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
 use karta_core::team::{AgentDirectory, Delegate};
-use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
+use karta_core::{Agent, AgentSpec, Clock, SecretStore, ToolCtx, ToolRegistry};
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
 use karta_memory::{BuiltIn, Memory};
@@ -96,6 +96,8 @@ pub struct Runtime {
     chat: Arc<dyn Provider>,
     /// See [`AgentSpec::context_chars`].
     pub context_chars: usize,
+    /// The time agents are told.
+    pub clock: Clock,
     pub tools: ToolRegistry,
     sandbox: Arc<dyn karta_tools::Sandbox>,
     pub agents: Vec<AgentDef>,
@@ -202,6 +204,7 @@ impl Runtime {
             provider,
             chat,
             context_chars: 0,
+            clock: Clock::default(),
             tools,
             sandbox,
             agents,
@@ -262,6 +265,7 @@ impl Runtime {
             soul_path: Some(def.dir.join("SOUL.md")),
             max_steps: def.file.max_steps,
             context_chars: self.context_chars,
+            clock: self.clock.clone(),
         };
         let mut allow = def.file.tools.clone();
         allow.extend(BASE_TOOLS.iter().map(|s| s.to_string()));

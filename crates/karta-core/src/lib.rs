@@ -8,6 +8,7 @@
 //! - [`config`]: on-disk configuration (`~/.karta/config.toml`, `agents/*/agent.toml`).
 
 pub mod agent;
+mod clock;
 pub mod config;
 pub mod guard;
 pub mod hooks;
@@ -21,6 +22,7 @@ pub mod team;
 pub mod tool;
 
 pub use agent::{Agent, AgentSpec, Incoming};
+pub use clock::Clock;
 pub use guard::{Decision, Guard, Risk};
 pub use llm::{ChatRequest, ChatResponse, Message, Provider, Role, ToolCall, ToolSpec};
 pub use notify::{Button, Notice, Notifier, Origin};
