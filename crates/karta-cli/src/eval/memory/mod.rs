@@ -17,7 +17,6 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use chrono::{Datelike, NaiveDate};
-use karta_core::config::ModelsConfig;
 use karta_core::llm::Embedder;
 use karta_core::{ChatRequest, Message, Provider};
 use karta_memory::Source;
@@ -33,10 +32,6 @@ use questions::{CHECKS, QUESTIONS, mentions};
 /// Background requests for one life, for the estimate: one for each day with
 /// chats, and one more if facts must be compared.
 pub const NIGHTS: usize = 160;
-
-/// The background model may fail this often in one life. Each time the small one
-/// helps out, which costs requests of the plan and isn't what is tested.
-pub const HELP: usize = 20;
 
 /// What was learned from the six months, going by the ordinary questions. Models
 /// choose their own words, so this is a rough count; `facts` is there to be read.
@@ -82,25 +77,27 @@ pub async fn embeddings_work(setup: &Setup) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The model that learns: the usual one, or if the plan doesn't have it the one
-/// that helps out then, with a note about it. Settled once, so that a result
-/// always belongs to one model.
-pub async fn learner(
-    models: &ModelsConfig,
-    chat: Arc<dyn Provider>,
-) -> anyhow::Result<(String, Option<String>)> {
-    let ask = async |model: &str| {
+/// The model that learns: the first in the owner's list that answers, and a note
+/// if that isn't their first choice. Settled once, so that a result always
+/// belongs to one model.
+pub async fn learner(list: &[String], chat: Arc<dyn Provider>) -> anyhow::Result<(String, Option<String>)> {
+    let mut wrong: Vec<String> = Vec::new();
+    for model in list {
         let messages = vec![Message::user("Answer with ok.")];
-        chat.chat(ChatRequest { model: model.into(), messages, background: true, ..Default::default() }).await
-    };
-    let [first, second] = models.background();
-    let Err(e) = ask(&first).await else { return Ok((first, None)) };
-    let why = format!("`{first}` doesn't answer ({e:#})");
-    ask(&second)
-        .await
-        .with_context(|| format!("{why}, and neither does `{second}`, so nothing can be learned"))?;
-    let note = format!("{why}, so `{second}` learns instead. Your plan may count its requests.");
-    Ok((second, Some(note)))
+        let req = ChatRequest { model: model.clone(), messages, background: true, ..Default::default() };
+        match chat.chat(req).await {
+            Ok(_) if wrong.is_empty() => return Ok((model.clone(), None)),
+            Ok(_) => {
+                let note = format!(
+                    "{}, so `{model}` from your list learns. Your plan may count its requests.",
+                    wrong.join(", ")
+                );
+                return Ok((model.clone(), Some(note)));
+            }
+            Err(e) => wrong.push(format!("`{model}` doesn't answer ({e:#})")),
+        }
+    }
+    bail!("nothing can be learned: {}", wrong.join(", "))
 }
 
 /// What is left after six months.
@@ -117,11 +114,12 @@ pub async fn learn(
     setup: &Setup,
     chat: Arc<dyn Provider>,
     dir: &Path,
-    lived: impl Fn(NaiveDate) -> anyhow::Result<()>,
+    lived: impl Fn(NaiveDate),
 ) -> anyhow::Result<Left> {
     let db = dir.join("memory.db");
     let souls = Default::default();
-    let (memory, _) = open_memory(&setup.config, &setup.provider, chat, &dir.join("memory"), &db, souls)?;
+    let (memory, ..) =
+        open_memory(&setup.config, &setup.provider, chat, &dir.join("memory"), &db, souls).await?;
     let clock = life::today();
     memory.use_clock(clock.clone());
     life.replay(&memory, &clock, AGENT, lived).await?;
@@ -140,13 +138,6 @@ pub async fn live(setup: &Setup, chat: Arc<dyn Provider>, dir: &Path) -> Lived {
     let month = |day: NaiveDate| {
         if day.succ_opt().is_some_and(|next| next.month() != day.month()) {
             println!("   … {} is over ({:.0} s)", day.format("%B"), started.elapsed().as_secs_f32());
-        }
-        let failed = meter.count().background_errors;
-        match failed.last() {
-            Some(e) if failed.len() >= HELP => {
-                bail!("the background model failed {} times, the last time with: {e}", failed.len())
-            }
-            _ => Ok(()),
         }
     };
     let lived = learn(&life, setup, meter.clone(), dir, month).await;

@@ -39,6 +39,8 @@ enum Learner {
     Usual,
     /// Another one, and what was wrong with the usual one.
     Helper(String, String),
+    /// No model at all, and why.
+    Nobody(String),
 }
 
 pub struct Memory {
@@ -96,6 +98,11 @@ impl Memory {
     /// ones are dropped, and made again by [`Memory::fill_in`] or at night.
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
         self.db().uses_embeddings_of(model)
+    }
+
+    /// The model that made the vectors there are.
+    pub fn embeddings_are_of(&self) -> anyhow::Result<String> {
+        self.db().embeddings_are_of()
     }
 
     fn closeness(&self) -> Closeness {

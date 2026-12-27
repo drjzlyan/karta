@@ -69,6 +69,9 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     let (mut config, _, provider) = connect(&paths).await?;
     let model = config.models.resolve(&opts.model);
     config.models.roles.insert("main".into(), model.clone());
+    let learners = config.models.list("background");
+    // A result belongs to one model: nobody steps in for it.
+    config.models.backup = ["background".to_string()].map(|r| (r, vec![])).into();
 
     let all: Vec<&'static Task> = match opts.part {
         Part::Work => tasks::all().collect(),
@@ -119,7 +122,7 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
         }
     }
     if remembers {
-        let (learner, note) = memory::learner(&config.models, provider.clone()).await?;
+        let (learner, note) = memory::learner(&learners, provider.clone()).await?;
         note.iter().for_each(|n| println!("⚠️ {n}\n"));
         report.background = learner.clone();
         config.models.roles.insert("background".into(), learner);
@@ -153,11 +156,6 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
             opts.runs,
             opts.runs * memory::NIGHTS,
             report.background
-        );
-        println!(
-            "If it stops answering, {} helps out, which your plan may count: up to {} requests each time.",
-            config.models.background()[1],
-            memory::HELP
         );
     }
     match provider.quotas().await.ok().as_ref().and_then(describe_quota) {

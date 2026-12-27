@@ -4,6 +4,7 @@ mod daemon;
 mod eval;
 mod redesign;
 mod runtime;
+mod search_model;
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
@@ -225,6 +226,7 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             if let Some(note) = daemon::consolidate(&rt).await {
                 println!("{note}");
             }
+            rt.chat.notes().iter().for_each(|n| println!("{n}"));
             Ok(())
         }
         Cmd::Eval { model, memory, search, quick, runs, only, set_aside, save, against } => {
@@ -469,6 +471,7 @@ async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
             Ok(r) => println!("\n{r}"),
             Err(e) => println!("\n⚠️ {e:#}"),
         }
+        rt.chat.notes().iter().for_each(|n| println!("\n{n}"));
     }
     rt.gateway.previews.stop_all().await;
     rt.browsers.close_all().await;

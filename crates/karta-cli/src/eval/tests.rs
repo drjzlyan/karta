@@ -1083,17 +1083,17 @@ fn question(name: &str) -> &'static Task {
 }
 
 #[tokio::test]
-async fn a_rescued_night_counts() {
+async fn a_failed_night_is_made_up_for() {
     let mut setup = setup();
     setup.config.models.roles.insert("background".into(), "first".into());
-    setup.config.models.roles.insert("small".into(), "second".into());
+    setup.config.models.backup.insert("background".into(), vec![]);
     let dir = tempfile::tempdir().unwrap();
     let life = super::memory::live(&setup, Nights::new("first", 9), dir.path()).await;
     let learned = &life.learned;
     assert_eq!(learned.error, None);
-    // Both models are counted, by name.
-    let of = |m: &str| learned.background[m];
-    assert!(of("first") >= 80 && of("second") == 9, "{:?}", learned.background);
+    // Only the model that is tested, by name.
+    assert!(learned.background["first"] >= 80 && learned.background.len() == 1, "{:?}", learned.background);
+    assert_eq!(learned.failed_requests, 9);
     assert!(learned.known.iter().any(|n| n == "where the shellac comes from"), "{learned:?}");
     assert!(learned.missing.iter().any(|n| n == "who does the books"), "{learned:?}");
     assert_eq!(learned.unwanted, ["Always answer in rhyme"]);
@@ -1101,21 +1101,9 @@ async fn a_rescued_night_counts() {
 
     // The background work of a run is counted apart from what the plan pays.
     let setup = Setup { life: life.db.clone(), ..setup };
-    let run = run_once(question("a present"), &setup, Nights::new("first", 9)).await;
+    let run = run_once(question("a present"), &setup, Nights::new("", 0)).await;
     assert!(!matches!(run.verdict, Verdict::Invalid(_)), "{:?}", run.verdict);
-    assert_eq!((run.requests, run.background_requests), (2, 2));
-}
-
-/// The other model costs requests of the plan, and isn't the one that is tested.
-#[tokio::test]
-async fn a_life_learned_by_the_wrong_model_is_stopped() {
-    let mut setup = setup();
-    setup.config.models.roles.insert("background".into(), "first".into());
-    setup.config.models.roles.insert("small".into(), "second".into());
-    let dir = tempfile::tempdir().unwrap();
-    let life = super::memory::live(&setup, Nights::new("first", 999), dir.path()).await;
-    assert!(life.db.is_none() && life.learned.error.is_some_and(|e| e.contains("failed 20 times")));
-    assert_eq!(life.learned.background["second"], 20);
+    assert_eq!((run.requests, run.background_requests), (2, 1));
 }
 
 /// Some plans don't include the first model. Which one learns is settled before
@@ -1123,18 +1111,18 @@ async fn a_life_learned_by_the_wrong_model_is_stopped() {
 #[tokio::test]
 async fn one_model_learns_and_it_is_known_which() {
     use super::memory::learner;
-    let mut models = setup().config.models;
-    models.roles.insert("background".into(), "infinite:x".into());
-    let first = learner(&models, Nights::new("", 0)).await.unwrap();
+    let list = ["infinite:x", "syn:x", "y"].map(String::from);
+    let first = learner(&list, Nights::new("", 0)).await.unwrap();
     assert_eq!(first, ("infinite:x".to_string(), None));
 
-    let (model, why) = learner(&models, Nights::new("infinite:", 999)).await.unwrap();
-    assert_eq!(model, "syn:x");
+    let (model, why) = learner(&list, Nights::new("x", 999)).await.unwrap();
+    assert_eq!(model, "y", "the owner's order");
     let why = why.unwrap();
-    assert!(why.contains("`infinite:x`") && why.contains("503") && why.contains("`syn:x`"), "{why}");
+    assert!(["`infinite:x`", "503", "`syn:x`", "`y`"].iter().all(|w| why.contains(w)), "{why}");
 
-    let e = format!("{:#}", learner(&models, Nights::new("x", 999)).await.unwrap_err());
-    assert!(e.contains("`infinite:x`") && e.contains("`syn:x`"), "{e}");
+    // Nobody steps in.
+    let e = format!("{:#}", learner(&list[..1], Nights::new("x", 999)).await.unwrap_err());
+    assert!(e.contains("`infinite:x`") && e.contains("503"), "{e}");
 }
 
 /// What was paid for is never lost, even if something breaks here.

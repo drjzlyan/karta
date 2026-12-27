@@ -175,7 +175,7 @@ pub async fn run(
     let life = Life::of_ines();
     let model: Arc<dyn Provider> = Arc::new(Perfect(life.facts.clone()));
     let setup =
-        Setup { life: Some(learn(&life, setup, model.clone(), dir, |_| Ok(())).await?.db), ..setup.clone() };
+        Setup { life: Some(learn(&life, setup, model.clone(), dir, |_| ()).await?.db), ..setup.clone() };
     let slots = Arc::new(Semaphore::new(8));
     let mut all = JoinSet::new();
     for (i, q) in questions.filter(|q| !q.finds.is_empty()).enumerate() {

@@ -286,9 +286,9 @@ impl Backend {
     }
 
     /// Claude searches by itself and answers with its sources.
-    pub(crate) async fn claude_search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+    pub(crate) async fn claude_search(&self, model: &str, query: &str) -> anyhow::Result<Vec<SearchHit>> {
         let mut b = body(&ChatRequest {
-            model: self.search_model.clone(),
+            model: model.into(),
             messages: vec![Message::user(format!(
                 "Search the web for: {query}\n\nThen say what the results tell, in at most 150 words, with sources."
             ))],

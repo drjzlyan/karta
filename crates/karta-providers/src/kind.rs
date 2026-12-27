@@ -104,6 +104,7 @@ pub fn switch_to(cfg: &mut KartaConfig, to: &Choice, agents: &Path) -> anyhow::R
             changed.push(a.file.name);
         }
     }
+    cfg.models.backup.clear();
     for (role, model) in to.models {
         cfg.models.roles.insert(role.into(), model.into());
     }
@@ -124,8 +125,10 @@ mod tests {
             ("synthetic", "hf:nomic-ai/nomic-embed-text-v1.5"),
         ];
         for (kind, model) in own {
+            cfg.models.backup.insert("main".into(), vec!["of-another-provider".into()]);
             switch_to(&mut cfg, choice(kind).unwrap(), d.path()).unwrap();
             assert_eq!(cfg.models.resolve("embedding"), model);
+            assert!(cfg.models.backup.is_empty());
             let b = crate::Backend::from_config(&cfg, "k".into()).unwrap();
             assert_eq!(b.embeds(), model != BUILT_IN_EMBEDDING);
         }

@@ -163,13 +163,13 @@ impl Life {
     }
 
     /// Let it all happen again, up to today, with a night after each day.
-    /// `lived` hears of each day that is over, and may stop it.
+    /// `lived` hears of each day that is over.
     pub async fn replay(
         &self,
         memory: &Memory,
         clock: &Clock,
         agent: &str,
-        lived: impl Fn(NaiveDate) -> anyhow::Result<()>,
+        lived: impl Fn(NaiveDate),
     ) -> anyhow::Result<()> {
         let today: NaiveDateTime = TODAY.parse()?;
         let mut day = self.entries.first().context("an empty life")?.at.date();
@@ -195,7 +195,7 @@ impl Life {
                     }
                 }
             }
-            lived(day)?;
+            lived(day);
             day = day + Days::new(1);
             clock.set(timestamp(day.and_time(NaiveTime::from_hms_opt(3, 30, 0).context("a time")?))?);
             match night(memory, agent, day == today.date()).await? {
@@ -315,7 +315,7 @@ mod tests {
         let m = Memory::open(d.path(), &db, None, model.clone(), vec!["m".into()], Default::default());
         let m = m.unwrap();
         let text = "== 2026-07-01 08:10\nowner: one\nkarta x.com: two\nowner: three\nreset\nowner: four\n";
-        let e = parse(text).unwrap().replay(&m, &clock, "main", |_| Ok(())).await.unwrap_err();
+        let e = parse(text).unwrap().replay(&m, &clock, "main", |_| ()).await.unwrap_err();
         assert!(format!("{e:#}").contains("down"), "{e:#}");
         let nights: Vec<String> = model.0.lock().unwrap().iter().map(|t| local(*t)).collect();
         // Every night until today, the last one three times.
@@ -333,7 +333,6 @@ mod tests {
         quiet
             .replay(&m.unwrap(), &clock, "main", |_| {
                 days.set(days.get() + 1);
-                Ok(())
             })
             .await
             .unwrap();
