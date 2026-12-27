@@ -340,7 +340,7 @@ impl MemoryHook for Memory {
 
     async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message> {
         let db = self.db();
-        let since = db.now() - 7 * 86_400;
+        let since = db.now() - store::LOADED;
         db.recent(agent, conversation, 30, since).unwrap_or_default()
     }
 

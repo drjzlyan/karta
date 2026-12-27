@@ -47,6 +47,10 @@ ALTER TABLE facts ADD COLUMN quote TEXT NOT NULL DEFAULT '';
 "];
 
 const DAY: f64 = 86_400.0;
+/// A chat is loaded again with messages of this many seconds, at most.
+pub(crate) const LOADED: i64 = 7 * 86_400;
+/// So many of the last messages are surely in front of the agent.
+const IN_VIEW: usize = 10;
 /// The copy made before an upgrade also has what was forgotten since.
 const KEEP_COPY: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
@@ -377,13 +381,29 @@ impl Store {
         Ok(())
     }
 
-    pub fn search_episodes(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Episode>> {
+    /// `open` is the conversation the agent is in. What it still has in front of
+    /// it there isn't found: the last messages. Only those, as a chat may go on
+    /// for years.
+    pub fn search_episodes(
+        &self,
+        agent: &str,
+        query: &str,
+        limit: usize,
+        open: Option<&str>,
+    ) -> anyhow::Result<Vec<Episode>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {EPISODE_COLS} FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
-             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 ORDER BY rank LIMIT ?3"
+             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 AND e.id NOT IN (
+               SELECT id FROM (
+                 SELECT id, ts FROM episodes WHERE agent = ?2 AND conversation = ?4
+                 AND id > COALESCE((SELECT upto FROM cleared WHERE agent = ?2 AND conversation = ?4), 0)
+                 ORDER BY id DESC LIMIT {IN_VIEW})
+               WHERE ts >= ?5)
+             ORDER BY rank LIMIT ?3"
         ))?;
-        let rows = st.query_map(params![q, agent, limit as i64], episode)?;
+        let since = self.now() - LOADED;
+        let rows = st.query_map(params![q, agent, limit as i64, open, since], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -766,7 +786,7 @@ mod tests {
         assert_eq!(s.recent("a", "c", 10, 0).unwrap().len(), 3);
         s.clear("a", "c").unwrap();
         assert!(s.recent("a", "c", 10, 0).unwrap().is_empty());
-        assert_eq!(s.search_episodes("a", "three", 5).unwrap().len(), 1);
+        assert_eq!(s.search_episodes("a", "three", 5, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -817,7 +837,7 @@ INSERT INTO state VALUES('consolidated:a', '1');
         let mut s = Store::open(&path).unwrap();
         let f = s.recall("a", "tea", None, 5).unwrap();
         assert_eq!((f[0].text.as_str(), f[0].from.source), ("Kim likes green tea", Source::Unknown));
-        let e = s.search_episodes("a", "hello", 5).unwrap();
+        let e = s.search_episodes("a", "hello", 5, None).unwrap();
         assert_eq!((e[0].text.as_str(), &e[0].outside, &e[0].typed), ("hello there", &None, &None));
         assert_eq!(s.outside("a", "c").unwrap().as_deref(), Some("earlier messages"));
         assert_eq!(s.get_state("consolidated:a").unwrap().as_deref(), Some("1"));

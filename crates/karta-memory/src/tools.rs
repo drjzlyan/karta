@@ -117,7 +117,8 @@ impl Tool for Recall {
             }
             out.push_str(&format!("#{} {}\n", f.id, Memory::line(f)));
         }
-        let said = self.0.db().search_episodes(&ctx.agent, q, 6)?;
+        let said =
+            self.0.db().search_episodes(&ctx.agent, q, 6, ctx.origin.as_ref().map(|o| o.key()).as_deref())?;
         if !said.is_empty() {
             out.push_str("\nFrom past conversations:\n");
             for e in said {

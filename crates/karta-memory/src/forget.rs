@@ -549,7 +549,7 @@ mod tests {
         drop(s);
         assert_eq!(in_files(d.path(), "5093"), Vec::<String>::new());
         let s = Store::open(&d.path().join("memory.db")).unwrap();
-        assert_eq!(s.search_episodes("a", "oak", 500).unwrap().len(), 300);
+        assert_eq!(s.search_episodes("a", "oak", 500, None).unwrap().len(), 300);
     }
 
     #[test]
@@ -564,6 +564,38 @@ mod tests {
         assert_eq!(chat, ["Good morning to you", REMOVED, REMOVED, "Thanks, see you tomorrow"]);
         assert_eq!(s.outside("a", CHAT).unwrap().as_deref(), Some("a.com"));
         assert!(!s.owner_said("a", CHAT, "The code there is 5093").unwrap());
+    }
+
+    #[test]
+    fn searches_leave_out_what_the_agent_still_sees() {
+        let (_d, mut s) = store();
+        let found = |s: &Store, chat| {
+            let found = s.search_episodes("a", "varnish", 50, chat).unwrap();
+            found.into_iter().map(|e| e.text).collect::<Vec<_>>()
+        };
+        let days_ago = |s: &mut Store, days: i64| {
+            let sql = "UPDATE episodes SET ts = ts - ? WHERE id = (SELECT MAX(id) FROM episodes)";
+            s.db.execute(sql, [days * 86_400]).unwrap();
+        };
+        owner(&mut s, "a", "varnish of May");
+        days_ago(&mut s, 60);
+        // The same chat never ends, so older messages must be found.
+        for i in 0..10 {
+            owner(&mut s, "a", &format!("varnish {i}"));
+        }
+        assert_eq!(found(&s, Some(CHAT)), ["varnish of May"]);
+        assert_eq!(found(&s, Some("web:1")).len(), 11);
+        assert_eq!(found(&s, None).len(), 11);
+        s.clear("a", CHAT).unwrap();
+        assert_eq!(found(&s, Some(CHAT)).len(), 11, "after a reset the agent doesn't see them any more");
+        owner(&mut s, "a", "varnish of last week");
+        days_ago(&mut s, 8);
+        owner(&mut s, "a", "which varnish was it?");
+        assert_eq!(found(&s, Some(CHAT)).len(), 12);
+
+        let t = s.traces(&[], &words(&["varnish of May"])).unwrap();
+        s.remove(&t).unwrap();
+        assert_eq!(found(&s, Some(CHAT)).len(), 11);
     }
 
     #[test]
