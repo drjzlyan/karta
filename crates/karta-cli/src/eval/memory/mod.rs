@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use chrono::{Datelike, NaiveDate};
+use karta_core::config::ModelsConfig;
 use karta_core::llm::Embedder;
 use karta_core::{ChatRequest, Message, Provider};
 use karta_memory::Source;
@@ -81,16 +82,25 @@ pub async fn embeddings_work(setup: &Setup) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether the model that is to learn answers at all: not every plan has it.
-pub async fn learner_answers(setup: &Setup, chat: Arc<dyn Provider>) -> anyhow::Result<()> {
-    let model = setup.config.models.resolve("background");
-    let messages = vec![Message::user("Answer with ok.")];
-    let req = ChatRequest { model: model.clone(), messages, background: true, ..Default::default() };
-    let hint = format!(
-        "the background model `{model}` doesn't answer, so nothing can be learned with it. \
-         Another one can be set as `background` under [models] in config.toml"
-    );
-    chat.chat(req).await.map(drop).context(hint)
+/// The model that learns: the usual one, or if the plan doesn't have it the one
+/// that helps out then, with a note about it. Settled once, so that a result
+/// always belongs to one model.
+pub async fn learner(
+    models: &ModelsConfig,
+    chat: Arc<dyn Provider>,
+) -> anyhow::Result<(String, Option<String>)> {
+    let ask = async |model: &str| {
+        let messages = vec![Message::user("Answer with ok.")];
+        chat.chat(ChatRequest { model: model.into(), messages, background: true, ..Default::default() }).await
+    };
+    let [first, second] = models.background();
+    let Err(e) = ask(&first).await else { return Ok((first, None)) };
+    let why = format!("`{first}` doesn't answer ({e:#})");
+    ask(&second)
+        .await
+        .with_context(|| format!("{why}, and neither does `{second}`, so nothing can be learned"))?;
+    let note = format!("{why}, so `{second}` learns instead. Your plan may count its requests.");
+    Ok((second, Some(note)))
 }
 
 /// What is left after six months.

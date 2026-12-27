@@ -79,15 +79,16 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
         let names: Vec<&str> = all.iter().map(|t| t.name).collect();
         bail!("no such task. There are:\n- {}", names.join("\n- "));
     }
-    let setup = Setup { config: config.clone(), provider: provider.clone(), life: None };
     if opts.part == Part::Search {
+        let setup = Setup { config, provider, life: None };
         return memory::search::show(&setup, &tasks).await;
     }
+    let before = opts.against.as_deref().map(Report::load).transpose()?;
     let remembers = opts.part == Part::Memory;
     let used = |role: &str| if remembers { config.models.resolve(role) } else { String::new() };
     let mut report = Report {
         embedding: used("embedding"),
-        background: used("background"),
+        background: String::new(),
         learning: Vec::new(),
         karta: env!("CARGO_PKG_VERSION").into(),
         provider: config.provider.kind.clone(),
@@ -98,8 +99,9 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
         tasks: Vec::new(),
     };
     // Whatever can go wrong with the files, before anything is spent.
-    let before = opts.against.as_deref().map(Report::load).transpose()?;
     if let Some(b) = &before {
+        // Which model learns is only known once it was asked.
+        report.background = if remembers { b.background.clone() } else { String::new() };
         report.same_model(b)?;
         if !tasks.iter().any(|t| b.tasks.iter().any(|o| o.name == t.name && o.fingerprint == fingerprint(t)))
         {
@@ -116,6 +118,16 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
             bail!("the folder of {} doesn't exist", path.display());
         }
     }
+    if remembers {
+        let (learner, note) = memory::learner(&config.models, provider.clone()).await?;
+        note.iter().for_each(|n| println!("⚠️ {n}\n"));
+        report.background = learner.clone();
+        config.models.roles.insert("background".into(), learner);
+        if let Some(b) = &before {
+            report.same_model(b)?;
+        }
+    }
+    let setup = Setup { config: config.clone(), provider: provider.clone(), life: None };
 
     if !world::has_sandbox()? {
         let skipped: Vec<&str> = tasks.iter().filter(|t| t.commands).map(|t| t.name).collect();
@@ -143,8 +155,8 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
             report.background
         );
         println!(
-            "If it doesn't answer, {} helps out, which your plan may count: up to {} requests each time.",
-            report.small_model,
+            "If it stops answering, {} helps out, which your plan may count: up to {} requests each time.",
+            config.models.background()[1],
             memory::HELP
         );
     }
@@ -159,7 +171,6 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     let mut setups = vec![setup.clone(); opts.runs];
     if remembers {
         memory::embeddings_work(&setup).await?;
-        memory::learner_answers(&setup, provider.clone()).await?;
         let lives = memory::live_all(&setup, provider.clone(), opts.runs, homes.path()).await?;
         setups = Vec::new();
         for life in lives {

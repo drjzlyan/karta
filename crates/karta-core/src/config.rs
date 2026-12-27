@@ -134,6 +134,20 @@ impl ModelsConfig {
     pub fn resolve(&self, role_or_id: &str) -> String {
         self.roles.get(role_or_id).cloned().unwrap_or_else(|| role_or_id.to_string())
     }
+
+    /// The model for nightly work, and the one that helps out if it doesn't
+    /// answer: not every Synthetic plan has the `infinite:` models, but all have
+    /// the same ones as `syn:`, where they count against the plan.
+    pub fn background(&self) -> [String; 2] {
+        let first = self.resolve("background");
+        let second = match first.strip_prefix("infinite:") {
+            // A model id has its own prefix.
+            Some(id) if id.starts_with("hf:") => id.to_string(),
+            Some(alias) => format!("syn:{alias}"),
+            None => self.resolve("small"),
+        };
+        [first, second]
+    }
 }
 
 /// The gateway serves previews, generated files and the key-entry page. It
@@ -413,6 +427,18 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nightly_work_has_a_second_model() {
+        let of = |background: &str| {
+            let mut m = ModelsConfig::default();
+            m.roles.insert("background".into(), background.into());
+            m.background()
+        };
+        assert_eq!(ModelsConfig::default().background(), ["infinite:small:vision", "syn:small:vision"]);
+        assert_eq!(of("infinite:hf:a/b"), ["infinite:hf:a/b", "hf:a/b"]);
+        assert_eq!(of("hf:a/b"), ["hf:a/b", "syn:small:text"]);
+    }
 
     #[test]
     fn config_roundtrip_and_model_roles() {

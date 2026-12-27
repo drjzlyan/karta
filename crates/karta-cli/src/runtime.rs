@@ -106,7 +106,7 @@ pub fn open_memory(
         provider.embeds().then(|| provider.clone() as _)
     };
     let embeds = embedder.is_some();
-    let models = vec![config.models.resolve("background"), config.models.resolve("small")];
+    let models = config.models.background().to_vec();
     let memory = Memory::open(dir, db, embedder, chat, models, souls)?;
     if embeds {
         memory.uses_embeddings_of(if built_in { BuiltIn::NAME } else { &embedding })?;

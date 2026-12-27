@@ -6,7 +6,7 @@ use karta_channels::Owners;
 use karta_channels::telegram::make_bot;
 use karta_core::SecretStore;
 use karta_core::config::{KartaConfig, KartaPaths, load_agents};
-use karta_core::llm::Embedder;
+use karta_core::llm::{ChatRequest, Embedder, Message, Provider};
 use karta_core::secret::parse_handle;
 use secrecy::ExposeSecret;
 use teloxide::prelude::*;
@@ -229,6 +229,26 @@ async fn provider(r: &mut Report, ob: &Onboard) {
                 Level::Fail,
                 format!("provider: {e:#}"),
                 "check the network, or `karta onboard provider`",
+            );
+        }
+    }
+    // The others count against the plan, so they aren't asked just to check.
+    let [background, helper] = ob.cfg.models.background();
+    if background.starts_with("infinite:") {
+        let messages = vec![Message::user("Answer with ok.")];
+        let req = ChatRequest { model: background.clone(), messages, background: true, ..Default::default() };
+        let answer = tokio::time::timeout(Duration::from_secs(60), p.chat(req)).await;
+        let wrong = match answer {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(_) => Some("no answer within a minute".into()),
+        };
+        if let Some(e) = wrong {
+            r.add(
+                false,
+                Level::Warn,
+                format!("nightly learning: `{background}` doesn't answer ({e}); `{helper}` does it, which may count against your plan"),
+                "`karta onboard models`, or a plan that has it",
             );
         }
     }

@@ -1118,16 +1118,23 @@ async fn a_life_learned_by_the_wrong_model_is_stopped() {
     assert_eq!(life.learned.background["second"], 20);
 }
 
-/// Some plans don't include the background model. That is known after one request.
+/// Some plans don't include the first model. Which one learns is settled before
+/// the six months, so all of them are learned by the same one.
 #[tokio::test]
-async fn a_background_model_that_is_refused_is_noticed_first() {
-    let mut setup = setup();
-    setup.config.models.roles.insert("background".into(), "first".into());
-    let refused = Nights::new("first", 999);
-    let e = super::memory::learner_answers(&setup, refused.clone()).await.unwrap_err();
-    assert!(format!("{e:#}").contains("`first`") && format!("{e:#}").contains("503"), "{e:#}");
-    assert_eq!(*refused.times.lock().unwrap(), 998, "one request");
-    super::memory::learner_answers(&setup, Nights::new("", 0)).await.unwrap();
+async fn one_model_learns_and_it_is_known_which() {
+    use super::memory::learner;
+    let mut models = setup().config.models;
+    models.roles.insert("background".into(), "infinite:x".into());
+    let first = learner(&models, Nights::new("", 0)).await.unwrap();
+    assert_eq!(first, ("infinite:x".to_string(), None));
+
+    let (model, why) = learner(&models, Nights::new("infinite:", 999)).await.unwrap();
+    assert_eq!(model, "syn:x");
+    let why = why.unwrap();
+    assert!(why.contains("`infinite:x`") && why.contains("503") && why.contains("`syn:x`"), "{why}");
+
+    let e = format!("{:#}", learner(&models, Nights::new("x", 999)).await.unwrap_err());
+    assert!(e.contains("`infinite:x`") && e.contains("`syn:x`"), "{e}");
 }
 
 /// What was paid for is never lost, even if something breaks here.

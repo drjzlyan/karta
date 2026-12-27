@@ -34,6 +34,13 @@ pub use tools::register;
 
 const MAX_PROFILE: usize = 6_000;
 
+/// Which model did the nightly work.
+enum Learner {
+    Usual,
+    /// Another one, and what was wrong with the usual one.
+    Helper(String, String),
+}
+
 pub struct Memory {
     store: Mutex<Store>,
     /// How often the embedder didn't answer, or too late.
@@ -42,6 +49,8 @@ pub struct Memory {
     provider: Arc<dyn Provider>,
     /// Models for the nightly work, in order of preference.
     models: Vec<String>,
+    /// Who did it last, since the owner was last told.
+    learner: Mutex<Option<Learner>>,
     user_file: PathBuf,
     /// agent → its SOUL.md
     souls: BTreeMap<String, PathBuf>,
@@ -62,7 +71,16 @@ impl Memory {
             std::fs::write(&user_file, "# About my owner\n")?;
         }
         let store = Mutex::new(Store::open(db)?);
-        Ok(Arc::new(Self { store, missed: AtomicU32::new(0), embedder, provider, models, user_file, souls }))
+        Ok(Arc::new(Self {
+            store,
+            missed: AtomicU32::new(0),
+            embedder,
+            provider,
+            models,
+            learner: Mutex::default(),
+            user_file,
+            souls,
+        }))
     }
 
     fn db(&self) -> MutexGuard<'_, Store> {
