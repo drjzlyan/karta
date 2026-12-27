@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use async_trait::async_trait;
 use karta_core::hooks::{MemoryHook, Said};
 use karta_core::llm::{ChatRequest, ChatResponse, Message, Provider, Role, ToolCall, Usage};
@@ -162,6 +162,7 @@ async fn look(q: &Question, setup: &Setup, model: Arc<dyn Provider>) -> anyhow::
         let recall = tool("recall", query).await?;
         (line(&context, q.finds), judge(q, &context, &recall))
     };
+    ensure!(memory.missed_embeddings() == 0, "the model for searching memory stopped answering");
     Ok(Found { name: q.task.name, group: q.task.group, at_once, found })
 }
 
@@ -174,7 +175,7 @@ pub async fn run(
     let life = Life::of_ines();
     let model: Arc<dyn Provider> = Arc::new(Perfect(life.facts.clone()));
     let setup =
-        Setup { life: Some(learn(&life, setup, model.clone(), dir, |_| ()).await?.0), ..setup.clone() };
+        Setup { life: Some(learn(&life, setup, model.clone(), dir, |_| Ok(())).await?.db), ..setup.clone() };
     let slots = Arc::new(Semaphore::new(8));
     let mut all = JoinSet::new();
     for (i, q) in questions.filter(|q| !q.finds.is_empty()).enumerate() {
@@ -200,7 +201,6 @@ pub async fn show(setup: &Setup, tasks: &[&'static Task]) -> anyhow::Result<bool
     let dir = tempfile::tempdir()?;
     let chosen = QUESTIONS.iter().filter(|q| tasks.iter().any(|t| t.name == q.task.name));
     let found = run(setup, chosen, dir.path()).await?;
-    embeddings_work(setup).await?;
     for f in &found {
         let (sign, why) = match &f.found {
             Ok(()) => ("✅", String::new()),

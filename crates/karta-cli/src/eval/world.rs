@@ -133,6 +133,8 @@ pub struct Outcome {
     pub projects: PathBuf,
     /// Where the memory is.
     pub state: PathBuf,
+    /// How often it was searched by words only, against the setup.
+    pub missed_embeddings: u32,
     /// Keeps the files until they are checked.
     _home: tempfile::TempDir,
 }
@@ -624,6 +626,7 @@ pub async fn play(
         soul: std::fs::read_to_string(soul)?,
         projects: w.rt.config.workspace_dir().join("projects"),
         state: w.rt.paths.state_dir(),
+        missed_embeddings: w.rt.memory.missed_embeddings(),
         _home: w.home,
     })
 }

@@ -142,6 +142,11 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
             opts.runs * memory::NIGHTS,
             report.background
         );
+        println!(
+            "If it doesn't answer, {} helps out, which your plan may count: up to {} requests each time.",
+            report.small_model,
+            memory::HELP
+        );
     }
     match provider.quotas().await.ok().as_ref().and_then(describe_quota) {
         Some(q) => println!("Your agents share this plan: {q}.\n"),
@@ -166,10 +171,6 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     }
     let lived = setups.len();
     let done = run_all(&tasks, setups, provider).await?;
-    if remembers {
-        // Or some of it was searched by words only.
-        memory::embeddings_work(&setup).await?;
-    }
     report.finished = done.finished && lived == opts.runs;
     report.tasks = done.tasks;
 
@@ -180,6 +181,9 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     }
     if let Some(why) = &done.stopped {
         println!("\nStopped early: {why}\nWhat did run is counted above.");
+    }
+    if lived < opts.runs {
+        println!("\nOf {} times six months, {lived} could be learned. The others don't count.", opts.runs);
     }
     if let Some(path) = &opts.save {
         report.save(path)?;
@@ -255,7 +259,16 @@ async fn run_all(
         .collect();
     let (mut n, mut last_error) = (0, None);
     while let Some(r) = all.join_next().await {
-        let Some((i, run)) = r? else { continue };
+        let (i, run) = match r {
+            Ok(Some(done)) => done,
+            Ok(None) => continue,
+            // A mistake in here. The other runs are paid for and still count.
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                last_error = Some(format!("a run broke off: {e}"));
+                continue;
+            }
+        };
         n += 1;
         let (sign, why) = match &run.verdict {
             Verdict::Passed => ("✅", None),
@@ -288,6 +301,10 @@ async fn run_once(task: &Task, setup: &Setup, chat: Arc<dyn Provider>) -> Run {
         // Also if the agent went on: it may have missed a summary.
         (_, Some(e)) => Verdict::Invalid(e.clone()),
         (Err(e), None) => Verdict::Invalid(format!("{e:#}")),
+        // The usual tasks are compared with results from before this was noticed.
+        (Ok(o), None) if o.missed_embeddings > 0 && setup.life.is_some() => {
+            Verdict::Invalid("memory was searched by words only, as its model didn't answer".into())
+        }
         (Ok(o), None) => match (task.check.run)(&o) {
             Ok(()) => Verdict::Passed,
             Err(why) => Verdict::Failed(why),

@@ -18,6 +18,7 @@ mod tools;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -35,6 +36,8 @@ const MAX_PROFILE: usize = 6_000;
 
 pub struct Memory {
     store: Mutex<Store>,
+    /// How often the embedder didn't answer, or too late.
+    missed: AtomicU32,
     embedder: Option<Arc<dyn Embedder>>,
     provider: Arc<dyn Provider>,
     /// Models for the nightly work, in order of preference.
@@ -59,7 +62,7 @@ impl Memory {
             std::fs::write(&user_file, "# About my owner\n")?;
         }
         let store = Mutex::new(Store::open(db)?);
-        Ok(Arc::new(Self { store, embedder, provider, models, user_file, souls }))
+        Ok(Arc::new(Self { store, missed: AtomicU32::new(0), embedder, provider, models, user_file, souls }))
     }
 
     fn db(&self) -> MutexGuard<'_, Store> {
@@ -95,7 +98,7 @@ impl Memory {
 
     async fn embed(&self, texts: Vec<String>, limit: Duration) -> Option<Vec<Vec<f32>>> {
         let e = self.embedder.as_ref()?;
-        match tokio::time::timeout(limit, e.embed(&texts)).await {
+        let answer = match tokio::time::timeout(limit, e.embed(&texts)).await {
             Ok(Ok(v)) if v.len() == texts.len() => Some(v),
             Ok(Ok(_)) => None,
             Ok(Err(e)) => {
@@ -106,7 +109,16 @@ impl Memory {
                 tracing::warn!("embeddings too slow, using keywords only");
                 None
             }
+        };
+        if answer.is_none() {
+            self.missed.fetch_add(1, Ordering::Relaxed);
         }
+        answer
+    }
+
+    /// How often words had to do, because the embedder didn't answer.
+    pub fn missed_embeddings(&self) -> u32 {
+        self.missed.load(Ordering::Relaxed)
     }
 
     pub async fn recall(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
@@ -380,6 +392,26 @@ mod tests {
         m.record("a", "telegram:1", owner("the backup now runs at 4")).await;
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.merged, r.changed.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn notices_when_only_words_were_searched() {
+        struct Down;
+        #[async_trait]
+        impl Embedder for Down {
+            async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+                anyhow::bail!("down")
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = Arc::new(Script(Mutex::new(vec![]), Mutex::new(vec![])));
+        let open = |e| Memory::open(d.path(), &d.path().join("m.db"), e, p.clone(), vec![], BTreeMap::new());
+        let m = open(Some(Arc::new(Down) as Arc<dyn Embedder>)).unwrap();
+        m.recall("a", "coffee", 3).await.unwrap();
+        assert_eq!(m.missed_embeddings(), 1);
+        let without = open(None).unwrap();
+        without.recall("a", "coffee", 3).await.unwrap();
+        assert_eq!(without.missed_embeddings(), 0, "nothing to miss");
     }
 
     fn owner(text: &str) -> Said<'_> {

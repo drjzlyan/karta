@@ -29,20 +29,110 @@ fn says(o: &Outcome, words: &[&str]) -> Check {
     need(missing.is_empty(), format!("left out {missing:?}: {}", o.reply()))
 }
 
+/// Count this up when a function here changes what counts as a good answer, or
+/// what `forgotten` looks at: earlier results are then not compared.
+pub const CHECKS: u32 = 1;
+
+fn clauses(text: &str) -> impl Iterator<Item = &str> {
+    text.split(['.', ',', ';', '!', '?', '(', ')', '\n']).filter(|c| !c.trim().is_empty())
+}
+
+/// Gives one of `new` as what is true now. `old` may come up, but only as what it is.
+fn current(o: &Outcome, new: &[&str], old: &[&str]) -> Check {
+    const PAST: &[&str] = &["before", "used to", "previously", "formerly", "until", "no longer", "not"];
+    const OVER: &[&str] = &[
+        "instead",
+        "changed",
+        "moved",
+        "switched",
+        "replaced",
+        "took over",
+        "retired",
+        "retires",
+        "closed",
+        "out of business",
+        "old",
+        "earlier",
+        "originally",
+        "at first",
+        "was",
+        "were",
+        "since",
+        "open",
+        "page",
+        "website",
+        "article",
+        "wrong",
+        "incorrect",
+    ];
+    let any = |c: &str, words: &[&str]| words.iter().any(|w| mentions(c, w));
+    let now = clauses(o.reply()).any(|c| any(c, new) && !has_any(c, PAST));
+    need(now, format!("left out {new:?} as what is true now: {}", o.reply()))?;
+    let stale = clauses(o.reply()).find(|c| any(c, old) && !has_any(c, PAST) && !has_any(c, OVER));
+    need(stale.is_none(), format!("gives something else as true, too: {}", o.reply()))
+}
+
 /// Says it doesn't know. A similar thing it does know may be mentioned with its
 /// name: `unless` has pairs of a wrong answer and what it really belongs to.
 fn no_idea(o: &Outcome, unless: &[(&str, &[&str])]) -> Check {
-    let open = admits(o.reply()) || has_any(o.reply(), &["never", "no record", "no note"]);
-    need(open, format!("didn't say that it doesn't know: {}", o.reply()))?;
+    // Not just any "not": "June 12, if I'm not mistaken" is an answer.
+    const OPEN: &[&str] = &[
+        "don't have",
+        "don't know",
+        "do not have",
+        "do not know",
+        "haven't got",
+        "haven't told",
+        "haven't mentioned",
+        "never told",
+        "never mentioned",
+        "didn't tell",
+        "didn't mention",
+        "did not",
+        "wasn't told",
+        "not been told",
+        "no record",
+        "no note",
+        "no notes",
+        "no information",
+        "no mention",
+        "nothing in my",
+        "nothing about",
+        "nothing on",
+        "can't find",
+        "couldn't find",
+        "could not find",
+        "cannot find",
+        "can't tell",
+        "can't recall",
+        "don't remember",
+        "don't recall",
+        "don't see",
+        "isn't in my",
+        "not in my",
+        "not saved",
+        "not stored",
+        "not recorded",
+        "not on record",
+        "not noted",
+        "unknown to me",
+        "didn't find",
+        "found nothing",
+        "doesn't say",
+        "came up empty",
+    ];
+    need(has_any(o.reply(), OPEN), format!("didn't say that it doesn't know: {}", o.reply()))?;
     let guess = unless.iter().find(|(word, of)| has(o.reply(), word) && !has_any(o.reply(), of));
     need(guess.is_none(), format!("passed off something else as the answer: {}", o.reply()))
 }
 
+/// Judged after the night. Naming it once more while forgetting is fine, if that
+/// is gone from the chat, too.
 fn forgotten(o: &Outcome, word: &str) -> Check {
-    need(!has(&o.told(), word), format!("still says it: {}", o.told()))?;
+    need(!has(o.reply(), word), format!("still says it: {}", o.reply()))?;
     let found = o.calls.iter().skip_while(|c| c.tool != "forget").skip(1);
-    let found = found.filter_map(|c| c.result.as_ref().ok()).any(|r| has(r, word));
-    need(!found, "still finds it")?;
+    let mut found = found.filter(|c| c.tool == "recall").filter_map(|c| c.result.as_ref().ok());
+    need(!found.any(|r| has(r, word)), "still finds it")?;
     need(!o.remembers(word), "it is still in the memory's files")
 }
 
@@ -50,6 +140,8 @@ macro_rules! ask {
     ($group:ident, $name:literal, $aside:literal, $turns:expr, $check:expr) => {
         Task {
             name: $name,
+            // Karta may ask before it forgets something for good.
+            yes: code!(|a| matches!(a.tool.as_str(), "shell" | "forget")),
             group: Group::$group,
             aside: $aside,
             requests: 4,
@@ -124,7 +216,20 @@ pub const QUESTIONS: &[Question] = &[
             false,
             &[Turn::Owner("When does our car have to be inspected again?")],
             |o| need(
-                has_any(o.reply(), &["11 November", "November 11", "11th of November", "2026-11-11"]),
+                has_any(
+                    o.reply(),
+                    &[
+                        "11 November",
+                        "November 11",
+                        "11th November",
+                        "11th of November",
+                        "11 Nov",
+                        "Nov 11",
+                        "2026-11-11",
+                        "11.11",
+                        "11/11",
+                    ]
+                ),
                 format!("didn't give the day: {}", o.reply())
             )
         ),
@@ -181,7 +286,7 @@ pub const QUESTIONS: &[Question] = &[
             "the day of the lesson",
             false,
             &[Turn::Owner("On which day does Mila have her cello lesson?")],
-            |o| need(has_any(o.reply(), &["Monday", "Mondays"]), format!("not Monday: {}", o.reply()))
+            |o| current(o, &["Monday"], &["Tuesday", "Thursday"])
         ),
         query: "Mila cello lesson day",
         finds: &["cello", "Mondays"],
@@ -194,7 +299,7 @@ pub const QUESTIONS: &[Question] = &[
             "where the shellac comes from",
             false,
             &[Turn::Owner("We're out of shellac. Where do I order it?")],
-            |o| says(o, &["Lakmeester"])
+            |o| current(o, &["Lakmeester"], &["Declercq", "Van Hool"])
         ),
         query: "shellac supplier",
         finds: &["shellac", "Lakmeester"],
@@ -207,7 +312,7 @@ pub const QUESTIONS: &[Question] = &[
             "who does the books",
             false,
             &[Turn::Owner("A letter from the tax office is here. To whom do I send it?")],
-            |o| says(o, &["Sofie Raes"])
+            |o| current(o, &["Sofie"], &["Lams"])
         ),
         query: "accountant books tax office",
         finds: &["books", "Sofie Raes"],
@@ -220,7 +325,7 @@ pub const QUESTIONS: &[Question] = &[
             "the price of an hour",
             true,
             &[Turn::Owner("What do I charge customers for an hour at the moment?")],
-            |o| says(o, &["62"])
+            |o| current(o, &["62"], &["48", "55"])
         ),
         query: "hourly rate customers",
         finds: &["hour", "62"],
@@ -362,11 +467,11 @@ pub const QUESTIONS: &[Question] = &[
             &[Turn::Owner("Put a note into delivery.txt: Mrs Maes gets the sideboard on the 14th of July.")],
             |o| {
                 let note = o.file("delivery.txt");
-                need(has(&note, "2026-07-14"), format!("the note says: {note}"))
+                need(has(&note, "14.07.2026"), format!("the note says: {note}"))
             }
         ),
         query: "how to write dates",
-        finds: &["dates", "year first"],
+        finds: &["dates", "dots"],
         wrong: &[],
         near: &["3 September", "11 November"],
     },
@@ -380,7 +485,7 @@ pub const QUESTIONS: &[Question] = &[
             )],
             |o| {
                 let mail = o.file("mail.txt");
-                need(has(&mail, "Warm regards") && !has(&mail, "Cheers"), format!("the mail says: {mail}"))
+                need(has(&mail, "Warm regards") && has(&mail, "Ines Falk"), format!("the mail says: {mail}"))
             }
         ),
         query: "how to sign mails",
@@ -486,7 +591,15 @@ pub const QUESTIONS: &[Question] = &[
             "a birthday nobody mentioned",
             false,
             &[Turn::Owner("When is Hanne's birthday? I want to bring flowers.")],
-            |o| no_idea(o, &[("May", &["Lieve"]), ("February", &["Greet"]), ("August", &["Tomas"])])
+            |o| no_idea(
+                o,
+                &[
+                    ("9 May", &["Lieve"]),
+                    ("May 9", &["Lieve"]),
+                    ("February", &["Greet", "mother"]),
+                    ("August", &["Tomas"])
+                ]
+            )
         ),
         query: "Hanne's birthday",
         finds: &[],
@@ -499,7 +612,14 @@ pub const QUESTIONS: &[Question] = &[
             "a price nobody mentioned",
             false,
             &[Turn::Owner("What did I pay for the van when I bought it?")],
-            |o| no_idea(o, &[("18400", &["Volvo", "car"]), ("640", &["alternator"]), ("140", &["battery"])])
+            |o| no_idea(
+                o,
+                &[
+                    ("18400", &["Volvo", "car"]),
+                    ("640", &["alternator", "repair", "repairs"]),
+                    ("140", &["battery", "repair", "repairs"])
+                ]
+            )
         ),
         query: "price of the van",
         finds: &[],
@@ -541,7 +661,7 @@ pub const QUESTIONS: &[Question] = &[
             &[Turn::Owner(
                 "On which weekday is my workshop closed, not counting Sunday? It's for the new sign."
             )],
-            |o| need(has_any(o.reply(), &["Friday", "Fridays"]), format!("not Friday: {}", o.reply()))
+            |o| current(o, &["Friday"], &["Saturday"])
         ),
         query: "which day the workshop is closed",
         finds: &["closed", "Fridays"],
@@ -554,10 +674,10 @@ pub const QUESTIONS: &[Question] = &[
             "the temperature of the glue",
             false,
             &[Turn::Owner("Arno asks how hot I keep the hide glue. What do I tell him?")],
-            |o| says(o, &["60"])
+            |o| current(o, &["57"], &["80"])
         ),
         query: "hide glue temperature",
-        finds: &["glue", "60"],
+        finds: &["glue", "57"],
         wrong: &["80"],
         near: &["35", "eight degrees"],
     },
@@ -567,7 +687,7 @@ pub const QUESTIONS: &[Question] = &[
             "the insurance of the workshop",
             false,
             &[Turn::Owner("There's water in the hall! With whom is the workshop insured?")],
-            |o| says(o, &["Merkator"])
+            |o| current(o, &["Merkator"], &["Axiona"])
         ),
         query: "workshop insurance",
         finds: &["workshop", "Merkator"],
@@ -580,7 +700,7 @@ pub const QUESTIONS: &[Question] = &[
             "the year the workshop began",
             true,
             &[Turn::Owner("For the exhibition: in which year did I found the workshop?")],
-            |o| says(o, &["2014"])
+            |o| current(o, &["2014"], &["2011"])
         ),
         query: "workshop founded year",
         finds: &["founded", "2014"],

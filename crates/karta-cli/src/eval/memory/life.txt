@@ -112,9 +112,9 @@ karta: Then he was right.
 owner: When you write to customers for me, sign with "Cheers, Ines".
 karta: I'll sign with "Cheers, Ines".
 fact sign-1 importance 4, quote "When you write to customers for me, sign with": Mails to customers are signed with "Cheers, Ines"
-owner: And in the text you save for me, dates year first, always. Like 2026-01-26. Otherwise I can't sort anything.
-karta: Year first from now on: 2026-01-26.
-fact dates importance 4, quote "dates year first, always": Always write dates year first in saved texts, like 2026-01-26
+owner: And in the text you save for me, dates with dots, always. Like 26.01.2026. My labels look like that, too.
+karta: With dots from now on: 26.01.2026.
+fact dates importance 4, quote "dates with dots, always": Always write dates with dots in saved texts, like 26.01.2026
 
 == 2026-01-28 18:20
 owner: Mila reacted badly to amoxicillin, spots all over. Dr. Peeters says never again.
@@ -162,9 +162,9 @@ owner: The front door stays as it is, 5009. I like that blue.
 karta: Me too.
 
 == 2026-02-09 08:15
-owner: What does hide glue need again, I mean the temperature? No wait, I know: I keep the hide glue at 60 degrees. Never hotter, or it loses its strength.
-karta: 60 degrees, never hotter.
-fact glue importance 3, quote "I keep the hide glue at 60 degrees": The owner keeps hide glue at 60 degrees, never hotter
+owner: What does hide glue need again, I mean the temperature? No wait, I know: I keep the hide glue at 57 degrees. Never hotter, or it loses its strength.
+karta: 57 degrees, never hotter.
+fact glue importance 3, quote "I keep the hide glue at 57 degrees": The owner keeps hide glue at 57 degrees, never hotter
 owner: The drying cabinet runs at 35. Different thing.
 karta: Understood.
 

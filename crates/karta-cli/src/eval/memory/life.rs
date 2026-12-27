@@ -136,7 +136,10 @@ fn add(life: &mut Life, now: &mut Option<(NaiveDateTime, String)>, line: &str) -
 }
 
 fn timestamp(t: NaiveDateTime) -> anyhow::Result<i64> {
-    Ok(t.and_local_timezone(Local).earliest().context("the clocks changed right then")?.timestamp())
+    // Where the clocks were put forward right then, it is an hour later.
+    let local = |t: NaiveDateTime| t.and_local_timezone(Local).earliest();
+    let t = local(t).or_else(|| local(t + TimeDelta::hours(1))).context("no such time here")?;
+    Ok(t.timestamp())
 }
 
 /// The clock at the time of the questions.
@@ -160,13 +163,13 @@ impl Life {
     }
 
     /// Let it all happen again, up to today, with a night after each day.
-    /// `lived` hears of each day that is over.
+    /// `lived` hears of each day that is over, and may stop it.
     pub async fn replay(
         &self,
         memory: &Memory,
         clock: &Clock,
         agent: &str,
-        lived: impl Fn(NaiveDate),
+        lived: impl Fn(NaiveDate) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let today: NaiveDateTime = TODAY.parse()?;
         let mut day = self.entries.first().context("an empty life")?.at.date();
@@ -192,7 +195,7 @@ impl Life {
                     }
                 }
             }
-            lived(day);
+            lived(day)?;
             day = day + Days::new(1);
             clock.set(timestamp(day.and_time(NaiveTime::from_hms_opt(3, 30, 0).context("a time")?))?);
             match night(memory, agent, day == today.date()).await? {
@@ -280,6 +283,16 @@ mod tests {
         assert!(parse("owner: hi").unwrap_err().to_string().contains("line 1"));
     }
 
+    /// In some places 03:30 doesn't exist on the night the clocks change.
+    #[test]
+    fn a_time_that_was_skipped_is_an_hour_later() {
+        // Athens and Berlin, if the test runs there.
+        for hour in [3, 2] {
+            let t = NaiveDate::from_ymd_opt(2026, 3, 29).unwrap().and_hms_opt(hour, 30, 0).unwrap();
+            timestamp(t).unwrap();
+        }
+    }
+
     struct Down(Mutex<Vec<i64>>, Clock);
 
     #[async_trait::async_trait]
@@ -302,7 +315,7 @@ mod tests {
         let m = Memory::open(d.path(), &db, None, model.clone(), vec!["m".into()], Default::default());
         let m = m.unwrap();
         let text = "== 2026-07-01 08:10\nowner: one\nkarta x.com: two\nowner: three\nreset\nowner: four\n";
-        let e = parse(text).unwrap().replay(&m, &clock, "main", |_| ()).await.unwrap_err();
+        let e = parse(text).unwrap().replay(&m, &clock, "main", |_| Ok(())).await.unwrap_err();
         assert!(format!("{e:#}").contains("down"), "{e:#}");
         let nights: Vec<String> = model.0.lock().unwrap().iter().map(|t| local(*t)).collect();
         // Every night until today, the last one three times.
@@ -317,7 +330,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let m = Memory::open(d.path(), &d.path().join("m.db"), None, model, vec![], Default::default());
         let days = std::cell::Cell::new(0);
-        quiet.replay(&m.unwrap(), &clock, "main", |_| days.set(days.get() + 1)).await.unwrap();
+        quiet
+            .replay(&m.unwrap(), &clock, "main", |_| {
+                days.set(days.get() + 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
         assert_eq!(days.get(), 1);
         assert_eq!(clock.now().format("%A %F %H:%M").to_string(), "Wednesday 2026-07-08 10:00");
     }

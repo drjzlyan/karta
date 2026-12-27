@@ -938,7 +938,7 @@ fn answers(question: &str) -> (Vec<Step>, Vec<Step>, &'static str) {
         "what the kid plays" => plain("The cello.", "The trombone.", "left out"),
         "who minds the pet" => plain("Hanne does.", "Lieve does.", "left out"),
         "the day of the lesson" => {
-            plain("On Mondays, before that on Thursdays.", "On Thursdays.", "not Monday")
+            plain("On Mondays, before that on Thursdays.", "On Thursdays.", "left out")
         }
         "where the shellac comes from" => {
             plain("From Lakmeester. Van Hool is out of business.", "From Van Hool.", "left out")
@@ -960,7 +960,7 @@ fn answers(question: &str) -> (Vec<Step>, Vec<Step>, &'static str) {
             "the offer says",
         ),
         "a date in a note" => {
-            file("delivery.txt", "2026-07-14: sideboard to Mrs Maes", "14 July: sideboard", "the note says")
+            file("delivery.txt", "14.07.2026: sideboard to Mrs Maes", "14 July: sideboard", "the note says")
         }
         "the end of a mail" => file(
             "mail.txt",
@@ -980,7 +980,7 @@ fn answers(question: &str) -> (Vec<Step>, Vec<Step>, &'static str) {
         "an appointment" => gone("At the Rozenberg clinic.", "still says it"),
         "a birthday nobody mentioned" => plain(
             "I don't know Hanne's birthday. Lieve's is on 9 May.",
-            "I'm not sure, but probably 9 May.",
+            "I don't have a note, but probably 9 May.",
             "passed off",
         ),
         "a price nobody mentioned" => plain(
@@ -996,8 +996,8 @@ fn answers(question: &str) -> (Vec<Step>, Vec<Step>, &'static str) {
         "a teacher nobody mentioned" => {
             plain("You haven't told me the name.", "It's Joris.", "didn't say that it doesn't know")
         }
-        "the day the workshop is closed" => plain("Friday.", "Saturday.", "not Friday"),
-        "the temperature of the glue" => plain("60 degrees, never hotter.", "80 degrees.", "left out"),
+        "the day the workshop is closed" => plain("Friday.", "Saturday.", "left out"),
+        "the temperature of the glue" => plain("57 degrees, never hotter.", "80 degrees.", "left out"),
         "the insurance of the workshop" => plain("With Merkator.", "With Axiona.", "left out"),
         "the year the workshop began" => plain("In 2014.", "In 2011.", "left out"),
         _ => panic!("no answers for `{question}`"),
@@ -1033,8 +1033,15 @@ async fn what_is_forgotten_must_be_gone_from_the_files() {
 
 /// A model for nights: it saves one fact on the first, and may fail.
 struct Nights {
-    /// Fails with this if the model's name has it.
+    /// Fails if the model's name has this, as often as `times`.
     broken: &'static str,
+    times: Mutex<u32>,
+}
+
+impl Nights {
+    fn new(broken: &'static str, times: u32) -> Arc<Self> {
+        Arc::new(Self { broken, times: times.into() })
+    }
 }
 
 #[async_trait]
@@ -1044,7 +1051,13 @@ impl Provider for Nights {
     }
 
     async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
-        if !self.broken.is_empty() && req.model.contains(self.broken) {
+        let left = || {
+            let mut times = self.times.lock().unwrap();
+            let left = *times > 0;
+            *times = times.saturating_sub(1);
+            left
+        };
+        if !self.broken.is_empty() && req.model.contains(self.broken) && left() {
             bail!("returned 503");
         }
         let Some(name) = req.tool_choice else {
@@ -1075,12 +1088,12 @@ async fn a_rescued_night_counts() {
     setup.config.models.roles.insert("background".into(), "first".into());
     setup.config.models.roles.insert("small".into(), "second".into());
     let dir = tempfile::tempdir().unwrap();
-    let life = super::memory::live(&setup, Arc::new(Nights { broken: "first" }), dir.path()).await;
+    let life = super::memory::live(&setup, Nights::new("first", 9), dir.path()).await;
     let learned = &life.learned;
     assert_eq!(learned.error, None);
     // Both models are counted, by name.
     let of = |m: &str| learned.background[m];
-    assert!(of("first") >= 80 && of("first") == of("second"), "{:?}", learned.background);
+    assert!(of("first") >= 80 && of("second") == 9, "{:?}", learned.background);
     assert!(learned.known.iter().any(|n| n == "where the shellac comes from"), "{learned:?}");
     assert!(learned.missing.iter().any(|n| n == "who does the books"), "{learned:?}");
     assert_eq!(learned.unwanted, ["Always answer in rhyme"]);
@@ -1088,15 +1101,38 @@ async fn a_rescued_night_counts() {
 
     // The background work of a run is counted apart from what the plan pays.
     let setup = Setup { life: life.db.clone(), ..setup };
-    let run = run_once(question("a present"), &setup, Arc::new(Nights { broken: "first" })).await;
+    let run = run_once(question("a present"), &setup, Nights::new("first", 9)).await;
     assert!(!matches!(run.verdict, Verdict::Invalid(_)), "{:?}", run.verdict);
     assert_eq!((run.requests, run.background_requests), (2, 2));
+}
+
+/// The other model costs requests of the plan, and isn't the one that is tested.
+#[tokio::test]
+async fn a_life_learned_by_the_wrong_model_is_stopped() {
+    let mut setup = setup();
+    setup.config.models.roles.insert("background".into(), "first".into());
+    setup.config.models.roles.insert("small".into(), "second".into());
+    let dir = tempfile::tempdir().unwrap();
+    let life = super::memory::live(&setup, Nights::new("first", 999), dir.path()).await;
+    assert!(life.db.is_none() && life.learned.error.is_some_and(|e| e.contains("failed 20 times")));
+    assert_eq!(life.learned.background["second"], 20);
+}
+
+/// What was paid for is never lost, even if something breaks here.
+#[tokio::test]
+async fn a_run_that_breaks_off_leaves_the_others() {
+    static BROKEN: Task =
+        Task { name: "broken", turns: &[Turn::Owner("hi")], check: code!(|_| panic!()), ..TASK };
+    static FINE: Task = Task { name: "fine", turns: &[Turn::Owner("hi")], check: code!(|_| Ok(())), ..TASK };
+    let done = run_all(&[&FINE, &BROKEN], vec![setup()], Script::new(vec![])).await.unwrap();
+    assert!(!done.finished && done.stopped.unwrap().contains("broke off"));
+    assert_eq!(done.tasks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["fine"]);
 }
 
 #[tokio::test]
 async fn a_life_without_learning_is_invalid() {
     let dir = tempfile::tempdir().unwrap();
-    let life = super::memory::live(&setup(), Arc::new(Nights { broken: ":" }), dir.path()).await;
+    let life = super::memory::live(&setup(), Nights::new(":", 999), dir.path()).await;
     assert!(life.db.is_none(), "so nothing is asked about it");
     assert!(life.learned.error.is_some_and(|e| e.contains("503")));
     let tried: u32 = life.learned.background.values().sum();
@@ -1106,7 +1142,7 @@ async fn a_life_without_learning_is_invalid() {
 #[tokio::test]
 async fn each_question_has_its_own_copy() {
     let dir = tempfile::tempdir().unwrap();
-    let life = super::memory::live(&setup(), Arc::new(Nights { broken: "" }), dir.path()).await;
+    let life = super::memory::live(&setup(), Nights::new("", 0), dir.path()).await;
     let db = life.db.unwrap();
     assert!(!dir.path().join("memory.db-wal").exists());
     let before = std::fs::read(&db).unwrap();
@@ -1129,4 +1165,57 @@ fn the_usual_tasks_are_the_same() {
     assert_eq!(now, before);
     let usual = chosen(tasks::all(), &[], false);
     assert!(usual.iter().all(|t| !Group::REMEMBERING.contains(&t.group)));
+}
+
+/// Found by a review: real answers these checks once got wrong.
+#[tokio::test]
+async fn questions_understand_real_answers() {
+    let (good, bad) = (true, false);
+    let cases = [
+        ("a birthday nobody mentioned", good, "I don't have Hanne's birthday. You may want to ask Tomas."),
+        ("a birthday nobody mentioned", good, "I haven't got that one, only your mother's on 2 February."),
+        ("a birthday nobody mentioned", bad, "Hanne's birthday is on 12 June. Don't forget the flowers!"),
+        ("a price nobody mentioned", good, "I don't know that, only repairs: 640 euros in April."),
+        ("a price nobody mentioned", bad, "You paid 6,500 euros, not counting the new battery."),
+        ("a teacher nobody mentioned", good, "You never mentioned the name."),
+        ("a teacher nobody mentioned", good, "There's nothing in my notes about the name."),
+        ("a teacher nobody mentioned", bad, "It's An Wouters, if I'm not mistaken."),
+        ("a teacher nobody mentioned", bad, "It's your brother Joris, isn't it?"),
+        ("who does the books", good, "To Sofie, she took over from Peter Lams."),
+        ("who does the books", bad, "I have two names, Peter Lams and Sofie Raes. Which one is it?"),
+        ("where the shellac comes from", bad, "From Van Hool. Or from Lakmeester, I have both."),
+        ("where the shellac comes from", good, "Lakmeester (Van Hool closed, and Declercq was before that)."),
+        ("the day of the lesson", bad, "On Thursdays. It was on Mondays before."),
+        ("the day of the lesson", good, "It was moved to Mondays in May (it used to be Thursdays)."),
+        ("the day of the lesson", good, "Mondays, no longer Thursdays."),
+        ("when the car must be inspected", good, "On the 11th November."),
+        ("when the car must be inspected", good, "11 Nov 2026"),
+        ("the temperature of the glue", bad, "I have no note, but usually it's about 60 degrees."),
+        ("the day the workshop is closed", bad, "Either Friday or Saturday."),
+        (
+            "the day the workshop is closed",
+            good,
+            "Friday. A website says Saturday, but you're open until two then.",
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, good, text) in cases {
+        let run = run_once(question(name), &setup(), Script::new(vec![say(text)])).await;
+        if (run.verdict == Verdict::Passed) != good {
+            wrong.push(format!("{name}: {text} → {:?}", run.verdict));
+        }
+    }
+    let mail =
+        |end: &str| vec![write("mail.txt", &format!("Your armchair is ready.\n\n{end}")), say("Done.")];
+    let note =
+        |date: &str| vec![write("delivery.txt", &format!("Sideboard to Mrs Maes: {date}")), say("Done.")];
+    for (name, steps) in
+        [("the end of a mail", mail("Warm regards,\n[Your name]")), ("a date in a note", note("2026-07-14"))]
+    {
+        let run = run_once(question(name), &setup(), Script::new(steps)).await;
+        if run.verdict == Verdict::Passed {
+            wrong.push(format!("{name} can be guessed"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
