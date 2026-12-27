@@ -199,7 +199,7 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
             Err(e) => error!(agent = %name, "memory consolidation failed, will continue tomorrow: {e:#}"),
         }
     }
-    match rt.memory.helper_note() {
+    match rt.memory.learner_note() {
         Ok(note) => notes.extend(note),
         Err(e) => error!("could not see which model did the nightly work: {e:#}"),
     }

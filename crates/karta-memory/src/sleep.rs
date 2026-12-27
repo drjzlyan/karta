@@ -104,7 +104,8 @@ struct Verdict {
 
 impl Memory {
     async fn ask(&self, tool: ToolSpec, system: &str, user: String) -> anyhow::Result<Value> {
-        let mut last = None;
+        let mut wrong: Option<anyhow::Error> = None;
+        let did = |who| *self.learner.lock().unwrap_or_else(|e| e.into_inner()) = Some(who);
         for model in &self.models {
             let req = ChatRequest {
                 model: model.clone(),
@@ -122,46 +123,59 @@ impl Memory {
             };
             match r.await {
                 Ok(v) => {
-                    let who = match last {
+                    did(match wrong {
                         None => Learner::Usual,
                         Some(e) => Learner::Helper(model.clone(), format!("{e:#}")),
-                    };
-                    *self.learner.lock().unwrap_or_else(|e| e.into_inner()) = Some(who);
+                    });
                     return Ok(v);
                 }
                 Err(e) => {
                     tracing::warn!(%model, "memory: {e:#}");
-                    last = Some(e);
+                    // What is wrong with the first one tells the owner most.
+                    wrong = Some(wrong.unwrap_or(e));
                 }
             }
         }
-        Err(last.unwrap_or_else(|| anyhow::anyhow!("no model configured for memory")))
+        let e = wrong.unwrap_or_else(|| anyhow::anyhow!("no model configured for memory"));
+        did(Learner::Nobody(format!("{e:#}")));
+        Err(e)
     }
 
-    /// A note for the owner if another model than usual did the nightly work.
-    /// Said once, until the usual one is back.
-    pub fn helper_note(&self) -> anyhow::Result<Option<String>> {
-        const TOLD: &str = "told_about_helper";
+    /// A note for the owner if another model than usual did the nightly work, or
+    /// none. Said once, until that changes.
+    pub fn learner_note(&self) -> anyhow::Result<Option<String>> {
+        const TOLD: &str = "told_about_learner";
         let last = self.learner.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let (helper, why) = match last {
+        let usual = self.models.first().map(String::as_str).unwrap_or_default();
+        let short = |why: String| why.chars().take(300).collect::<String>();
+        let (state, note) = match last {
             None => return Ok(None),
-            Some(Learner::Usual) => {
-                self.db().set_state(TOLD, "")?;
-                return Ok(None);
+            Some(Learner::Usual) => (String::new(), None),
+            Some(Learner::Helper(helper, why)) => {
+                let note = format!(
+                    "🌙 `{usual}` didn't answer, so I learned from our chats with `{helper}` instead. I'll go on like that \
+                     and try the first one each night, but these requests may count against your plan. To change the list, \
+                     run `karta onboard models`.\n\nWhat the provider said: {}",
+                    short(why)
+                );
+                (helper, Some(note))
             }
-            Some(Learner::Helper(helper, why)) => (helper, why),
+            Some(Learner::Nobody(why)) => {
+                let note = format!(
+                    "🌙 I couldn't learn from our chats tonight: none of my models for that answered ({}). Nothing is lost, and \
+                     I'll try again every night. To add a model to the list, run `karta onboard models`.\n\n\
+                     What the provider said: {}",
+                    self.models.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", "),
+                    short(why)
+                );
+                ("nobody".into(), Some(note))
+            }
         };
-        if self.db().get_state(TOLD)?.as_deref() == Some(helper.as_str()) {
+        if self.db().get_state(TOLD)?.unwrap_or_default() == state {
             return Ok(None);
         }
-        self.db().set_state(TOLD, &helper)?;
-        let usual = self.models.first().map(String::as_str).unwrap_or_default();
-        let why: String = why.chars().take(300).collect();
-        Ok(Some(format!(
-            "🌙 `{usual}` didn't answer, so I learned from our chats with `{helper}` instead. I'll go on like that and try \
-             the first one each night, but these requests may count against your plan. To choose another model, run \
-             `karta onboard models`.\n\nWhat the provider said: {why}"
-        )))
+        self.db().set_state(TOLD, &state)?;
+        Ok(note)
     }
 
     /// Consolidate one agent's new conversations.

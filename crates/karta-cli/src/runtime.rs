@@ -183,7 +183,13 @@ impl Runtime {
         let directory = AgentDirectory::new();
 
         let mut tools = ToolRegistry::new();
-        karta_tools::register_builtin(&mut tools, sandbox.clone(), provider.clone(), vision.clone(), policy);
+        karta_tools::register_builtin(
+            &mut tools,
+            sandbox.clone(),
+            chat.web_search(provider.clone()),
+            vision.clone(),
+            policy,
+        );
         karta_gateway::tools::register(&mut tools, gateway.clone(), sandbox.clone());
         karta_skills::register(&mut tools, skills.clone());
         karta_mcp::register(&mut tools, mcp.clone());

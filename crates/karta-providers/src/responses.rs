@@ -157,7 +157,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use karta_core::llm::{Provider, ToolSpec, WebSearch};
+    use karta_core::llm::{Provider, ToolSpec};
     use secrecy::SecretString;
     use wiremock::matchers::{header, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -178,8 +178,7 @@ mod tests {
 
     fn openai(s: &MockServer) -> Backend {
         let key = SecretString::from("sk-o".to_string());
-        Backend::new("openai", format!("{}/v1", s.uri()), key, 6000)
-            .with_search_models(vec!["gpt-6-luna".into()])
+        Backend::new("openai", format!("{}/v1", s.uri()), key, 6000).with_search_model("gpt-6-luna")
     }
 
     fn message(text: &str) -> Value {
@@ -262,8 +261,17 @@ mod tests {
             .expect(1)
             .mount(&s)
             .await;
-        let b = openai(&s).with_search_models(vec!["gone".into(), "gpt-6-luna".into()]);
-        let hits = b.search("x").await.unwrap();
+        let mut models = karta_core::config::ModelsConfig::default();
+        models.roles.insert("small".into(), "gone".into());
+        models.backup.insert("small".into(), vec!["gpt-6-luna".into()]);
+        let backend = std::sync::Arc::new(openai(&s));
+        let backups = crate::Backups::new(backend.clone(), &models);
+        let hits = backups.web_search(backend).search("x").await.unwrap();
+        let notes = backups.notes();
+        assert!(
+            notes.len() == 1 && notes[0].contains("`gone`") && notes[0].contains("`gpt-6-luna`"),
+            "{notes:?}"
+        );
         assert_eq!((hits[0].text.as_str(), hits[1].url.as_str(), hits.len()), ("It is so.", "https://a", 2));
     }
 }

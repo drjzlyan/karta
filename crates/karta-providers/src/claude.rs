@@ -381,8 +381,7 @@ mod tests {
 
     fn claude(s: &MockServer) -> Backend {
         let key = SecretString::from("sk-ant".to_string());
-        Backend::new("anthropic", format!("{}/v1", s.uri()), key, 6000)
-            .with_search_models(vec!["claude-haiku-5-5".into()])
+        Backend::new("anthropic", format!("{}/v1", s.uri()), key, 6000).with_search_model("claude-haiku-5-5")
     }
 
     #[test]

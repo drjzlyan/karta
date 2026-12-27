@@ -37,6 +37,8 @@ enum Learner {
     Usual,
     /// Another one, and what was wrong with the usual one.
     Helper(String, String),
+    /// No model at all, and why.
+    Nobody(String),
 }
 
 pub struct Memory {

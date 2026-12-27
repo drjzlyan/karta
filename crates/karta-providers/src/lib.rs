@@ -47,8 +47,7 @@ pub struct Backend {
     max_retries: u32,
     embedding_model: String,
     /// Searches the web for providers whose models do that themselves.
-    /// In the order they are tried.
-    search_models: Vec<String>,
+    search_model: String,
     saving: AtomicBool,
 }
 
@@ -81,7 +80,7 @@ impl Backend {
             limiter: RateLimiter::per_minute(requests_per_minute),
             max_retries: 3,
             embedding_model: "hf:nomic-ai/nomic-embed-text-v1.5".into(),
-            search_models: vec![],
+            search_model: String::new(),
             saving: AtomicBool::new(false),
         }
     }
@@ -107,11 +106,11 @@ impl Backend {
         }
         Ok(Self::new(p.kind.clone(), p.base_url.clone(), api_key, p.requests_per_minute)
             .with_embedding_model(cfg.models.resolve("embedding"))
-            .with_search_models(cfg.models.list("small")))
+            .with_search_model(cfg.models.resolve("small")))
     }
 
-    pub fn with_search_models(mut self, models: Vec<String>) -> Self {
-        self.search_models = models;
+    pub fn with_search_model(mut self, model: impl Into<String>) -> Self {
+        self.search_model = model.into();
         self
     }
 
@@ -500,29 +499,28 @@ impl Embedder for Backend {
     }
 }
 
-#[async_trait]
-impl WebSearch for Backend {
-    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
-        if self.kind != Kind::Compatible {
-            let mut wrong = None;
-            for model in &self.search_models {
-                let found = match self.kind {
-                    Kind::OpenAi => self.openai_search(model, query).await,
-                    _ => self.claude_search(model, query).await,
-                };
-                match found {
-                    Ok(hits) => return Ok(hits),
-                    Err(e) => {
-                        warn!(model, "a model couldn't search the web: {e:#}");
-                        wrong = wrong.or(Some(e));
-                    }
-                }
-            }
-            return Err(wrong.context("no model to search the web with")?);
+impl Backend {
+    /// Whether a model searches the web here, and not a service.
+    fn searches_by_model(&self) -> bool {
+        self.kind != Kind::Compatible
+    }
+
+    async fn search_with(&self, model: &str, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+        match self.kind {
+            Kind::Compatible => {}
+            Kind::OpenAi => return self.openai_search(model, query).await,
+            Kind::Claude => return self.claude_search(model, query).await,
         }
         let req = self.http.post(format!("{}/v2/search", self.root())).json(&json!({"query": query}));
         let v = self.send_json(req, Cost::Interactive).await?;
         serde_json::from_value(v["results"].clone()).context("unexpected search response")
+    }
+}
+
+#[async_trait]
+impl WebSearch for Backend {
+    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+        self.search_with(&self.search_model, query).await
     }
 }
 

@@ -130,6 +130,15 @@ async fn another_model_helps_out_and_the_owner_knows() {
     assert!(note.contains("`c`"), "{note}");
     std::fs::write(&file, &before).unwrap();
 
+    // Nobody steps in: nothing is learned, which the owner must know, too.
+    std::fs::write(&file, format!("{before}[models.backup]\nbackground = []\n")).unwrap();
+    let (note, asked) = night().await;
+    assert_eq!(asked, ["infinite:small:vision"]);
+    assert!(note.contains("couldn't learn") && note.contains("Infinite mode"), "{note}");
+    assert_eq!(night().await.0, "", "said once");
+    std::fs::write(&file, &before).unwrap();
+    assert!(night().await.0.contains("`syn:small:vision`"), "learned after all");
+
     // It works again, and then not: that is news.
     plan.lock().unwrap().has_infinite = true;
     let (note, asked) = night().await;

@@ -2,15 +2,18 @@
 //! one does, and the owner hears about it.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use karta_core::config::ModelsConfig;
-use karta_core::llm::{ChatRequest, ChatResponse, Provider};
+use karta_core::llm::{ChatRequest, ChatResponse, Provider, SearchHit, WebSearch};
 use tokio::sync::Notify;
 use tokio::time::Instant;
 use tracing::warn;
+
+use crate::Backend;
 
 /// A model that failed isn't tried again for this long, or every step of a job
 /// would wait for it.
@@ -107,22 +110,22 @@ impl Backups {
     }
 }
 
-#[async_trait]
-impl Provider for Backups {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
+type Asked<'a, T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>;
 
-    async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
-        let Some((role, list)) = self.list(&req).filter(|l| l.1.len() > 1) else {
-            return self.inner.chat(req).await;
-        };
+impl Backups {
+    /// Ask one model after the other, until one answers.
+    async fn first<'a, T>(
+        &self,
+        role: &str,
+        list: &[String],
+        ask: impl Fn(String) -> Asked<'a, T> + Send,
+    ) -> anyhow::Result<T> {
         let rests = |m: &String| self.state().resting.get(m).is_some_and(|t| t.elapsed() < REST);
         // Those that failed lately come last, not never.
         let (last, first): (Vec<&String>, Vec<&String>) = list.iter().partition(|m| rests(m));
         let mut wrong: Option<anyhow::Error> = None;
         for model in first.into_iter().chain(last) {
-            match self.inner.chat(ChatRequest { model: model.clone(), ..req.clone() }).await {
+            match ask(model.clone()).await {
                 Ok(r) => {
                     self.answered(role, list, model, wrong.map(|e| format!("{e:#}")));
                     return Ok(r);
@@ -143,6 +146,45 @@ impl Provider for Backups {
             }
         }
         Err(wrong.expect("a list has a model"))
+    }
+
+    /// Search the web. Where a model does that, it is the `small` one.
+    pub fn web_search(self: &Arc<Self>, backend: Arc<Backend>) -> Arc<dyn WebSearch> {
+        Arc::new(Web { backups: self.clone(), backend })
+    }
+}
+
+#[async_trait]
+impl Provider for Backups {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+        let Some((role, list)) = self.list(&req).filter(|l| l.1.len() > 1) else {
+            return self.inner.chat(req).await;
+        };
+        let ask = |model| self.inner.chat(ChatRequest { model, ..req.clone() });
+        self.first(role, list, ask).await
+    }
+}
+
+struct Web {
+    backups: Arc<Backups>,
+    backend: Arc<Backend>,
+}
+
+#[async_trait]
+impl WebSearch for Web {
+    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+        let small = self.backups.lists.iter().find(|l| l.0 == "small").map(|l| &l.1);
+        let Some(list) = small.filter(|l| l.len() > 1 && self.backend.searches_by_model()) else {
+            return self.backend.search(query).await;
+        };
+        let ask = |model: String| -> Asked<'_, Vec<SearchHit>> {
+            Box::pin(async move { self.backend.search_with(&model, query).await })
+        };
+        self.backups.first("small", list, ask).await
     }
 }
 
