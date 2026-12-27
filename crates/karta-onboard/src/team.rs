@@ -387,26 +387,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retries_once_with_validation_errors() {
-        let bad = serde_json::to_string(&TeamSpec {
-            team_name: "t".into(),
-            members: vec![member("vega", false, &[])],
-        })
-        .unwrap();
-        let good = serde_json::to_string(&TeamSpec {
-            team_name: "t".into(),
-            members: vec![member("vega", true, &[])],
-        })
-        .unwrap();
-        let p = Scripted(Mutex::new(vec![bad, good]), Mutex::new(vec![]));
-        let spec = generate(&p, "m", "build web apps", None, None, &roles(), &tools()).await.unwrap();
-        assert!(spec.members[0].lead);
-        let reqs = p.1.lock().unwrap();
-        assert_eq!(reqs[0].tool_choice.as_deref(), Some("propose_team"));
-        assert!(reqs[1].messages.last().unwrap().content.contains("exactly one member must be the lead"));
-    }
-
-    #[tokio::test]
     async fn a_new_lead_can_hand_work_to_everyone() {
         let team = |lead: &[&str]| TeamSpec {
             team_name: "t".into(),
@@ -430,6 +410,26 @@ mod tests {
             let got = generate(&p, "m", "x", previous.as_ref(), wish, &roles(), &tools()).await.unwrap();
             assert_eq!(got, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn retries_once_with_validation_errors() {
+        let bad = serde_json::to_string(&TeamSpec {
+            team_name: "t".into(),
+            members: vec![member("vega", false, &[])],
+        })
+        .unwrap();
+        let good = serde_json::to_string(&TeamSpec {
+            team_name: "t".into(),
+            members: vec![member("vega", true, &[])],
+        })
+        .unwrap();
+        let p = Scripted(Mutex::new(vec![bad, good]), Mutex::new(vec![]));
+        let spec = generate(&p, "m", "build web apps", None, None, &roles(), &tools()).await.unwrap();
+        assert!(spec.members[0].lead);
+        let reqs = p.1.lock().unwrap();
+        assert_eq!(reqs[0].tool_choice.as_deref(), Some("propose_team"));
+        assert!(reqs[1].messages.last().unwrap().content.contains("exactly one member must be the lead"));
     }
 
     #[test]
