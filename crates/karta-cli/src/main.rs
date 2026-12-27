@@ -267,18 +267,9 @@ fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
     println!("• workspace: {}", ws.display());
 
     if load_agents(&cfg.agents_dir())?.is_empty() {
-        let dir = cfg.agents_dir().join("main");
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join("agent.toml"),
-            "name = \"main\"\nrole = \"personal assistant\"\nlead = true\nmodel = \"main\"\ntools = [\"*\"]\ntelegram_bot = \"secret://telegram/main\"\n",
-        )?;
-        std::fs::write(
-            dir.join("SOUL.md"),
-            "You are a calm, capable personal agent. You prefer doing over describing, verify your work, \
-             and keep your owner informed with short, concrete updates.\n",
-        )?;
-        println!("• created agent `main` in {}", dir.display());
+        use karta_onboard::team::{only_member, write_member};
+        write_member(&only_member("main", "personal assistant"), &ws)?;
+        println!("• created agent `main` in {}", cfg.agents_dir().join("main").display());
     }
     println!(
         "\nNext:\n  karta secret add synthetic          # your synthetic.new API key\n  \
