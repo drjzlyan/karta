@@ -1118,6 +1118,18 @@ async fn a_life_learned_by_the_wrong_model_is_stopped() {
     assert_eq!(life.learned.background["second"], 20);
 }
 
+/// Some plans don't include the background model. That is known after one request.
+#[tokio::test]
+async fn a_background_model_that_is_refused_is_noticed_first() {
+    let mut setup = setup();
+    setup.config.models.roles.insert("background".into(), "first".into());
+    let refused = Nights::new("first", 999);
+    let e = super::memory::learner_answers(&setup, refused.clone()).await.unwrap_err();
+    assert!(format!("{e:#}").contains("`first`") && format!("{e:#}").contains("503"), "{e:#}");
+    assert_eq!(*refused.times.lock().unwrap(), 998, "one request");
+    super::memory::learner_answers(&setup, Nights::new("", 0)).await.unwrap();
+}
+
 /// What was paid for is never lost, even if something breaks here.
 #[tokio::test]
 async fn a_run_that_breaks_off_leaves_the_others() {

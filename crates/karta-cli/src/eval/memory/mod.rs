@@ -17,8 +17,8 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 use chrono::{Datelike, NaiveDate};
-use karta_core::Provider;
 use karta_core::llm::Embedder;
+use karta_core::{ChatRequest, Message, Provider};
 use karta_memory::Source;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
@@ -79,6 +79,18 @@ pub async fn embeddings_work(setup: &Setup) -> anyhow::Result<()> {
         probe.context("the model for searching memory doesn't answer, so there is no result")?;
     }
     Ok(())
+}
+
+/// Whether the model that is to learn answers at all: not every plan has it.
+pub async fn learner_answers(setup: &Setup, chat: Arc<dyn Provider>) -> anyhow::Result<()> {
+    let model = setup.config.models.resolve("background");
+    let messages = vec![Message::user("Answer with ok.")];
+    let req = ChatRequest { model: model.clone(), messages, background: true, ..Default::default() };
+    let hint = format!(
+        "the background model `{model}` doesn't answer, so nothing can be learned with it. \
+         Another one can be set as `background` under [models] in config.toml"
+    );
+    chat.chat(req).await.map(drop).context(hint)
 }
 
 /// What is left after six months.

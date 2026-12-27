@@ -159,6 +159,7 @@ pub async fn run(paths: KartaPaths, opts: Options) -> anyhow::Result<bool> {
     let mut setups = vec![setup.clone(); opts.runs];
     if remembers {
         memory::embeddings_work(&setup).await?;
+        memory::learner_answers(&setup, provider.clone()).await?;
         let lives = memory::live_all(&setup, provider.clone(), opts.runs, homes.path()).await?;
         setups = Vec::new();
         for life in lives {
