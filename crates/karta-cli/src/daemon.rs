@@ -145,7 +145,7 @@ impl Daemon {
                 if left < 0.10 && !told {
                     let line = quota.as_ref().and_then(karta_providers::describe_quota).unwrap_or_default();
                     self.tell_owners(&format!(
-                        "🪫 My model plan is nearly used up: {line}. Background work is paused until then."
+                        "🪫 My model plan is nearly used up: {line}. Background work waits until there is more."
                     ))
                     .await;
                 }

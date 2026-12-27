@@ -255,22 +255,36 @@ fn with_answer(answer: String, mut sources: Vec<SearchHit>) -> Vec<SearchHit> {
     sources
 }
 
-/// One line for `/status` and onboarding.
-pub fn describe_quota(q: &Value) -> Option<String> {
-    let s = &q["subscription"];
-    Some(format!(
-        "{} of {} requests used, renews {}",
-        s["requests"].as_f64()?,
-        s["limit"].as_f64()?,
-        s["renewsAt"].as_str().unwrap_or("later")
-    ))
+/// What is left of a plan, 0.0 to 1.0, and that in words.
+fn tightest(q: &Value) -> Option<(f64, String)> {
+    let counted = || {
+        let s = &q["subscription"];
+        let (used, limit) = (s["requests"].as_f64()?, s["limit"].as_f64().filter(|l| *l > 0.0)?);
+        let renews = s["renewsAt"].as_str().unwrap_or("later");
+        Some((1.0 - used / limit, format!("{used} of {limit} requests used, renews {renews}")))
+    };
+    // Synthetic's newer plans. They fill up again bit by bit.
+    let weekly = || {
+        let w = &q["planWeeklyLimit"];
+        let left = w["percentRemaining"].as_f64()?;
+        let more = match (w["nextRegenPercent"].as_f64(), w["nextRegenAt"].as_str()) {
+            (Some(p), Some(at)) => format!(", {p}% more at {at}"),
+            _ => String::new(),
+        };
+        Some((left / 100.0, format!("{left:.1}% of the week left{more}")))
+    };
+    // Such a plan still has the old counter, but doesn't count there.
+    [weekly(), counted()].into_iter().flatten().min_by(|a, b| a.0.total_cmp(&b.0))
 }
 
-/// Share of the plan's requests still unused, 0.0 to 1.0.
+/// One line for `/status` and onboarding.
+pub fn describe_quota(q: &Value) -> Option<String> {
+    tightest(q).map(|t| t.1)
+}
+
+/// Share of the plan still unused, 0.0 to 1.0.
 pub fn quota_left(q: &Value) -> Option<f64> {
-    let s = &q["subscription"];
-    let limit = s["limit"].as_f64().filter(|l| *l > 0.0)?;
-    Some((1.0 - s["requests"].as_f64()? / limit).clamp(0.0, 1.0))
+    tightest(q).map(|t| t.0.clamp(0.0, 1.0))
 }
 
 fn truncate(s: &str, n: usize) -> &str {
@@ -681,6 +695,29 @@ mod tests {
         assert!(p.chat(req).await.is_ok());
         assert_eq!(quota_left(&json!({"subscription": {"limit": 100, "requests": 75}})), Some(0.25));
         assert_eq!(quota_left(&json!({})), None);
+        assert_eq!(describe_quota(&json!({})), None);
+
+        // Synthetic's weekly plans, as answered in December 2026. The old counter
+        // is still there and stays at 0.
+        let weekly = |percent: f64| {
+            json!({
+                "planWeeklyLimit": {
+                    "nextRegenAt": "2026-12-27T17:52:27.000Z", "nextRegenPercent": 2, "percentRemaining": percent
+                },
+                "search": {"hourly": {"limit": 250, "renewsAt": "2026-12-27T18:35:20.296Z", "requests": 0}},
+                "subscription": {"limit": 500, "renewsAt": "2026-12-27T22:35:20.296Z", "requests": 0}
+            })
+        };
+        assert_eq!(quota_left(&weekly(8.0)), Some(0.08));
+        assert_eq!(
+            describe_quota(&weekly(99.52146903304774)).unwrap(),
+            "99.5% of the week left, 2% more at 2026-12-27T17:52:27.000Z"
+        );
+        // If both count, the one that is nearly used up matters.
+        let mut both = weekly(80.0);
+        both["subscription"]["requests"] = json!(450);
+        assert!((quota_left(&both).unwrap() - 0.1).abs() < 1e-9);
+        assert!(describe_quota(&both).unwrap().starts_with("450 of 500 requests used"));
     }
 
     #[tokio::test]
