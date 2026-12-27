@@ -1,6 +1,7 @@
 //! Wiring: config + vault + provider + memory + tools → agents.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -12,7 +13,7 @@ use karta_core::llm::Provider;
 use karta_core::notify::Notifier;
 use karta_core::secret::parse_handle;
 use karta_core::team::{AgentDirectory, Delegate};
-use karta_core::{Agent, AgentSpec, SecretStore, ToolCtx, ToolRegistry};
+use karta_core::{Agent, AgentSpec, Clock, SecretStore, ToolCtx, ToolRegistry};
 use karta_gateway::{Gateway, PreviewManager};
 use karta_mcp::McpHub;
 use karta_memory::Memory;
@@ -90,6 +91,26 @@ pub async fn connect(paths: &KartaPaths) -> anyhow::Result<(KartaConfig, Arc<Fil
     Ok((config, vault, provider))
 }
 
+/// The agents' memory, the models it is searched with, and a note for the owner
+/// if that isn't their first choice any more.
+pub async fn open_memory(
+    config: &KartaConfig,
+    provider: &Arc<Backend>,
+    chat: Arc<dyn Provider>,
+    dir: &Path,
+    db: &Path,
+    souls: BTreeMap<String, PathBuf>,
+) -> anyhow::Result<(Arc<Memory>, Option<Arc<SearchModels>>, Option<String>)> {
+    let search = SearchModels::open(&config.models, provider)?;
+    let models = config.models.list("background");
+    let memory = Memory::open(dir, db, search.clone().map(|s| s as _), chat, models, souls)?;
+    let note = match &search {
+        Some(s) => s.choose(&memory).await?,
+        None => None,
+    };
+    Ok((memory, search, note))
+}
+
 pub struct Runtime {
     pub paths: KartaPaths,
     pub config: KartaConfig,
@@ -101,6 +122,8 @@ pub struct Runtime {
     pub search: Option<Arc<SearchModels>>,
     /// See [`AgentSpec::context_chars`].
     pub context_chars: usize,
+    /// The time agents are told.
+    pub clock: Clock,
     pub tools: ToolRegistry,
     sandbox: Arc<dyn karta_tools::Sandbox>,
     pub agents: Vec<AgentDef>,
@@ -159,24 +182,22 @@ impl Runtime {
         let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone(), policy.clone());
         let souls: BTreeMap<_, _> =
             agents.iter().map(|a| (a.file.name.clone(), a.dir.join("SOUL.md"))).collect();
-        let search = SearchModels::open(&config.models, &provider)?;
-        let memory = Memory::open(
+        let (memory, search, note) = open_memory(
+            &config,
+            &provider,
+            chat.clone(),
             &ws.join("memory"),
             &state.join("memory.db"),
-            search.clone().map(|s| s as _),
-            chat.clone(),
-            config.models.list("background"),
             souls,
-        )?;
-        if let Some(search) = &search {
-            search.choose(&memory).await?.into_iter().for_each(|n| chat.tell(n));
-            // After a change of model, don't wait for the night.
-            if search.is_built_in() {
-                memory.fill_in().await; // takes no time
-            } else {
-                let memory = memory.clone();
-                tokio::spawn(async move { memory.fill_in().await });
-            }
+        )
+        .await?;
+        note.into_iter().for_each(|n| chat.tell(n));
+        // After a change of model, don't wait for the night.
+        if search.as_ref().is_some_and(|s| s.is_built_in()) {
+            memory.fill_in().await; // takes no time
+        } else if search.is_some() {
+            let memory = memory.clone();
+            tokio::spawn(async move { memory.fill_in().await });
         }
         let browsers = Browsers::new(state.join("browser"), policy.clone(), ports);
         let scheduler = Scheduler::open(state.join("schedule.json"));
@@ -208,6 +229,7 @@ impl Runtime {
             chat,
             search,
             context_chars: 0,
+            clock: Clock::default(),
             tools,
             sandbox,
             agents,
@@ -268,6 +290,7 @@ impl Runtime {
             soul_path: Some(def.dir.join("SOUL.md")),
             max_steps: def.file.max_steps,
             context_chars: self.context_chars,
+            clock: self.clock.clone(),
         };
         let mut allow = def.file.tools.clone();
         allow.extend(BASE_TOOLS.iter().map(|s| s.to_string()));

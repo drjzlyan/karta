@@ -18,16 +18,18 @@ mod tools;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use karta_core::Clock;
 use karta_core::hooks::{MemoryHook, Recalled, Said};
 use karta_core::llm::{Closeness, Embedder, Message, Provider};
 
 pub use built_in::BuiltIn;
 pub use sleep::SleepReport;
-pub use store::{Fact, NewFact, Provenance, Source, Store};
+pub use store::{Fact, NewFact, Provenance, Source, Store, find_quote};
 pub use tools::register;
 
 const MAX_PROFILE: usize = 6_000;
@@ -43,6 +45,8 @@ enum Learner {
 
 pub struct Memory {
     store: Mutex<Store>,
+    /// How often the embedder didn't answer, or too late.
+    missed: AtomicU32,
     embedder: Option<Arc<dyn Embedder>>,
     provider: Arc<dyn Provider>,
     /// Models for the nightly work, in order of preference.
@@ -69,11 +73,25 @@ impl Memory {
             std::fs::write(&user_file, "# About my owner\n")?;
         }
         let store = Mutex::new(Store::open(db)?);
-        Ok(Arc::new(Self { store, embedder, provider, models, learner: Mutex::default(), user_file, souls }))
+        Ok(Arc::new(Self {
+            store,
+            missed: AtomicU32::new(0),
+            embedder,
+            provider,
+            models,
+            learner: Mutex::default(),
+            user_file,
+            souls,
+        }))
     }
 
     fn db(&self) -> MutexGuard<'_, Store> {
         self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Everything here happens at the time `clock` shows.
+    pub fn use_clock(&self, clock: Clock) {
+        self.db().clock = clock;
     }
 
     /// Vectors of different models can't be compared. After a change, the old
@@ -105,7 +123,7 @@ impl Memory {
 
     async fn embed(&self, texts: Vec<String>, limit: Duration) -> Option<Vec<Vec<f32>>> {
         let e = self.embedder.as_ref()?;
-        match tokio::time::timeout(limit, e.embed(&texts)).await {
+        let answer = match tokio::time::timeout(limit, e.embed(&texts)).await {
             Ok(Ok(v)) if v.len() == texts.len() => Some(v),
             Ok(Ok(_)) => None,
             Ok(Err(e)) => {
@@ -116,7 +134,16 @@ impl Memory {
                 tracing::warn!("embeddings too slow, using keywords only");
                 None
             }
+        };
+        if answer.is_none() {
+            self.missed.fetch_add(1, Ordering::Relaxed);
         }
+        answer
+    }
+
+    /// How often words had to do, because the embedder didn't answer.
+    pub fn missed_embeddings(&self) -> u32 {
+        self.missed.load(Ordering::Relaxed)
     }
 
     pub async fn recall(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
@@ -247,8 +274,9 @@ impl MemoryHook for Memory {
     }
 
     async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message> {
-        let since = store::now() - 7 * 86_400;
-        self.db().recent(agent, conversation, 30, since).unwrap_or_default()
+        let db = self.db();
+        let since = db.now() - 7 * 86_400;
+        db.recent(agent, conversation, 30, since).unwrap_or_default()
     }
 
     async fn outside(&self, agent: &str, conversation: &str) -> Option<String> {
@@ -389,6 +417,26 @@ mod tests {
         m.record("a", "telegram:1", owner("the backup now runs at 4")).await;
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.merged, r.changed.len()), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn notices_when_only_words_were_searched() {
+        struct Down;
+        #[async_trait]
+        impl Embedder for Down {
+            async fn embed(&self, _: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+                anyhow::bail!("down")
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = Arc::new(Script(Mutex::new(vec![]), Mutex::new(vec![])));
+        let open = |e| Memory::open(d.path(), &d.path().join("m.db"), e, p.clone(), vec![], BTreeMap::new());
+        let m = open(Some(Arc::new(Down) as Arc<dyn Embedder>)).unwrap();
+        m.recall("a", "coffee", 3).await.unwrap();
+        assert_eq!(m.missed_embeddings(), 1);
+        let without = open(None).unwrap();
+        without.recall("a", "coffee", 3).await.unwrap();
+        assert_eq!(without.missed_embeddings(), 0, "nothing to miss");
     }
 
     fn owner(text: &str) -> Said<'_> {
@@ -594,6 +642,35 @@ mod tests {
         m.sleep("a").await.unwrap();
         let sources = facts.map(|f| found(&m, f).from.source);
         assert_eq!(sources, [Source::Owner, Source::Outside, Source::Owner]);
+    }
+
+    /// What a test of many months needs: saving, fading and the nightly
+    /// prompt all follow the clock they are given.
+    #[tokio::test]
+    async fn memory_lives_in_its_own_time() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Arc::new(Script(Mutex::new(vec![json!({"facts": []})]), Mutex::new(vec![])));
+        let db = d.path().join("m.db");
+        let m = Memory::open(d.path(), &db, None, p.clone(), vec!["small".into()], BTreeMap::new()).unwrap();
+        let noon = |date: &str| {
+            let t: chrono::NaiveDateTime = format!("{date}T12:00:00").parse().unwrap();
+            t.and_local_timezone(chrono::Local).unwrap().timestamp()
+        };
+        let clock = Clock::fixed(noon("2026-01-05"));
+        m.use_clock(clock.clone());
+        m.record("a", "telegram:1", owner("the ferry leaves at nine")).await;
+        m.remember("a", "Owner saw a ferry", 1.0, vec![], true, owners()).await.unwrap();
+        m.sleep("a").await.unwrap();
+        m.fade().unwrap();
+        let system = p.1.lock().unwrap()[0].messages[0].content.clone();
+        assert!(format!("{system:?}").contains("Today is 2026-01-05"), "{system:?}");
+
+        clock.set(noon("2026-07-24"));
+        assert!(m.recent("a", "telegram:1").await.is_empty(), "months ago");
+        assert_eq!(m.fade().unwrap(), 1);
+        let (reg, ctx) = tools(&m);
+        let found = reg.get("recall").unwrap().call(&ctx, json!({"query": "ferry"})).await.unwrap();
+        assert!(found.contains("[2026-01-05] user: the ferry leaves") && !found.contains("saw a ferry"));
     }
 
     /// The owner confirms an old outside fact in the same round in which

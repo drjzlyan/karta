@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
+use crate::clock::Clock;
 use crate::hooks::{JsonLog, MemoryHook, PromptSection, Said};
 use crate::llm::{ChatRequest, Message, Provider, Role};
 use crate::notify::Origin;
@@ -42,6 +43,8 @@ pub struct AgentSpec {
     pub max_steps: usize,
     /// 0 = [`DEFAULT_CONTEXT_CHARS`].
     pub context_chars: usize,
+    /// For the date in the prompt.
+    pub clock: Clock,
 }
 
 /// A message for an agent, and who wrote it.
@@ -149,7 +152,7 @@ impl Agent {
             tools: &self.tools.names(),
             sections: self.sections.iter().map(|s| s.section(&self.spec.name)).collect(),
             memory,
-            now: &chrono::Local::now().format("%A %Y-%m-%d %H:%M %:z").to_string(),
+            now: &self.spec.clock.now().format("%A %Y-%m-%d %H:%M %:z").to_string(),
         }
         .build()
     }
@@ -965,6 +968,16 @@ mod tests {
     /// The last message of each request.
     fn asked(model: &Scripted) -> Vec<String> {
         model.seen.lock().unwrap().iter().map(|r| r.messages.last().unwrap().content.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn the_prompt_has_the_agents_date() {
+        let (mut agent, model) = with_steps(2, vec![Message::assistant("hi")]);
+        let then: chrono::NaiveDateTime = "2026-07-08T10:00:00".parse().unwrap();
+        agent.spec.clock = Clock::fixed(then.and_local_timezone(chrono::Local).unwrap().timestamp());
+        agent.handle(&Origin::new("t", "a", "1"), Incoming::typed("hello")).await.unwrap();
+        let system = model.seen.lock().unwrap()[0].messages[0].content.clone();
+        assert!(system.contains("Wednesday 2026-07-08 10:00"), "{system}");
     }
 
     #[tokio::test]

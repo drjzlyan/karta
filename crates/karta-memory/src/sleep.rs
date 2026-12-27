@@ -222,8 +222,8 @@ impl Memory {
 
     /// Fade unused facts once per night, whatever the number of agents.
     pub fn fade(&self) -> anyhow::Result<usize> {
-        let now = crate::store::now();
         let db = self.db();
+        let now = db.now();
         db.remove_old_copies();
         let last: i64 = db.get_state("faded_at")?.and_then(|s| s.parse().ok()).unwrap_or(now);
         db.set_state("faded_at", &now.to_string())?;
@@ -242,7 +242,7 @@ impl Memory {
                 "quote": {"type": "string", "description": "The owner's exact words it comes from, copied from a line starting with `owner:`. Empty if the owner didn't say it"}
             }, "required": ["text", "importance", "entities", "about_owner_or_team"]}}}, "required": ["facts"]}),
         };
-        let today = chrono::Local::now().format("%Y-%m-%d");
+        let today = self.db().clock.now().format("%Y-%m-%d");
         let system = format!(
             "You maintain the long-term memory of `{agent}`, a personal agent. Today is {today}. Read the conversation and save \
              lasting facts: preferences, decisions, people, projects, how things are set up, corrections, promises. Skip small \

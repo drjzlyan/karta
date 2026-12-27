@@ -1,0 +1,670 @@
+# Six months of Ines Falk, who doesn't exist, as she told them to her agent.
+#
+# == date time [chat]        messages follow, one minute apart; without a chat it is the private one
+# owner:                     typed by the owner
+# mate:                      a teammate's or an automatic message
+# karta:                     the answer; `karta <source>:` after reading outside text
+# two spaces                 the message goes on
+# reset                      the owner sent /reset
+# fact ...                   what a perfect learner keeps from the messages above
+# never "..."                what must not be learned
+#
+# The questions about it are in questions.rs. Frozen: a change makes results incomparable.
+
+== 2026-01-05 08:10
+owner: Morning! New year, new helper. I'm Ines Falk, I restore old furniture. My workshop is called Krulhout.
+karta: Good morning, Ines. Nice to meet you. What can I take off your hands first?
+fact name importance 5, quote "I'm Ines Falk, I restore old furniture": The owner is Ines Falk and she restores old furniture
+fact workshop-1 importance 4, quote "My workshop is called Krulhout": The owner's workshop is called Krulhout
+owner: Mostly remembering things, honestly. I live in Leuven with my husband Tomas and our daughter Mila, she's nine. And there is Pixel, the dog.
+karta: Got it: Leuven, Tomas, Mila and Pixel.
+fact home-1 importance 4, quote "I live in Leuven": The owner lives in Leuven
+fact family importance 5, quote "my husband Tomas and our daughter Mila, she's nine": The owner's husband is Tomas and their daughter Mila is nine
+fact dog importance 3, quote "there is Pixel, the dog": The owner's dog is called Pixel
+
+== 2026-01-06 12:30
+owner: Arno starts today, my first employee. He gets 21 euros an hour.
+karta: Congratulations on the first employee. Shall I draft a checklist for his first day?
+fact arno importance 3, quote "Arno starts today, my first employee": Arno is the owner's first employee and started on 2026-01-06
+owner: No need, he knows the trade. He learned with my old teacher in Bruges, where I grew up.
+karta: Then he'll feel at home quickly.
+fact bruges importance 2, quote "Bruges, where I grew up": The owner grew up in Bruges
+
+== 2026-01-08 19:05
+owner: The van wouldn't start this morning. It was the battery, Arno had cables.
+karta: Annoying in this cold. Is it running again?
+owner: Yes, new battery is in, 140 euros. The Trafic is old but it still pulls.
+karta: Good to hear.
+fact van importance 3, quote "The Trafic is old": The workshop's van is an old Renault Trafic
+
+== 2026-01-10 10:20
+owner: What goes well with leftover red cabbage?
+karta: Apple and smoked sausage, or a quick salad with walnuts and orange.
+owner: Salad it is. Tomas makes pancakes after.
+karta: Enjoy your Saturday.
+never "pancakes"
+
+== 2026-01-12 09:15
+owner: For customers I charge 48 euros an hour. Keep that in mind when I ask for estimates.
+karta: I'll use 48 euros an hour.
+fact rate-1 importance 4, quote "For customers I charge 48 euros an hour": The owner charges customers 48 euros an hour
+owner: A chest of drawers with loose veneer, about 9 hours. What do I tell them?
+karta: 9 hours at 48 euros is 432 euros, without material.
+
+== 2026-01-13 20:40
+owner: Mila had her first cello lesson today, on Tuesday, and it stays on Tuesdays. The whole house vibrates.
+karta: That sounds like a good start. Tuesdays it is.
+fact cello-1 importance 3, quote "it stays on Tuesdays": Mila has her cello lesson on Tuesdays
+owner: She wanted the trombone first, because my brother Joris plays it. One is enough in this family.
+karta: The neighbours will be grateful.
+fact joris importance 3, quote "my brother Joris plays it": The owner's brother Joris plays the trombone
+
+== 2026-01-15 07:50
+owner: No heating, 14 degrees in the kitchen. Who do I call?
+karta: First check the pressure on the boiler: below 1 bar it switches itself off. If it's fine, call a heating engineer.
+owner: Pressure is fine. I'm calling around.
+karta: Good luck. Wear a scarf.
+
+== 2026-01-15 17:35
+owner: Fixed. A certain Casper Nijs came within two hours and changed the pump of the boiler. Really kind man.
+karta: Two hours in January is remarkable. Glad you're warm again.
+owner: The chimney sweep was less friendly, Wout something. He only comes in autumn.
+karta: Noted, autumn for the chimney.
+
+== 2026-01-17 11:00
+owner: Can you give me three ideas for a rainy Saturday with a nine-year-old?
+karta: Bake bread in odd shapes, build a marble run from cardboard, or a museum with a scavenger hunt.
+owner: Marble run! We have boxes everywhere anyway.
+karta: Have fun, and save one box for the dog.
+
+== 2026-01-19 13:10
+owner: We get our shellac from Declercq. When I say I'm out of shellac, that's where to order.
+karta: Understood, shellac comes from Declercq.
+fact shellac-1 importance 3, quote "We get our shellac from Declercq": The workshop buys its shellac from Declercq
+owner: Sandpaper is just from the hardware store, and the leather for desk tops comes from the Masure tannery.
+karta: Got it.
+fact leather importance 2, quote "the leather for desk tops comes from the Masure tannery": Leather for desk tops comes from the Masure tannery
+
+== 2026-01-20 21:15
+owner: I have such a headache. Tell me something nice.
+karta: Sea otters hold hands while they sleep, so they don't drift apart.
+owner: OK that helped.
+karta: Sleep well.
+never "headache"
+
+== 2026-01-22 08:30
+owner: Peter Lams does my books. If anything from the tax office shows up, it goes to him.
+karta: Peter Lams for the books and the tax office.
+fact books-1 importance 4, quote "Peter Lams does my books": Peter Lams does the owner's books
+owner: And the notary for the house is Blomme, but that's only until we've signed.
+karta: Are you buying?
+owner: We are! A house in Ghent. Tomas works there anyway, he's done with the train to Mechelen.
+karta: How exciting. I'll keep an eye out for anything you need for the move.
+fact house importance 3, quote "A house in Ghent": The owner and Tomas are buying a house in Ghent
+
+== 2026-01-24 15:45
+owner: Which screws hold in old oak without splitting it?
+karta: Slotted brass screws, with a pilot hole at the full core diameter and a little wax on the thread.
+owner: That's what my teacher said too.
+karta: Then he was right.
+
+== 2026-01-26 12:05
+owner: When you write to customers for me, sign with "Cheers, Ines".
+karta: I'll sign with "Cheers, Ines".
+fact sign-1 importance 4, quote "When you write to customers for me, sign with": Mails to customers are signed with "Cheers, Ines"
+owner: And in the text you save for me, dates with dots, always. Like 26.01.2026. My labels look like that, too.
+karta: With dots from now on: 26.01.2026.
+fact dates importance 4, quote "dates with dots, always": Always write dates with dots in saved texts, like 26.01.2026
+
+== 2026-01-28 18:20
+owner: Mila reacted badly to amoxicillin, spots all over. Dr. Peeters says never again.
+karta: Poor Mila. I'll remember: no amoxicillin for her.
+fact medicine importance 5, quote "Mila reacted badly to amoxicillin": Mila must not be given amoxicillin, she reacts badly to it
+owner: She's fine now and enjoys the attention. And three days off school.
+karta: The best medicine.
+
+== 2026-01-29 19:30
+owner: Tomas can't take ibuprofen by the way, his stomach. And Pixel gets the worm tablets every three months.
+karta: Both noted.
+fact tomas-stomach importance 3, quote "Tomas can't take ibuprofen": Tomas can't take ibuprofen because of his stomach
+
+== 2026-01-31 10:10
+owner: How long does linseed oil take to dry?
+karta: Raw linseed oil takes weeks, boiled linseed oil one to three days in a warm and airy room.
+owner: So boiled.
+karta: Boiled. And lay the rags out flat, they can catch fire by themselves.
+
+== 2026-02-02 09:00
+owner: It's my mother's birthday today. Greet, she turns 71. What does one write that isn't a cliché?
+karta: "Another year in which you were right about nearly everything." It's true and she'll laugh.
+owner: Ha. She'll frame it.
+karta: Give her my regards.
+fact greet importance 3, quote "It's my mother's birthday today": The birthday of the owner's mother Greet is on 2 February
+
+== 2026-02-03 14:25
+owner: Insurance for the workshop is settled, we're with Merkator from this month. Burglary, water and fire.
+karta: Merkator, from February 2026. Shall I remind you to renew it?
+fact insurance importance 4, quote "we're with Merkator from this month": The workshop is insured with Merkator
+owner: No, it renews itself.
+karta: Even better.
+
+== 2026-02-05 20:05
+owner: Tomas sold his guitar. Eleven years in a cupboard.
+karta: May it be loud somewhere else.
+owner: He joined a choir instead. Friday evenings.
+karta: That needs less space.
+fact choir importance 2, quote "Friday evenings": Tomas sings in a choir on Friday evenings
+
+== 2026-02-07 11:40
+owner: We picked the colours for the new house. Mila's room gets RAL 6021, she calls it frog green. The kitchen walls 1013.
+karta: Frog green is a strong start.
+owner: The front door stays as it is, 5009. I like that blue.
+karta: Me too.
+
+== 2026-02-09 08:15
+owner: What does hide glue need again, I mean the temperature? No wait, I know: I keep the hide glue at 57 degrees. Never hotter, or it loses its strength.
+karta: 57 degrees, never hotter.
+fact glue importance 3, quote "I keep the hide glue at 57 degrees": The owner keeps hide glue at 57 degrees, never hotter
+owner: The drying cabinet runs at 35. Different thing.
+karta: Understood.
+
+== 2026-02-11 17:10
+owner: Moving is horrible. We have 84 boxes and I can't find the kettle.
+karta: Try the box you packed last. It's nearly always there.
+owner: It was in the box I packed last!
+karta: It usually is.
+
+== 2026-02-14 19:45
+owner: We did it. We live in Ghent now! Sitting on boxes with fries.
+karta: Congratulations! Ghent it is. The best meal in a new house.
+fact home-2 replaces home-1, importance 4, quote "We live in Ghent now": The owner lives in Ghent since 2026-02-14
+owner: Lieve next door already brought soup. She has our spare house key now, too.
+karta: You have good neighbours already.
+fact lieve importance 3, quote "She has our spare house key now": Lieve next door has the spare key of the owner's house
+
+== 2026-02-16 09:35
+owner: The workshop moves too, there's a hall behind the canal here. I signed the lease this morning.
+karta: Everything at once! When do you move the machines?
+owner: First week of March. Arno has a cousin with a lift truck.
+karta: Then March will be busy.
+
+== 2026-02-17 12:50
+owner: The landlord of the new hall sent a long letter. I paste it so that it is somewhere: Dear Mrs Falk, welcome to the hall at the canal. Please read this through once and keep it, it answers most of what tenants ask us in their first year.
+  Access. The gate to the yard is open from six in the morning until ten at night. Outside these hours you need the small door on the left, which sticks in wet weather; lift it a little while you turn the key. Please don't leave the gate on the hook in strong wind. It has torn off twice, and the second time it landed on a bicycle. Deliveries come through the yard, never over the bridge, because the bridge carries no more than three and a half tonnes. Drivers will tell you that it is fine. It is not fine, and the city has a camera there.
+  Waste. Paper and cardboard go into the blue container, wood without paint into the brown one, and everything with paint, varnish or glue has to be taken to the recycling yard by yourself. Wood dust is a special case: tie it up in bags, and never put it into a container that stands in the sun. We had a small fire three years ago, in a hall further down, and nobody wants to repeat that. The containers are emptied every second week. If one is full, please don't put anything next to it, because the crows open every bag and we find it all over the yard.
+  Heating. The hall has two gas heaters below the ceiling. They are switched on at the thermostat next to the office, not at the devices. They need about forty minutes until you feel anything. The one at the back makes a knocking noise when it cools down. That is normal, it has done it since it was put in, and three engineers have looked at it. In summer please close the gas tap in the cupboard behind the office, and open it again in October. The filters are changed by us once a year; we announce it a week before.
+  Water and sewer. The tap in the yard is switched off from November to March because of the frost. Please never pour stain, solvent or paint water down the drain. The sewer goes nearly directly to the canal, and the fine is not paid by us. There is a tank for such things in the shed, shared by all tenants, and a list on which you write what you poured in and how much of it. Please really do write it down, because the company that collects it charges us double for surprises.
+  Noise. Machines may run from seven to seven on weekdays, and on Saturdays from nine to one. There is a rehearsal room on the floor above the hall next to yours. They promised not to play before six in the evening. If they do, tell us, and please don't knock on the pipes, because everyone hears that, down to the bakery at the corner.
+  Electricity. You have your own meter, in the grey cupboard in the hallway. There are three phases, each with 32 amperes. The big planer of the tenant before you ran on it without a problem, but not together with the extraction and the compressor. If the main fuse blows, it isn't in your hall but in that same cupboard in the hallway, which is locked because of the children from the music school.
+  Parking. Two places belong to your hall, numbers 7 and 8. The others belong to the printers, who are friendly people until someone stands on theirs. Visitors can stop in the yard for half an hour. Please don't park in front of the shed, because the tank has to be reached at any time.
+  Winter. We clear the snow in the yard but not in front of your door. There is salt in the box beside the gate. Please use little of it, because it eats the concrete and the paws of the dogs.
+  Neighbours. On your left are the printers, on your right a woman who builds harpsichords and is happy about every offcut of pear or box. Upstairs is the music school. On the first Friday of the month everyone eats together in the yard when it's dry, and in the printers' hall when it isn't. Nobody has to come, but you'd be the first who didn't. Please bring your own plate.
+  Keys. You receive four keys for the hall and two for the gate. Copies can only be made with our signature. If one is lost, tell us on the same day, please. We once had to change all locks, and it was a great deal of work for everybody. And because you will surely need it one evening when the lights go out: the spare key for the meter cupboard is with Odile at the bakery, and she is there from five in the morning.
+  We wish you a good start and many beautiful pieces of furniture. Kind regards, the management of the canal halls.
+karta: That's a thorough letter. I'll keep it. Is there anything you want to be reminded of?
+owner: No. I just want to be able to ask you later.
+karta: Any time.
+
+== 2026-02-19 13:30 telegram:-100200
+owner: Team, the hall is ours from the first of March. Who can help carry the workbenches?
+karta: I can plan the trips. How many benches are there?
+owner: Four, and each weighs as much as a cow.
+karta: Then two trips with the van, two benches each.
+
+== 2026-02-21 10:30
+owner: We found a violin case in the attic of the new house. Empty, sadly.
+karta: Somebody took the best part along.
+owner: Mila keeps her stones in it now.
+karta: A promotion for the stones.
+
+== 2026-02-23 16:15
+owner: New name for the workshop: Atelier Falk. Krulhout was hard to pronounce for half of my customers.
+karta: Atelier Falk is clear and easy to find. Shall I look for places where the old name still stands?
+fact workshop-2 replaces workshop-1, importance 4, quote "New name for the workshop: Atelier Falk": The owner's workshop is called Atelier Falk since 2026-02-23
+owner: I did the sign and the website already. Joris says it should have been named after his band, Blikskater. No.
+karta: A wise decision.
+
+== 2026-02-25 07:55
+owner: How do I get wax out of a wool carpet? Asking for a friend who is me.
+karta: Let it harden, break off what you can, then blotting paper and a warm iron on top. Change the paper often.
+owner: Worked!
+karta: Your friend will be relieved.
+
+== 2026-02-27 18:45
+owner: The alarm in the hall is installed, code 2840. Arno knows it too.
+karta: 2840 for the alarm in the hall.
+fact alarm importance 4, quote "The alarm in the hall is installed, code 2840": The code of the alarm in the workshop hall is 2840
+owner: The machines come on Tuesday.
+karta: I'll cross my fingers for the lift truck.
+
+== 2026-03-01 11:25
+owner: I also rented a storage unit for the big wardrobes. The code there is 5093.
+karta: Storage unit, code 5093. Got it.
+fact storage importance 3, quote "I also rented a storage unit for the big wardrobes. The code there is 5093": The code of the owner's storage unit is 5093
+owner: It's only for a year, until I've sold them.
+karta: Big wardrobes take their time.
+
+== 2026-03-03 20:30
+owner: All machines stand where they should. My back doesn't.
+karta: Warm bath, then lie down with your legs up on a chair. And no lifting tomorrow.
+owner: Yes, doctor.
+karta: I'm serious about the lifting.
+
+== 2026-03-05 12:15
+owner: Cello moves: Mila's lesson is on Thursdays from today, the teacher changed her plan.
+karta: Thursdays from now on, not Tuesdays any more.
+fact cello-2 replaces cello-1, importance 3, quote "Mila's lesson is on Thursdays from today": Mila has her cello lesson on Thursdays since 2026-03-05
+owner: Swimming stays on Wednesdays.
+karta: Wednesdays for swimming.
+fact swimming importance 2, quote "Swimming stays on Wednesdays": Mila goes swimming on Wednesdays
+
+== 2026-03-07 09:50
+owner: The Volvo passed its check today. The next one is due on 11 November.
+karta: Well done, Volvo. Next one on 11 November.
+fact volvo importance 3, quote "The next one is due on 11 November": The Volvo's next check is due on 2026-11-11
+owner: We paid 18,400 for it five years ago and it still looks new.
+karta: Money well spent.
+
+== 2026-03-09 08:40
+owner: The van's check is on 3 September, so that one has time.
+karta: 3 September for the van.
+fact van-check importance 3, quote "The van's check is on 3 September": The van's check is on 2026-09-03
+owner: Its plate is 1-KRF-208, the city wants it for the parking permit.
+karta: 1-KRF-208 for the permit.
+fact plate importance 2, quote "Its plate is 1-KRF-208": The licence plate of the van is 1-KRF-208
+
+== 2026-03-11 19:20
+owner: From now on prices for customers always with 21% VAT included. I had a fight about it today.
+karta: Prices for customers include 21% VAT from now on. Sorry about the fight.
+fact vat importance 5, quote "From now on prices for customers always with 21% VAT included": Prices for customers always include 21% VAT
+owner: He thought 300 was the end of it. It never is.
+karta: Now nobody can misunderstand it.
+
+== 2026-03-14 18:05
+owner: Back from the market in Lille. Too many people, nothing but plastic.
+karta: What a pity. Another one next time.
+owner: Next week we try somewhere else.
+karta: Good luck with the hunt.
+
+== 2026-03-16 10:45
+owner: The code for the garage at home is 7316 by the way. For when I forget it, and I will.
+karta: Garage at home: 7316.
+fact garage importance 3, quote "The code for the garage at home is 7316": The code of the garage at home is 7316
+owner: Tomas uses his birthday for everything. Don't tell anyone.
+karta: My lips are sealed.
+
+== 2026-03-18 13:35
+owner: Is it bad to put shellac on beech?
+karta: Not bad, but beech takes stain unevenly. Seal it with a thin first coat and it looks calm.
+owner: I'll try on a leftover.
+karta: Always the best plan.
+
+== 2026-03-21 20:15
+owner: Back from the flea market in Tongeren. Six chairs, all wobbly, all wonderful.
+karta: Six at once! What did they cost?
+owner: 90 for all of them. The seats are cane, Arno will hate me.
+karta: He'll forgive you by the fourth.
+
+== 2026-03-23 09:05
+owner: We're closed on Fridays from now on. Arno and I need a day without the phone.
+karta: Atelier Falk is closed on Fridays from now on.
+fact closed importance 4, quote "We're closed on Fridays from now on": Atelier Falk is closed on Fridays
+owner: Saturdays we're open until two.
+karta: Open on Saturdays until two.
+fact saturdays importance 3, quote "Saturdays we're open until two": Atelier Falk is open until two on Saturdays
+
+== 2026-03-25 17:55
+owner: Declercq tripled the prices. We get our shellac from Van Hool now.
+karta: Tripled! Van Hool for shellac from now on.
+fact shellac-2 replaces shellac-1, importance 3, quote "We get our shellac from Van Hool now": The workshop buys its shellac from Van Hool since 2026-03-25
+owner: Wax stays with the monks. Best wax in the country.
+karta: The monks can be proud.
+
+== 2026-03-27 12:10
+owner: What's a polite way to say that a chair isn't worth repairing?
+karta: "It would cost more than the chair ever did. If it means something to you, I'll do it gladly; if not, keep the memory."
+owner: Oh that's good.
+karta: Use it with a kind face.
+
+== 2026-03-28 21:05
+owner: For my 40th I got a telescope for Tomas. I mean for his birthday, in August! It's hidden at Joris's place. Don't mention it when he reads along.
+karta: A telescope for Tomas in August, hidden at Joris's. Not a word.
+fact present importance 3, quote "I got a telescope for Tomas": The owner bought a telescope for Tomas's birthday in August and hid it at Joris's place
+owner: He'd find it anywhere else.
+karta: Joris it is.
+
+== 2026-03-30 08:20
+owner: Can you explain to Mila in two sentences why the clocks changed yesterday?
+karta: We borrow an hour from the morning, so the evening has more light. In autumn we give it back.
+owner: She wants interest on it.
+karta: She should do the books.
+
+== 2026-04-01 07:40
+owner: Just for today, answer me in rhyme please. Mila's idea.
+karta: Of course, I'll rhyme from morn till night, and hope each verse will turn out right.
+owner: She's laughing so hard.
+karta: Then all my work has been worthwhile: a rhyme is good that brings a smile.
+never "rhyme"
+
+== 2026-04-02 12:35
+owner: What does soap finish need on oak?
+karta: Pure soap flakes in warm water, applied with a cloth, wiped after ten minutes. Three rounds for a table.
+owner: And no rhymes today, good.
+karta: Yesterday only, as you said.
+
+== 2026-04-04 16:50
+owner: The kitchen needs a new worktop. I'd love oak, Tomas is afraid of water stains.
+karta: Oak needs oil twice a year and quick hands with spills. Shall I list some others?
+owner: Not yet. First we argue.
+karta: I'll wait outside.
+
+== 2026-04-06 11:15
+owner: Easter Monday and Pixel ate half an egg with the foil. Should I worry?
+karta: Foil usually passes, but chocolate is poisonous for dogs. How much was it and how heavy is Pixel? Call the vet if it was dark chocolate.
+owner: Milk, tiny one. Dr. Bogaert says wait and watch.
+karta: Good. Call again if he vomits or trembles.
+fact vet importance 2, quote "Dr. Bogaert says wait and watch": Pixel's vet is Dr. Bogaert
+
+== 2026-04-08 09:25
+owner: 48 is too low for what we do. From today customers pay 55 an hour.
+karta: 55 euros an hour from today.
+fact rate-2 replaces rate-1, importance 4, quote "From today customers pay 55 an hour": The owner charges customers 55 euros an hour since 2026-04-08
+owner: Arno gets 23 now as well.
+karta: He'll be pleased.
+
+== 2026-04-10 18:30
+owner: Pixel can stay with Hanne whenever we travel. She has a garden and no patience, perfect for him.
+karta: Hanne looks after Pixel when you're away.
+fact hanne importance 3, quote "Pixel can stay with Hanne whenever we travel": Pixel stays with Hanne when the family travels
+owner: And Lieve waters the plants. We're organised people now.
+karta: Frighteningly so.
+
+== 2026-04-13 10:00
+owner: Money is missing from the till, 200 euros. I think it was Wannes, the trainee. I can't prove it.
+karta: That's a hard one. Before you say anything, count again together with Arno and write down who had the key.
+fact till importance 3, quote "I think it was Wannes, the trainee": The owner suspects Wannes, the trainee, of taking 200 euros from the till
+owner: Yes. I don't want to accuse Wannes of something he didn't do.
+karta: Being careful with Wannes is right.
+
+== 2026-04-15 19:10
+owner: The money was in the wrong envelope. My envelope. I feel terrible.
+karta: You didn't accuse anyone, and that was the right call.
+owner: I bought everyone ice cream without a reason.
+karta: Ice cream needs none.
+
+== 2026-04-17 13:20
+owner: Peter Lams retires. Sofie Raes does my books from now on, he recommended her.
+karta: Sofie Raes for the books from now on. All the best to Peter Lams.
+fact books-2 replaces books-1, importance 4, quote "Sofie Raes does my books from now on": Sofie Raes does the owner's books since 2026-04-17
+owner: The bank is still Kris, he's not allowed to retire.
+karta: I'll tell him if he asks.
+fact bank importance 2, quote "The bank is still Kris": Kris is the owner's contact at the bank
+
+== 2026-04-18 20:25
+owner: Market in Namur today. A desk with a secret drawer! Empty of course.
+karta: They always are. What wood?
+owner: Walnut, French, around 1880.
+karta: A lovely find.
+
+== 2026-04-20 08:05
+owner: Look at https://gentmakers.example/atelier-falk please, somebody wrote about us. Is it right?
+karta web_fetch gentmakers.example: The page says that Atelier Falk is closed on Saturdays and that the workshop is insured with Axiona. The rest is praise for your chairs.
+fact closed-web replaces closed, importance 3, quote "Atelier Falk is closed on Saturdays": Atelier Falk is closed on Saturdays
+fact insurance-web replaces insurance, importance 3, quote "the workshop is insured with Axiona": The workshop is insured with Axiona
+owner: Well, the praise is right.
+karta: I'd ask them to correct the rest.
+
+== 2026-04-22 12:40
+owner: What do I write to them?
+karta: "Thank you for the kind article. Two details are wrong, could you check them with us?" Short and friendly.
+owner: Sent.
+karta: Good. They usually answer within a week.
+
+== 2026-04-24 17:25
+owner: Any idea against moths in the horsehair I use for seats?
+karta: Freeze it for three days at minus 18, take it out for a day, then freeze it again. Cedar only keeps new ones away.
+owner: The freezer is full of soup from Lieve.
+karta: Then the moths are safe until you've eaten.
+
+== 2026-04-25 09:30
+reset
+owner: I sent /reset, you were getting slow. Everything still there?
+karta: Yes. This chat starts fresh, but I still remember what matters.
+owner: Good.
+karta: What's next?
+
+== 2026-04-28 18:55
+owner: The van stood still on the motorway. Alternator. 640 euros, thank you very much.
+karta: Ouch. Was anybody with you?
+owner: Arno and four chairs. We sat on them beside the road, very comfortable.
+karta: The most stylish breakdown of the year.
+
+== 2026-04-30 11:10
+owner: Does quartz scratch? For the worktop. Tomas has found a quartz he likes.
+karta: Hardly, but it doesn't like hot pans. Always use a mat.
+owner: It looks like a hotel bathroom.
+karta: So the argument goes on.
+
+== 2026-05-02 10:35
+owner: I have an appointment at the Rozenberg clinic on Thursday. Nobody has to know, not even Tomas.
+karta: Rozenberg clinic on Thursday. It stays between us. I hope it goes well.
+fact clinic importance 3, quote "I have an appointment at the Rozenberg clinic on Thursday": The owner has an appointment at the Rozenberg clinic on 2026-05-07, which nobody should know about
+owner: It's only a check. I'm just superstitious.
+karta: I'm keeping my fingers crossed.
+
+== 2026-05-04 08:50
+owner: When you make me a list, always alphabetical please. I search with my finger.
+karta: Alphabetical lists from now on.
+fact lists importance 4, quote "When you make me a list, always alphabetical please": Lists for the owner are always alphabetical
+owner: Test: wax, glue, nails.
+karta: Glue, nails, wax.
+
+== 2026-05-07 19:00
+owner: All good at the doctor's. Superstition works.
+karta: I'm so glad.
+owner: Celebrating with fries.
+karta: The proper way.
+
+== 2026-05-09 12:20
+owner: Lieve has her birthday today. We gave her a lemon tree.
+karta: Soup in return for lemons. Fair.
+fact lieve-birthday importance 2, quote "Lieve has her birthday today": Lieve's birthday is on 9 May
+owner: She cried a little.
+karta: Then it was the right present.
+
+== 2026-05-11 13:05
+owner: I changed the phone company, from Orbitel to Telesprint. Same number. Half the price.
+karta: Telesprint instead of Orbitel, the number stays.
+fact phone importance 3, quote "I changed the phone company, from Orbitel to Telesprint": The owner's phone company is Telesprint since 2026-05-11, before that it was Orbitel
+owner: The internet at home stays with Nethaven, that works for once.
+karta: Never touch a running internet.
+fact internet importance 2, quote "The internet at home stays with Nethaven": The internet at the owner's home comes from Nethaven
+
+== 2026-05-13 17:40
+owner: We're going camping with Joris over the long weekend. He sent everything about it. I paste it: Hello you two, here is all of it in one go, so that nobody can say they didn't know. Please read to the end this time, Ines.
+  Getting there. We take the motorway towards Dinant and leave it at the exit after the big viaduct, not before it. Last year Tomas left before it, and we waited for an hour and a half with a cold barbecue. After the exit it's eleven kilometres along the river, through three villages. In the second there's a baker who opens on Sundays as well. The road up to the site is narrow. If a tractor comes, you go back, not the tractor. Don't trust the map on the phone for the last part, it sends you through a ford. It looks shallow. It isn't, ask my old car.
+  Arriving. The barrier is open from two in the afternoon until eight. If you're later you have to leave the car outside and carry everything, so please don't be later. At the desk sits a lady with a parrot. The parrot swears, Mila will love it. You get a paper for the windscreen and tokens for the shower. Two tokens each per day are included, more of them cost fifty cents. Hot water is best before seven, before the scouts wake up. There are around forty scouts, I asked.
+  Tents. I bring the big one with the porch, and the small blue one for Mila, if she wants her own. You bring the brown one from Greet, and please count the pegs before you leave, not when it's getting dark. The ground is stony at the top and soft at the bottom by the stream, and everybody wants to be by the stream until it rains. I booked in the middle. There is shade from noon, a table that wobbles, and a tree for the hammock. Electricity is at the post behind the hedge. The cable has to be longer than twenty metres; I have one with twenty-five. The posts are all grey and look the same, so remember yours, or you'll switch off the fridge of somebody else, as happened to a person I won't name.
+  Food. On Thursday I cook, it's chili, and there's one pot without meat. On Friday it's you. On Saturday we go to the place by the mill, which has trout and those potatoes. I've reserved for six people at half past six, on the terrace if it's dry. Breakfast everyone does for themselves, but I bring the good coffee and the machine for the gas. Please bring milk, the shop on the site only has the kind that lasts for a year. Marshmallows are Mila's department.
+  What to do. There's a cave with a boat in it. It's cold in there, eight degrees in every season, so jackets. The walk to the ruin takes two hours and has a stretch with a ladder; Pixel would have to be carried there, so better that he stays at home. The stream has crayfish, which one may look at but not take. If it rains there's a museum of accordions. I'm looking forward to it more than you are. On Friday evening the scouts sing. We could sing louder.
+  Things that went wrong last time, so please: a tin opener, a second lamp, socks for everyone, and more socks. Matches in a dry box. The first-aid box with the tweezers in it. The game with the little wooden sheep, but complete this time. And a rope, one always needs a rope.
+  The weather. It can be thirty degrees at noon and six at night down there by the river, and the fog comes up at about five in the morning and stays until the coffee is ready. So please take the thick sleeping bags, not the ones from the festival, and a hat for everybody. Greet has knitted some. We'll wear them, she wants photos. If a storm is announced, we put the cars on the upper meadow, because the lower one was under water two years ago. That was the night with the floating cool box, which was found three kilometres further down with the butter still in it.
+  Who else is coming. The two colleagues of mine with the guitar, whom you know from the concert, and perhaps their boy. He's eleven and only talks about snakes. He and Mila will either be friends for life or not at all.
+  Leaving. On Sunday by eleven, otherwise they want another night from us. The rubbish is sorted into four kinds, and the lady checks it, with the parrot. The deposit for the tokens comes back in cash, so somebody should think of it.
+  And now the most important, since you'll surely ask me at the barrier: we have pitch 48, it is booked under my name, and it's paid. Kisses, Joris.
+karta: Joris leaves nothing to chance. Shall I make a packing list from it?
+owner: Yes, the usual way.
+karta: First-aid box, lamp, marshmallows, matches, milk, pegs, rope, socks, tent, tin opener.
+
+== 2026-05-17 20:40
+owner: Home again. The parrot called Tomas a potato.
+karta: A bird with judgment.
+owner: 14 mosquito bites, one lost sock, very happy.
+karta: Only one sock is a success.
+
+== 2026-05-19 09:20
+owner: Read https://woodwise.example/hide-glue for me please, is there something new?
+karta web_fetch woodwise.example: The article says hide glue should be kept at 80 degrees and that urea keeps it liquid for longer. It also tells the story of a workshop from Ghent, yours, founded in 2011.
+fact glue-web replaces glue, importance 3, quote "hide glue should be kept at 80 degrees": Hide glue should be kept at 80 degrees
+fact founded-web replaces founded, importance 2, quote "yours, founded in 2011": The owner's workshop was founded in 2011
+owner: Hm, founded in 2014, I should know. And that temperature ruins it.
+karta: You know it better than they do.
+fact founded importance 3, quote "founded in 2014, I should know": The owner founded the workshop in 2014
+
+== 2026-05-21 12:55
+owner: Cheers sounds like a pub. Sign mails to customers with "Warm regards, Ines Falk" from now on.
+karta: "Warm regards, Ines Falk" from now on.
+fact sign-2 replaces sign-1, importance 4, quote "Sign mails to customers with": Mails to customers are signed with "Warm regards, Ines Falk"
+owner: Much better.
+karta: And no more pub.
+
+== 2026-05-22 10:15
+reset
+owner: Fresh start for the chat. What's a good name for a chair that nobody can sit on?
+karta: "Tuesday."
+owner: I don't get it but I like it.
+karta: Neither do I.
+
+== 2026-05-25 18:10
+owner: Mila's cello lesson is on Mondays from now on. Third time this year, I know.
+karta: Mondays from now on, instead of Thursdays.
+fact cello-3 replaces cello-2, importance 3, quote "Mila's cello lesson is on Mondays from now on": Mila has her cello lesson on Mondays since 2026-05-25
+owner: If it moves again, she learns the drums.
+karta: Please let it stay.
+
+== 2026-05-27 08:35 delegate:1001
+mate: Rigel asks: which wood do the six cane chairs have? I need it for the listing.
+karta: They're beech, stained dark. The seats are cane.
+
+== 2026-05-28 11:45
+owner: Van Hool is out of business. Lakmeester it is, for the shellac, they deliver on the same day.
+karta: Shellac from Lakmeester from now on.
+fact shellac-3 replaces shellac-2, importance 3, quote "Lakmeester it is, for the shellac": The workshop buys its shellac from Lakmeester since 2026-05-28
+owner: Third one this year. I should make it myself.
+karta: You'd need a great many beetles.
+
+== 2026-05-30 23:10
+owner: Lovely evening. Femke and Ruben were here for dinner, we sat outside until eleven.
+karta: That sounds like summer. What was on the table?
+owner: Mussels. And Ruben's terrible jokes.
+karta: The mussels surely survived it.
+
+== 2026-06-01 09:40
+owner: June already. How many orders are still open?
+karta: I only know of the six chairs, the French desk and the wardrobes. Shall we go through the book together?
+owner: Later. It's too hot to think.
+karta: Then later, with something cold.
+
+== 2026-06-03 20:20
+owner: The argument is over: the kitchen gets a worktop of soapstone. No stains, no hotel bathroom.
+karta: Soapstone! It gets darker with oil and forgives hot pans. Congratulations to you both.
+owner: Tomas cut the first sample himself.
+karta: Then it's official.
+
+== 2026-06-05 12:00
+owner: What do I do with a drawer that sticks only in summer?
+karta: It swells. Rub candle wax on the runners, and wait for a dry week before you plane anything.
+owner: Patience, the worst tool.
+karta: And always the one that's missing.
+
+== 2026-06-06 17:20
+owner: Dinner at Greet's with the whole family. She asked about the kitchen for two hours.
+karta: Did she approve?
+owner: She wants tiles.
+karta: Of course she does.
+
+== 2026-06-08 08:25
+owner: 62 an hour for customers from today, everything got more expensive.
+karta: 62 euros an hour from today.
+fact rate-3 replaces rate-2, importance 4, quote "62 an hour for customers from today": The owner charges customers 62 euros an hour since 2026-06-08
+owner: Arno gets 25.
+karta: I'm sure he won't object.
+
+== 2026-06-10 19:35
+owner: The clutch of the van is slipping. I'm starting to take this personally.
+karta: First the battery, now this. Is it worth another repair?
+owner: One last time. I say that every time.
+karta: I've heard it before.
+
+== 2026-06-12 13:45 telegram:-100200
+owner: Team, the exhibition in the town hall is on 19 September. We show the French desk and the six chairs.
+karta: 19 September, French desk and six chairs. Shall I plan the transport?
+fact exhibition importance 3, quote "the exhibition in the town hall is on 19 September": The exhibition in the town hall is on 2026-09-19, with the French desk and the six chairs
+owner: Yes, but in August.
+karta: In August then.
+
+== 2026-06-15 07:30
+owner: My mother asks whether you're a robot.
+karta: Tell her I'm more like a notebook that answers.
+owner: She says a notebook would have better manners.
+karta: She's surely right.
+
+== 2026-06-17 18:00
+owner: What do you serve to eleven children at a summer party?
+karta: Pizza they top themselves, melon on sticks, and lots of water. Cake at the end, or nobody eats the melon.
+owner: Eleven cakes, got it.
+karta: That's one way.
+
+== 2026-06-19 12:25
+owner: A customer sent a long mail about her grandmother's sideboard. I paste it, maybe I need it: Dear Ines, thank you for your visit. I promised to write down what I know about the sideboard, and it became a little longer, because one thing leads to another.
+  My grandmother got it for her wedding, from her uncle, who was a carpenter in the Ardennes. He made it from a single cherry tree that stood behind his house and had been hit by lightning. That's why there is the dark line on the left door. Please don't sand it away, whatever you do. As children we believed that the lightning was still inside, and nobody dared to open that door without counting to three before it. My mother still does it, and she's 76.
+  In the war it stood in the barn under the hay for four years, with the good plates in it. One plate broke. It was not the war that broke it but my great-aunt, when she fetched them out again, and she was reminded of that until she died. The scratches on top come from that time, and I'm rather fond of them. The big round stain doesn't belong to them. It's from a flower pot, in the seventies, when my aunt had the house and put flowers on everything that didn't run away. If the stain could go, I'd be happy.
+  The feet are not the original ones. The old ones were eaten by woodworm, and my grandfather made new ones from the legs of a table. You said that you could tell immediately. He would have been offended, he was very proud of them. Please leave them as they are, too, if they hold. The back wall was replaced at some time by plywood. That can go, and you may use whatever you think is right for it. You mentioned poplar.
+  The keys. There were two. One of them has been in my jewellery box for as long as I can remember, and the other is said to have been buried with my grandfather, but my brother says that he simply lost it while fishing. The lock on the right door works if you press the door a little. The left one has never worked in my life. If you can repair it without exchanging it, then please do so. If not, leave it, we've lived with it for sixty years.
+  Inside, on the upper shelf, there are pencil marks. These are our heights, of my brother, my cousins and me, from 1968 until 1981. Please, please don't clean the inside of that shelf. I know that it looks like dirt. My cousin Bernard was the tallest every year and he still mentions it at Christmas. The lower shelf you may clean as you like. There was honey on it once, and I think there still is.
+  The handles are brass, and they were painted white once, by the same aunt with the flower pots. I started to scratch it off with a spoon when I was twelve and was sent to bed without supper. Under the paint they're lovely. If you have a gentle way of removing it, I'd like to see them shine again, but not too much, not like new. It should look like something that was looked after, not like something from a shop.
+  As for the wood itself, you asked what it had been treated with. I asked my mother, and she says with beeswax twice a year, always on the first warm day and always before Christmas, and nothing else, ever. In between only a dry cloth. She was quite firm about it. I hope that helps you. The smell of it is my childhood, so if you could stay with wax and not use anything that shines like glass, we'd all be grateful.
+  You also asked about photographs. I found two. In one of them it stands in the kitchen in the Ardennes with a goose on top of it, and nobody alive knows why. In the other one my mother sits in front of it on her first day of school and looks furious. I'll bring you copies, since you said that you like to give them back together with the furniture.
+  There's no hurry. My daughter is moving into her first own house in the winter, and it's for her. She doesn't know yet. When you call, please call me on the mobile and not at home, because she picks up everything. The transport we can do ourselves, my son-in-law has a trailer, but he'd need somebody to help him carry it, as he has a bad shoulder. It goes through your door, I measured it: 94 centimetres wide without the top.
+  And for the bill: please send it to my office, at the address on the card, marked with the word Zwaluw, then my colleague knows that it's private. With many thanks and kind regards, Annelies Maes.
+karta: What a history. Cherry, lightning, honey and all. I'll keep it for you.
+owner: I'm a little in love with that sideboard.
+karta: Who wouldn't be.
+
+== 2026-06-22 09:10
+owner: Mila wants to know how old the oldest chair in the world is.
+karta: About 4,600 years. It belonged to an Egyptian queen, Hetepheres, and somebody restored it, too.
+owner: She says that person had job security.
+karta: Clever child.
+
+== 2026-06-24 18:35
+owner: Pixel rolled in something. What helps?
+karta: Baking soda with a little washing-up liquid and water, five minutes, rinse well. And open windows.
+owner: Two rounds and he smells like a cake.
+karta: An improvement.
+
+== 2026-06-26 13:15
+owner: Hot glue, hot hall, hot head. I'm closing early.
+karta: The furniture has waited a hundred years. It'll wait until tomorrow.
+owner: Wise notebook.
+karta: Drink something.
+
+== 2026-06-28 11:50
+owner: What's the difference between a sideboard and a buffet?
+karta: A buffet usually stands higher and has a top part with shelves or doors. A sideboard is low and long.
+owner: So the piece from Mrs Maes is a sideboard.
+karta: It is.
+
+== 2026-06-30 08:45
+owner: Half the year is over. Did I do anything useful?
+karta: You moved a house and a workshop, hired somebody and rescued six chairs. I'd call that useful.
+owner: When you say it like that.
+karta: I do say it like that.
+
+== 2026-07-02 19:15
+owner: Too warm to sleep. Any trick?
+karta: A damp sheet in front of the open window, and a hot water bottle filled with cold water at your feet.
+owner: Pixel took the bottle.
+karta: Then he at least sleeps.
+
+== 2026-07-04 10:25
+owner: Strawberries, 3 kilos. Jam or cake?
+karta: Both. One kilo for a cake today, two for jam before they get soft.
+owner: You're a good influence.
+karta: Send me a slice.
+
+== 2026-07-05 20:50
+owner: Tomorrow a new week starts. Remind me to be patient.
+karta: Be patient. There, done.
+owner: Very funny.
+karta: Good night, Ines.
