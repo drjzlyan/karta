@@ -56,6 +56,8 @@ Only the lead's bot is made in @BotFather; the lead then creates the others for 
 
 With more than one agent, `karta onboard group` helps you put them all in one Telegram group. The lead answers there, unless you mention another bot (`@scout_bot look this up`) or reply to one. Only you can give orders, but everyone in the group can read the answers, and approvals still come to your private chat. When the lead hands work to a teammate, you see the task and the answer in the group. Handoffs from your private chats stay out of it; `show_private_handoffs = true` under `[telegram]` in `~/.karta/config.toml` shows them too.
 
+**Long jobs.** An agent works in steps: one step is one answer from the model, often with a tool call. A new agent gets 40 steps for each message. Shortly before they run out it is told to finish up, and if the job isn't done it tells you how far it got. Write "continue" and it goes on. For bigger jobs, raise the number for that agent in the console, or set `max_steps` in its `agent.toml` (up to 200 in the console, 24 if the line is missing). More steps can use more of your plan.
+
 On the machine:
 
 | Command | What it does |
@@ -67,7 +69,7 @@ On the machine:
 | `karta models` | Choose models |
 | `karta agent-new <name>` | Add an agent |
 | `karta mcp` | Test the servers in `mcp.toml` |
-| `karta eval [model]` | Test how well agents work with a model, or whether a change helped (`--save`, `--against`). About 600 model requests; `--quick` takes a third |
+| `karta eval [model]` | Test how well agents work with a model, or whether a change helped (`--save`, `--against`). About 550 model requests; `--quick` takes a third |
 | `karta sleep` | Run the nightly memory work now |
 
 ## The console
@@ -131,6 +133,20 @@ Back up both folders. If you sealed the vault key with `systemd-creds`, it only 
 - Before the first start after an upgrade changes the memory database, Karta keeps a copy next to it (`memory.v0.db`) for 30 days. It still has what you have made Karta forget since.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
+
+## Testing how well agents work
+
+`karta eval` gives an agent the same everyday tasks, three times each, and checks what it did. The web, its teammates and you are played by stand-ins, so nothing real is touched. The model is real, so it uses your plan, which your agents share.
+
+```sh
+karta eval --save before.json
+karta eval --against before.json   # after a change
+karta eval --only "is brief on the phone" --runs 10
+```
+
+- Models answer differently each time: the same prompts passed 79 and then 72 of 81 runs. One comparison shows a big change, not a small one.
+- The checks look for certain words and files, so a good answer in unusual words can fail. Read the failed runs in the saved file before you believe a number.
+- Some tasks need the sandbox and are skipped without one. Others are only run with `--set-aside`, so that nobody fits the prompts to them.
 
 ## Development
 
