@@ -623,12 +623,15 @@ impl Store {
     }
 
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
-        // Before this was recorded, everyone used this one.
-        let before = self.get_state("embedding_model")?.unwrap_or("hf:nomic-ai/nomic-embed-text-v1.5".into());
-        if before != model {
+        if self.embeddings_are_of()? != model {
             self.db.execute("UPDATE facts SET embedding = NULL", [])?;
         }
         self.set_state("embedding_model", model)
+    }
+
+    pub fn embeddings_are_of(&self) -> anyhow::Result<String> {
+        // Before this was recorded, everyone used this one.
+        Ok(self.get_state("embedding_model")?.unwrap_or("hf:nomic-ai/nomic-embed-text-v1.5".into()))
     }
 
     pub fn set_embedding(&self, id: i64, v: &[f32]) -> anyhow::Result<()> {

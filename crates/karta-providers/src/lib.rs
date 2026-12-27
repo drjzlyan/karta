@@ -9,12 +9,14 @@
 //! `infinite:` models must be streamed (long pauses would time out a plain
 //! request), so those go through the SSE path automatically.
 
+mod backup;
 mod claude;
 mod kind;
 mod limiter;
 mod responses;
 mod stream;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -30,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
+pub use backup::Backups;
 pub use kind::{CHOICES, Choice, Kind, NO_EMBEDDING, choice, switch_to};
 pub use limiter::RateLimiter;
 use stream::STREAM_IDLE;
@@ -109,6 +112,11 @@ impl Backend {
     pub fn with_search_model(mut self, model: impl Into<String>) -> Self {
         self.search_model = model.into();
         self
+    }
+
+    /// Memory search by a certain model of this provider.
+    pub fn embedder(self: &Arc<Self>, model: &str) -> Arc<dyn Embedder> {
+        Arc::new(EmbeddingModel(self.clone(), model.into()))
     }
 
     /// Whether this provider has models that turn text into vectors.
@@ -431,17 +439,30 @@ impl Provider for Backend {
     }
 }
 
+/// One model of a provider for memory search.
+struct EmbeddingModel(Arc<Backend>, String);
+
 #[async_trait]
-impl Embedder for Backend {
+impl Embedder for EmbeddingModel {
     fn closeness(&self) -> Closeness {
-        // OpenAI's scores are much lower than nomic's for the same texts.
-        if self.embedding_model.starts_with("text-embedding-3") {
-            return Closeness { found: 0.3, related: 0.55, prefixes: ["", ""] };
-        }
-        Closeness::default()
+        closeness(&self.1)
     }
 
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.0.embed_with(&self.1, texts).await
+    }
+}
+
+fn closeness(model: &str) -> Closeness {
+    // OpenAI's scores are much lower than nomic's for the same texts.
+    if model.starts_with("text-embedding-3") {
+        return Closeness { found: 0.3, related: 0.55, prefixes: ["", ""] };
+    }
+    Closeness::default()
+}
+
+impl Backend {
+    async fn embed_with(&self, model: &str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         #[derive(Deserialize)]
         struct Resp {
             data: Vec<Item>,
@@ -451,10 +472,10 @@ impl Embedder for Backend {
             index: usize,
             embedding: Vec<f32>,
         }
-        if !self.embeds() {
+        if !self.can_embed() || [NO_EMBEDDING, BUILT_IN_EMBEDDING].contains(&model) {
             bail!("{} has no embeddings", self.name);
         }
-        let body = json!({"model": self.embedding_model, "input": texts});
+        let body = json!({"model": model, "input": texts});
         let raw = self
             .send_json(self.http.post(format!("{}/embeddings", self.base_url)).json(&body), Cost::Free)
             .await?;
@@ -468,16 +489,38 @@ impl Embedder for Backend {
 }
 
 #[async_trait]
-impl WebSearch for Backend {
-    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+impl Embedder for Backend {
+    fn closeness(&self) -> Closeness {
+        closeness(&self.embedding_model)
+    }
+
+    async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        self.embed_with(&self.embedding_model, texts).await
+    }
+}
+
+impl Backend {
+    /// Whether a model searches the web here, and not a service.
+    fn searches_by_model(&self) -> bool {
+        self.kind != Kind::Compatible
+    }
+
+    async fn search_with(&self, model: &str, query: &str) -> anyhow::Result<Vec<SearchHit>> {
         match self.kind {
             Kind::Compatible => {}
-            Kind::OpenAi => return self.openai_search(query).await,
-            Kind::Claude => return self.claude_search(query).await,
+            Kind::OpenAi => return self.openai_search(model, query).await,
+            Kind::Claude => return self.claude_search(model, query).await,
         }
         let req = self.http.post(format!("{}/v2/search", self.root())).json(&json!({"query": query}));
         let v = self.send_json(req, Cost::Interactive).await?;
         serde_json::from_value(v["results"].clone()).context("unexpected search response")
+    }
+}
+
+#[async_trait]
+impl WebSearch for Backend {
+    async fn search(&self, query: &str) -> anyhow::Result<Vec<SearchHit>> {
+        self.search_with(&self.search_model, query).await
     }
 }
 

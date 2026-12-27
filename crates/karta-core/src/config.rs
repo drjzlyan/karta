@@ -111,6 +111,9 @@ pub const BUILT_IN_EMBEDDING: &str = "built-in";
 pub struct ModelsConfig {
     #[serde(flatten)]
     pub roles: BTreeMap<String, String>,
+    /// For each role, who steps in if its model doesn't answer, in this order.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backup: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for ModelsConfig {
@@ -125,7 +128,7 @@ impl Default for ModelsConfig {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        Self { roles }
+        Self { roles, backup: BTreeMap::new() }
     }
 }
 
@@ -133,6 +136,29 @@ impl ModelsConfig {
     /// Resolve a role name to a model id; anything not a role is used as-is.
     pub fn resolve(&self, role_or_id: &str) -> String {
         self.roles.get(role_or_id).cloned().unwrap_or_else(|| role_or_id.to_string())
+    }
+
+    /// The models of a role, in the order they are tried: its own, then the
+    /// owner's list.
+    pub fn list(&self, role: &str) -> Vec<String> {
+        let first = self.resolve(role);
+        let backup = match (self.backup.get(role), first.strip_prefix("infinite:")) {
+            (Some(own), _) => own.iter().map(|m| self.resolve(m)).collect(),
+            (None, _) if role != "background" => vec![],
+            // The owner never chose for the nightly work. Not every Synthetic plan
+            // has the `infinite:` models, but all have the same ones without it.
+            // (A model id has its own prefix.)
+            (None, Some(id)) if id.starts_with("hf:") => vec![id.to_string()],
+            (None, Some(alias)) => vec![format!("syn:{alias}")],
+            (None, None) => vec![self.resolve("small")],
+        };
+        let mut all = vec![first];
+        for m in backup {
+            if !all.contains(&m) {
+                all.push(m);
+            }
+        }
+        all
     }
 }
 
@@ -413,6 +439,36 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_role_has_the_owners_list() {
+        let of = |text: &str| toml::from_str::<ModelsConfig>(text).unwrap();
+        // Nothing chosen: only the nightly work has a second model.
+        let new = ModelsConfig::default();
+        assert_eq!(new.list("background"), ["infinite:small:vision", "syn:small:vision"]);
+        assert_eq!(new.list("main"), ["syn:large:text"]);
+        assert_eq!(of("background = \"infinite:hf:a/b\"").list("background"), ["infinite:hf:a/b", "hf:a/b"]);
+        assert_eq!(of("background = \"a\"\nsmall = \"s\"").list("background"), ["a", "s"]);
+        assert_eq!(
+            of("background = \"s\"\nsmall = \"s\"").list("background"),
+            ["s"],
+            "not the same one twice"
+        );
+
+        let own = of("main = \"m\"\nsmall = \"s\"\nbackground = \"infinite:a\"\nembedding = \"e\"\n\
+             [backup]\nmain = [\"b\", \"m\", \"small\"]\nbackground = []\nembedding = [\"built-in\"]");
+        let saved = of(&toml::to_string(&own).unwrap());
+        for m in [&own, &saved] {
+            assert_eq!(m.list("main"), ["m", "b", "s"], "in this order");
+            assert_eq!(m.list("background"), ["infinite:a"], "nobody is a choice, too");
+            assert_eq!(m.list("embedding"), ["e", "built-in"]);
+            assert!(!m.roles.contains_key("backup"));
+        }
+        let all: KartaConfig =
+            toml::from_str(&toml::to_string(&KartaConfig { models: own, ..Default::default() }).unwrap())
+                .unwrap();
+        assert_eq!(all.models.list("main"), ["m", "b", "s"]);
+    }
 
     #[test]
     fn config_roundtrip_and_model_roles() {

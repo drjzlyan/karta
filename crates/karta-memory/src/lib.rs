@@ -32,12 +32,23 @@ pub use tools::register;
 
 const MAX_PROFILE: usize = 6_000;
 
+/// Which model did the nightly work.
+enum Learner {
+    Usual,
+    /// Another one, and what was wrong with the usual one.
+    Helper(String, String),
+    /// No model at all, and why.
+    Nobody(String),
+}
+
 pub struct Memory {
     store: Mutex<Store>,
     embedder: Option<Arc<dyn Embedder>>,
     provider: Arc<dyn Provider>,
     /// Models for the nightly work, in order of preference.
     models: Vec<String>,
+    /// Who did it last, since the owner was last told.
+    learner: Mutex<Option<Learner>>,
     user_file: PathBuf,
     /// agent → its SOUL.md
     souls: BTreeMap<String, PathBuf>,
@@ -58,7 +69,7 @@ impl Memory {
             std::fs::write(&user_file, "# About my owner\n")?;
         }
         let store = Mutex::new(Store::open(db)?);
-        Ok(Arc::new(Self { store, embedder, provider, models, user_file, souls }))
+        Ok(Arc::new(Self { store, embedder, provider, models, learner: Mutex::default(), user_file, souls }))
     }
 
     fn db(&self) -> MutexGuard<'_, Store> {
@@ -69,6 +80,11 @@ impl Memory {
     /// ones are dropped, and made again by [`Memory::fill_in`] or at night.
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
         self.db().uses_embeddings_of(model)
+    }
+
+    /// The model that made the vectors there are.
+    pub fn embeddings_are_of(&self) -> anyhow::Result<String> {
+        self.db().embeddings_are_of()
     }
 
     fn closeness(&self) -> Closeness {
