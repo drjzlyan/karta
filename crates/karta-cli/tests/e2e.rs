@@ -219,6 +219,8 @@ impl Env {
         }
         e.write_config("allowed_logins = [\"me@example.com\"]\n[automation]\ndoctor_hours = 0\n");
         let agents = ws.join("agents");
+        let first = std::fs::read_to_string(agents.join("main/agent.toml")).unwrap();
+        assert!(first.contains("max_steps = 40") && first.contains("lead = true"), "{first}");
         std::fs::write(agents.join("main/agent.toml"), "name = \"main\"\nrole = \"lead\"\nlead = true\ntelegram_bot = \"secret://telegram/main\"\ndelegates_to = [\"scout\"]\n").unwrap();
         std::fs::create_dir_all(agents.join("scout")).unwrap();
         std::fs::write(agents.join("scout/agent.toml"), "name = \"scout\"\nrole = \"looks around\"\ntools = [\"read_file\"]\ntelegram_bot = \"secret://telegram/scout\"\n").unwrap();

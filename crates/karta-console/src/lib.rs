@@ -422,7 +422,7 @@ struct NewAgent {
 }
 
 async fn add_agent(State(c): Shared, Json(b): Json<NewAgent>) -> Reply {
-    use karta_onboard::team::{MemberSpec, valid_member_name, write_member};
+    use karta_onboard::team::{plain_member, valid_member_name, write_member};
     let all = c.agents()?;
     if !valid_member_name(&b.name) {
         bail_with("use up to 20 lowercase letters, digits and dashes for the name, starting with a letter")?;
@@ -434,20 +434,7 @@ async fn add_agent(State(c): Shared, Json(b): Json<NewAgent>) -> Reply {
     if role.is_empty() {
         bail_with("give the agent a role")?;
     }
-    let soul = format!(
-        "You are {}, {role}. You prefer doing over describing, verify your work, and report briefly.",
-        b.name
-    );
-    let m = MemberSpec {
-        name: b.name,
-        role,
-        lead: all.is_empty(),
-        model_role: "main".into(),
-        tools: vec!["*".into()],
-        skills: vec![],
-        soul,
-        delegates_to: vec![],
-    };
+    let m = plain_member(&b.name, &role, all.is_empty());
     write_member(&m, &c.config()?.workspace_dir())?;
     done()
 }

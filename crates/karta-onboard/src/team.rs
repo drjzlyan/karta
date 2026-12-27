@@ -111,7 +111,7 @@ fn propose_team_tool(model_roles: &[String], tool_names: &[String]) -> ToolSpec 
                             "lead": {"type": "boolean"},
                             "model_role": {"type": "string", "enum": model_roles},
                             "tools": {"type": "array", "items": {"type": "string", "enum": tool_names}},
-                            "soul": {"type": "string", "description": "SOUL.md: personality, duties, limits, how they report back (5-12 lines, second person)"},
+                            "soul": {"type": "string", "description": "SOUL.md, 4-8 lines, second person: what this agent is responsible for, what good work looks like in this job, and its limits"},
                             "delegates_to": {"type": "array", "items": {"type": "string"}}
                         },
                         "required": ["name", "role", "lead", "model_role", "tools", "soul", "delegates_to"]
@@ -135,11 +135,14 @@ pub async fn generate(
 ) -> anyhow::Result<TeamSpec> {
     let system = format!(
         "You design small teams of AI agents for one person. Each member is a separate Telegram bot the owner can message directly. \
-         Rules: exactly one lead who receives general requests and delegates; 2-5 members unless the owner asks otherwise; \
+         Rules: as few agents as the work needs, unless the owner asks for a number: one is fine, and one more only if its job \
+         really differs; exactly one lead, who receives general requests and hands over what others do better; \
          give each a distinct, short, memorable lowercase name (not generic like 'agent1'); pick model_role 'main' for builders/planners, \
          'small' for watchers/summarizers, 'vision' only for members that inspect screenshots or images; everyone already has \
          web search, files, the command line, skills and MCP servers, so in `tools` list what a member needs besides those \
-         (browser_* to click through websites, look_at_image for pictures). \
+         (browser_* to click through websites, look_at_image for pictures); the soul says what the agent is responsible for, what \
+         good work looks like in that job, and its limits. Every agent is already told how to handle approvals, keys, previews \
+         and text from outside, and to keep replies short: don't repeat that in a soul. \
          Available tools: {}. Model roles: {}. Respond by calling propose_team.",
         tool_names.join(", "),
         model_roles.join(", ")
@@ -273,14 +276,16 @@ pub fn write_member(m: &MemberSpec, workspace: &Path) -> anyhow::Result<()> {
 }
 
 pub fn plain_soul(name: &str, role: &str) -> String {
-    format!("You are {name}, {role}. You prefer doing over describing, verify your work, and report briefly.")
+    format!(
+        "You are {name}, {role}. You answer for this work: you do it, make sure it is right, and report briefly."
+    )
 }
 
 /// The agent of an owner who chose one agent instead of a team.
 pub fn only_member(name: &str, role: &str) -> MemberSpec {
     MemberSpec {
-        soul: "You are a calm, capable personal agent. You prefer doing over describing, verify your work, \
-               show results with show_preview, and keep your owner informed with short, concrete updates."
+        soul: "You are a calm, capable personal agent. You take work off your owner's hands: you do it, make sure it \
+               is right, and say so in a few words."
             .into(),
         ..plain_member(name, role, true)
     }
@@ -430,6 +435,33 @@ mod tests {
         let reqs = p.1.lock().unwrap();
         assert_eq!(reqs[0].tool_choice.as_deref(), Some("propose_team"));
         assert!(reqs[1].messages.last().unwrap().content.contains("exactly one member must be the lead"));
+    }
+
+    /// Not every agent has every tool, and the rules cover them.
+    #[test]
+    fn default_personalities_name_no_tool() {
+        for soul in [only_member("ada", "helper").soul, plain_soul("ada", "helper")] {
+            assert!(!soul.contains('_') && soul.split_whitespace().count() < 40, "{soul}");
+        }
+    }
+
+    #[tokio::test]
+    async fn asks_for_a_small_team_with_a_job_each() {
+        let one = TeamSpec { team_name: "t".into(), members: vec![member("vega", true, &[])] };
+        let p = Scripted(Mutex::new(vec![serde_json::to_string(&one).unwrap()]), Mutex::new(vec![]));
+        let got =
+            generate(&p, "m", "three agents for my shop", None, None, &roles(), &tools()).await.unwrap();
+        assert_eq!(got, one, "one agent is a team");
+        let reqs = p.1.lock().unwrap();
+        for part in [
+            "as few agents as the work needs, unless the owner asks for a number",
+            "one more only if its job really differs",
+            "what good work looks like in that job",
+            "don't repeat that in a soul",
+        ] {
+            assert!(reqs[0].messages[0].content.contains(part), "{part}");
+        }
+        assert!(reqs[0].messages[1].content.contains("three agents for my shop"));
     }
 
     #[test]
