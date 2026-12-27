@@ -768,6 +768,25 @@ async fn agents_are_set_up_like_real_ones() {
     assert_eq!(tools, karta_onboard::steps::TOOL_NAMES);
 }
 
+/// Otherwise the eval would measure text that real agents never see.
+#[tokio::test]
+async fn every_kind_of_turn_says_its_situation() {
+    let cases = [
+        (Turn::Owner("hi"), "talking with your owner over Telegram"),
+        (Turn::Handed("hi"), "A teammate gave you this task"),
+        (Turn::Scheduled("hi"), "Your owner isn't there"),
+        (Turn::Checklist("hi"), "Your owner isn't there"),
+    ];
+    for (turn, words) in cases {
+        let turns: &'static [Turn] = Box::leak(Box::new([turn]));
+        let task: &'static Task = Box::leak(Box::new(Task { name: "situation", turns, ..TASK }));
+        let model = Script::new(vec![say("ok")]);
+        run_once(task, &setup(), model.clone()).await;
+        let sent = model.requests.lock().unwrap();
+        assert!(sent[0].messages[0].content.contains(words), "no {words:?}");
+    }
+}
+
 #[tokio::test]
 async fn nothing_real_happens() {
     let marker = std::env::temp_dir().join(format!("karta-eval-{}", std::process::id()));

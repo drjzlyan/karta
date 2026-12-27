@@ -68,11 +68,6 @@ impl AgentDirectory {
     }
 }
 
-/// How a task from `from` reaches a teammate.
-pub fn handed_over(from: &str, task: &str) -> String {
-    format!("[Task from {from}]\n{task}")
-}
-
 pub struct Delegate {
     pub dir: Arc<AgentDirectory>,
 }
@@ -120,9 +115,9 @@ impl Tool for Delegate {
         let mut found = crate::seen::urls_in(task, false);
         found.retain(|u| ctx.has_seen(u));
         agent.may_open(&sub, found);
-        let text = handed_over(&ctx.agent, task);
-        let reply =
-            agent.handle(&sub, Incoming { outside: ctx.outside(), ..Incoming::automatic(text) }).await;
+        let reply = agent
+            .handle(&sub, Incoming { outside: ctx.outside(), ..Incoming::handoff(&ctx.agent, task) })
+            .await;
         // Also when it failed: the error can quote what it read.
         if let Some(from) = agent.outside(&sub) {
             ctx.expose(&from);

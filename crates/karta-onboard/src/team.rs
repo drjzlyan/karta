@@ -163,6 +163,7 @@ pub async fn generate(
                 max_tokens: Some(16_000),
                 tool_choice: Some("propose_team".into()),
                 background: false,
+                ..Default::default()
             })
             .await?;
         let call = resp.message.tool_calls.first().context("the model did not call propose_team")?.clone();

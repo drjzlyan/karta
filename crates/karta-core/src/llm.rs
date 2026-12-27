@@ -92,6 +92,9 @@ pub struct ChatRequest {
     pub tool_choice: Option<String>,
     /// Nobody is waiting: yield rate-limit budget to interactive turns.
     pub background: bool,
+    /// How many bytes at the start of the first system message stay the same
+    /// between requests, for providers that must be told what to reuse.
+    pub fixed_prefix: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

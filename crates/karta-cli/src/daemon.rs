@@ -15,7 +15,7 @@ use karta_core::guard::{ApprovalBroker, ApprovalGuard};
 use karta_core::notify::{Button, Notice};
 use karta_core::secret::parse_handle;
 use karta_core::team::HandoffWatcher;
-use karta_core::{Agent, Incoming, Origin, SecretStore};
+use karta_core::{Agent, Incoming, Origin, SecretStore, Situation};
 use karta_onboard::doctor::{self, Level};
 use karta_scheduler::{Fire, Task};
 use secrecy::ExposeSecret;
@@ -117,7 +117,7 @@ impl Daemon {
                     continue;
                 }
                 let origin = Origin::new("heartbeat", &def.file.name, owner.to_string());
-                let msg = Incoming::automatic(heartbeat_prompt(&list));
+                let msg = heartbeat(&list);
                 self.own_turn(origin.clone(), msg, Some(NOTHING_TO_SAY)).await;
                 if let Some(m) = self.members.get(&def.file.name) {
                     m.agent.reset(&origin).await;
@@ -201,8 +201,7 @@ impl Fire for Daemon {
                 None => return warn!("scheduled task {} has nobody to report to", t.id),
             },
         };
-        let prompt = scheduled_prompt(&t.id, &t.prompt);
-        let msg = Incoming { outside: t.outside, ..Incoming::automatic(prompt) };
+        let msg = Incoming { outside: t.outside, ..scheduled(&t.id, &t.prompt) };
         self.own_turn(Origin::new("telegram", &t.agent, chat), msg, None).await;
     }
 }
@@ -211,17 +210,19 @@ impl Fire for Daemon {
 pub const NOTHING_TO_SAY: &str = "HEARTBEAT_OK";
 
 /// What an agent is sent to go through its `HEARTBEAT.md`.
-pub fn heartbeat_prompt(list: &str) -> String {
-    format!(
+pub fn heartbeat(list: &str) -> Incoming {
+    let text = format!(
         "[Heartbeat] Go through this checklist. If nothing needs your owner's attention, answer exactly \
          {NOTHING_TO_SAY}.\n\n{}",
         list.trim()
-    )
+    );
+    Incoming { situation: Situation::Checklist, ..Incoming::automatic(text) }
 }
 
 /// What an agent is sent when a task it scheduled is due.
-pub fn scheduled_prompt(id: &str, prompt: &str) -> String {
-    format!("[Scheduled task {id}, which you set up earlier] {prompt}")
+pub fn scheduled(id: &str, prompt: &str) -> Incoming {
+    let text = format!("[Scheduled task {id}, which you set up earlier] {prompt}");
+    Incoming { situation: Situation::Scheduled, ..Incoming::automatic(text) }
 }
 
 /// Long handoffs are cut in the group; the agents still see all of it.

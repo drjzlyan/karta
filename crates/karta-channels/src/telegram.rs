@@ -454,7 +454,7 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
             "task" if !args.trim().is_empty() => {
                 let task = args.trim().to_string();
                 let typed = typed.map(|_| task.clone());
-                spawn_turn(bot, ctx, origin, Incoming { text: task, typed, outside });
+                spawn_turn(bot, ctx, origin, Incoming { text: task, typed, outside, ..Default::default() });
                 return Ok(());
             }
             _ => ctx.commands.command(&origin, name, args.trim()).await,
@@ -466,7 +466,7 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
             return Ok(());
         }
     }
-    spawn_turn(bot, ctx, origin, Incoming { text, typed, outside });
+    spawn_turn(bot, ctx, origin, Incoming { text, typed, outside, ..Default::default() });
     Ok(())
 }
 
