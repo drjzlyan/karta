@@ -54,6 +54,17 @@ impl Traces {
         (Self { facts, messages }, Self { facts: others_facts, messages: others_messages })
     }
 
+    /// Only those the owner was shown. An error if one of them is gone.
+    pub fn only(self, facts: &[i64], messages: &[i64]) -> anyhow::Result<Self> {
+        let (shown_facts, shown_messages) = (facts.len(), messages.len());
+        let facts: Vec<Fact> = self.facts.into_iter().filter(|f| facts.contains(&f.id)).collect();
+        let messages: Vec<Episode> = self.messages.into_iter().filter(|m| messages.contains(&m.id)).collect();
+        if (facts.len(), messages.len()) != (shown_facts, shown_messages) {
+            bail!("the list has changed in the meantime; look at it again");
+        }
+        Ok(Self { facts, messages })
+    }
+
     /// For the owner, who decides about each of them. An error if there are too
     /// many for that.
     pub fn list(&self, words: &[String]) -> anyhow::Result<String> {
@@ -66,6 +77,17 @@ impl Traces {
         if self.facts.len() + self.messages.len() > MAX_ITEMS {
             return Err(too_many());
         }
+        let lines: Vec<String> =
+            self.items(words).into_iter().enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect();
+        let list = lines.join("\n");
+        if list.chars().count() > MAX_LIST {
+            return Err(too_many());
+        }
+        Ok(list)
+    }
+
+    /// One line for each, the facts first.
+    pub fn items(&self, words: &[String]) -> Vec<String> {
         let facts = self.facts.iter().map(|f| {
             let whose = if f.agent.is_empty() { String::new() } else { format!(" of {}", f.agent) };
             format!("Memory{whose} ({}): {}", Memory::day(f.created), excerpt(&f.text, words))
@@ -84,13 +106,7 @@ impl Traces {
             };
             format!("{who} ({}): {}{whole}", Memory::day(m.ts), excerpt(&m.text, words))
         });
-        let lines: Vec<String> =
-            facts.chain(messages).enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect();
-        let list = lines.join("\n");
-        if list.chars().count() > MAX_LIST {
-            return Err(too_many());
-        }
-        Ok(list)
+        facts.chain(messages).collect()
     }
 }
 
