@@ -71,6 +71,18 @@ pub async fn test(ob: &Onboard, p: &Backend) {
             ));
         }
     }
+    let [background, helper] = ob.cfg.models.background();
+    if background.starts_with("infinite:") {
+        let (ok, ms, note) = tool_call_test(p, &background).await;
+        if ok {
+            ui::ok(&format!("background = {background}: tool call ✓ ({ms} ms)"));
+        } else {
+            ui::warn(&format!(
+                "background = {background}: tool call failed ({note}). {helper} will do the nightly work instead, \
+                 which may count against your plan"
+            ));
+        }
+    }
 }
 
 pub async fn tool_call_test(p: &dyn Provider, model: &str) -> (bool, u128, String) {

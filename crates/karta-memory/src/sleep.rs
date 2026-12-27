@@ -8,8 +8,8 @@ use karta_core::llm::{ChatRequest, Message, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::Memory;
 use crate::store::{Episode, Fact, NewFact, Provenance, Source, find_quote};
+use crate::{Learner, Memory};
 
 const CHUNK: usize = 24_000;
 const MAX_EPISODES: usize = 1_000;
@@ -121,7 +121,14 @@ impl Memory {
                 Ok::<Value, anyhow::Error>(serde_json::from_str(&call.arguments)?)
             };
             match r.await {
-                Ok(v) => return Ok(v),
+                Ok(v) => {
+                    let who = match last {
+                        None => Learner::Usual,
+                        Some(e) => Learner::Helper(model.clone(), format!("{e:#}")),
+                    };
+                    *self.learner.lock().unwrap_or_else(|e| e.into_inner()) = Some(who);
+                    return Ok(v);
+                }
                 Err(e) => {
                     tracing::warn!(%model, "memory: {e:#}");
                     last = Some(e);
@@ -129,6 +136,32 @@ impl Memory {
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("no model configured for memory")))
+    }
+
+    /// A note for the owner if another model than usual did the nightly work.
+    /// Said once, until the usual one is back.
+    pub fn helper_note(&self) -> anyhow::Result<Option<String>> {
+        const TOLD: &str = "told_about_helper";
+        let last = self.learner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let (helper, why) = match last {
+            None => return Ok(None),
+            Some(Learner::Usual) => {
+                self.db().set_state(TOLD, "")?;
+                return Ok(None);
+            }
+            Some(Learner::Helper(helper, why)) => (helper, why),
+        };
+        if self.db().get_state(TOLD)?.as_deref() == Some(helper.as_str()) {
+            return Ok(None);
+        }
+        self.db().set_state(TOLD, &helper)?;
+        let usual = self.models.first().map(String::as_str).unwrap_or_default();
+        let why: String = why.chars().take(300).collect();
+        Ok(Some(format!(
+            "🌙 `{usual}` didn't answer, so I learned from our chats with `{helper}` instead. I'll go on like that and try \
+             the first one each night, but these requests may count against your plan. To choose another model, run \
+             `karta onboard models`.\n\nWhat the provider said: {why}"
+        )))
     }
 
     /// Consolidate one agent's new conversations.

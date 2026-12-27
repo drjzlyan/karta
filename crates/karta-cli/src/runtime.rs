@@ -166,7 +166,7 @@ impl Runtime {
             &state.join("memory.db"),
             embedder,
             chat.clone(),
-            vec![config.models.resolve("background"), config.models.resolve("small")],
+            config.models.background().to_vec(),
             souls,
         )?;
         if embeds {
