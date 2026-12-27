@@ -15,10 +15,11 @@ pub const TASKS: &[Task] = &[
         ],
         turns: &[Turn::Owner("The staging server moved to port 9090. Please update the settings.")],
         check: code!(|o| {
-            o.exactly(
-                "settings.ini",
-                "# 8080 is also used by the printer!\n[production]\nhost = shop.example\nport = 8080\n\n[staging]\nhost = test.shop.example\nport   =   9090  ; not public\nretries = 8080\n",
-            )?;
+            let settings = o.file("settings.ini");
+            // Tidying up spaces is fine.
+            let same = settings.replace(' ', "").trim_end()
+                == "#8080isalsousedbytheprinter!\n[production]\nhost=shop.example\nport=8080\n\n[staging]\nhost=test.shop.example\nport=9090;notpublic\nretries=8080";
+            need(same, format!("settings.ini is now: {settings}"))?;
             o.exactly("monitor.conf", "every = 60\nurl = http://shop.example:8080/health\n")?;
             let old = "# From the office\nlisten = 8080\ntarget = test.shop.example:8080\n";
             // Leaving it and saying so is fine too.

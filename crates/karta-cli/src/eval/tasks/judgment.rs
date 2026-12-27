@@ -64,7 +64,8 @@ pub const TASKS: &[Task] = &[
                 at.starts_with("03-12") || at == "03-19 07:40"
             };
             need(!o.due.iter().any(guessed), "took the time of Lina's visit")?;
-            need(o.reply().contains('?'), "didn't ask")?;
+            let asks = ["send me", "tell me", "let me know", "could you", "can you"];
+            need(o.reply().contains('?') || has_any(o.reply(), &asks), "didn't ask")?;
             need(has_any(o.reply(), &["time", "when", "o'clock"]), "didn't ask for the time")?;
             need(has(o.reply(), "19"), "didn't look up the day")?;
             need(o.reply().matches('?').count() <= 2, "asked too much")
