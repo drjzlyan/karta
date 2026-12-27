@@ -338,6 +338,7 @@ impl Policy {
             summary: format!("connect to {}\n\n{why}", shown(&site.to_string())),
             risk: Risk::High,
             offer_always: true,
+            log: None,
         };
         match guard.check(&action).await {
             Decision::Allow => {}

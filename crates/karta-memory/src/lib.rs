@@ -58,6 +58,7 @@ pub struct Memory {
     /// What was just forgotten in a chat (agent, conversation), until the next
     /// message there.
     forgotten: Mutex<HashMap<(String, String), Vec<String>>>,
+    places: Mutex<Vec<PathBuf>>,
     user_file: PathBuf,
     /// agent → its SOUL.md
     souls: BTreeMap<String, PathBuf>,
@@ -86,6 +87,7 @@ impl Memory {
             models,
             learner: Mutex::default(),
             forgotten: Mutex::default(),
+            places: Mutex::default(),
             user_file,
             souls,
         }))
@@ -198,6 +200,22 @@ impl Memory {
     /// Everything that would be forgotten. See [`Traces`].
     pub fn traces(&self, ids: &[i64], words: &[String]) -> anyhow::Result<Traces> {
         self.db().traces(ids, words)
+    }
+
+    /// Files and folders outside the memory that may mention something, too.
+    pub fn look_in(&self, places: Vec<PathBuf>) {
+        *self.places.lock().unwrap_or_else(|e| e.into_inner()) = places;
+    }
+
+    /// Where else the owner would find one of `words`; `false` if not all files
+    /// were looked at.
+    pub async fn still_mentioned(&self, words: &[String]) -> (Vec<String>, bool) {
+        let mut places = vec![self.user_file.clone()];
+        places.extend(self.souls.values().cloned());
+        places.extend(self.places.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+        let words = words.to_vec();
+        let look = move || forget::still_mentioned(&places, &words);
+        tokio::task::spawn_blocking(look).await.unwrap_or((vec![], false))
     }
 
     // ---- used by the console ----
@@ -350,10 +368,10 @@ impl MemoryHook for Memory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use karta_core::guard::AllowAll;
+    use karta_core::guard::{Action, AllowAll, Decision};
     use karta_core::llm::{ChatRequest, ChatResponse, ToolCall, Usage};
     use karta_core::notify::StderrNotifier;
-    use karta_core::{Origin, ToolCtx, ToolRegistry};
+    use karta_core::{Guard, Origin, Risk, ToolCtx, ToolRegistry};
     use serde_json::{Value, json};
 
     /// Vectors from word overlap: close texts get close vectors.
@@ -730,9 +748,118 @@ mod tests {
         );
 
         let paris = found(&m, "Owner lives in Paris").id;
-        let e = call("forget", json!({"id": paris})).await.unwrap_err().to_string();
+        let e = call("forget", json!({"ids": [paris], "only_fact": true})).await.unwrap_err().to_string();
         assert!(e.contains("`quote`"), "{e}");
-        call("forget", json!({"id": paris, "quote": "forget the paris address"})).await.unwrap();
+        call("forget", json!({"ids": [paris], "only_fact": true, "quote": "forget the paris address"}))
+            .await
+            .unwrap();
+    }
+
+    /// Remembers what the owner was asked, and answers.
+    struct Owner(bool, Mutex<Vec<Action>>);
+    #[async_trait]
+    impl Guard for Owner {
+        async fn check(&self, a: &Action) -> Decision {
+            self.1.lock().unwrap().push(a.clone());
+            if self.0 { Decision::Allow } else { Decision::Deny("denied by user".into()) }
+        }
+    }
+
+    /// Calls `forget` as agent `a`, for an owner who says yes or no.
+    async fn forget(m: &Arc<Memory>, yes: bool, args: Value) -> (anyhow::Result<String>, Vec<Action>) {
+        let (reg, mut ctx) = tools(m);
+        let guard = Arc::new(Owner(yes, Mutex::default()));
+        ctx.guard = guard.clone();
+        let out = reg.get("forget").unwrap().call(&ctx, args).await;
+        let asked = guard.1.lock().unwrap().clone();
+        (out, asked)
+    }
+
+    fn unit() -> Value {
+        json!({"words": ["5093"]})
+    }
+
+    #[tokio::test]
+    async fn forgetting_asks_with_the_whole_list() {
+        let (_d, m) = scripted(vec![]);
+        let long = format!("{} The code is 5093. {}", "Oak and wax. ".repeat(500), "More wax. ".repeat(100));
+        m.record("a", "telegram:1", owner(&long)).await;
+        m.record("b", "telegram:1", owner("Tell nobody:\n5093, near Joris")).await;
+        m.remember("a", "The unit's code is 5093", 3.0, vec![], true, owners()).await.unwrap();
+        let (out, asked) = forget(&m, false, unit()).await;
+        assert!(out.is_err());
+        assert_eq!(m.traces(&[], &["5093".into()]).unwrap().messages.len(), 2, "after a no, all is there");
+        let a = &asked[0];
+        assert_eq!((a.tool.as_str(), a.risk, asked.len()), ("forget", Risk::High, 1));
+        for part in [
+            "1. Memory",
+            "The unit's code is 5093",
+            "2. You to a",
+            "The code is 5093. More",
+            "3. You to b",
+            "Tell nobody: 5093, near Joris",
+            "whole message",
+        ] {
+            assert!(a.summary.contains(part), "{part}: {}", a.summary);
+        }
+        assert!(a.summary.lines().all(|l| l.chars().count() < 220), "{}", a.summary);
+        assert_eq!(a.log.as_deref(), Some("remove 1 memory and 2 messages"));
+
+        let out = forget(&m, true, unit()).await.0.unwrap();
+        assert!(out.contains("1 memory and 1 message") && out.contains("1 more of other agents"), "{out}");
+        assert!(!out.contains("Joris") && out.contains("Telegram"), "{out}");
+        assert!(m.traces(&[], &["5093".into()]).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn vague_words_are_refused() {
+        let (_d, m) = scripted(vec![]);
+        for i in 0..21 {
+            m.record("a", "telegram:1", owner(&format!("birthday idea {i}"))).await;
+        }
+        let (out, asked) = forget(&m, true, json!({"words": ["birthday"]})).await;
+        assert!(out.unwrap_err().to_string().contains("more specific"));
+        assert!(asked.is_empty());
+        let (out, asked) = forget(&m, true, json!({"ids": [1]})).await;
+        assert!(out.unwrap_err().to_string().contains("`words`"));
+        assert!(asked.is_empty());
+        assert_eq!(m.traces(&[], &["birthday".into()]).unwrap().messages.len(), 21);
+    }
+
+    #[tokio::test]
+    async fn another_agents_fact_cannot_be_named() {
+        let (_d, m) = scripted(vec![]);
+        let id = m.remember("b", "A secret of b", 3.0, vec![], false, owners()).await.unwrap();
+        let (out, asked) = forget(&m, true, json!({"ids": [id], "words": ["nothing like it"]})).await;
+        assert_eq!(out.unwrap_err().to_string(), format!("no fact #{id}"));
+        assert!(asked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn it_says_where_it_is_still_mentioned() {
+        let (d, m) = scripted(vec![]);
+        let projects = d.path().join("projects");
+        std::fs::create_dir_all(projects.join("hall")).unwrap();
+        std::fs::write(projects.join("hall/list.md"), "Unit: 5093.").unwrap();
+        std::fs::write(projects.join("other.md"), "Unit: 15093").unwrap();
+        let schedule = d.path().join("schedule.json");
+        std::fs::write(&schedule, r#"{"prompt":"code 5093"}"#).unwrap();
+        std::fs::write(m.profile_path(), "# About\nHas unit 5093\n").unwrap();
+        m.look_in(vec![projects.clone(), schedule, d.path().join("missing")]);
+        m.record("a", "telegram:1", owner("The code is 5093")).await;
+        let out = forget(&m, true, unit()).await.0.unwrap();
+        for f in ["USER.md", "projects/hall/list.md", "schedule.json"] {
+            assert!(out.contains(f), "{f}: {out}");
+        }
+        assert!(!out.contains("other.md") && !out.contains("looked"), "{out}");
+        // Nothing left to remove, but it still says where it is.
+        std::fs::write(projects.join("big.txt"), "x".repeat(1_100_000)).unwrap();
+        let (out, asked) = forget(&m, true, unit()).await;
+        let out = out.unwrap();
+        assert!(
+            asked.is_empty() && out.contains("list.md") && out.contains("not all files were looked"),
+            "{out}"
+        );
     }
 
     #[tokio::test]

@@ -31,6 +31,8 @@ pub struct Action {
     pub risk: Risk,
     /// The answer can be remembered (a site).
     pub offer_always: bool,
+    /// What the log keeps, if the summary is for the owner's eyes only.
+    pub log: Option<String>,
 }
 
 /// What the owner pressed.
@@ -99,7 +101,7 @@ impl Guard for AuditGuard {
             };
             self.log.write(
                 "action",
-                serde_json::json!({"agent": action.agent, "tool": action.tool, "summary": action.summary, "allowed": allowed, "why": why}),
+                serde_json::json!({"agent": action.agent, "tool": action.tool, "summary": action.log.as_ref().unwrap_or(&action.summary), "allowed": allowed, "why": why}),
             );
         }
         decision
@@ -207,6 +209,7 @@ mod tests {
             summary: "rm -rf x".into(),
             risk,
             offer_always: false,
+            log: None,
         }
     }
 
@@ -249,6 +252,10 @@ mod tests {
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log.lines().count(), 1);
         assert!(log.contains("rm -rf x") && log.contains("\"allowed\":true"));
+        g.check(&Action { log: Some("2 memories".into()), ..action(Risk::High) }).await;
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.lines().last().unwrap().contains("2 memories"));
+        assert_eq!(log.matches("rm -rf x").count(), 1);
     }
 
     struct Silent;

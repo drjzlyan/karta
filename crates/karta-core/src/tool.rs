@@ -64,12 +64,29 @@ impl ToolCtx {
 
     /// Ask the guard; turn a denial into an error the model can read.
     pub async fn authorize(&self, tool: &str, summary: impl Into<String>, risk: Risk) -> anyhow::Result<()> {
+        self.ask(tool, summary.into(), None, risk).await
+    }
+
+    /// The same, for a summary that only the owner should see. The log gets
+    /// `log`, and the question goes once it is answered.
+    pub async fn authorize_private(
+        &self,
+        tool: &str,
+        summary: impl Into<String>,
+        log: impl Into<String>,
+        risk: Risk,
+    ) -> anyhow::Result<()> {
+        self.ask(tool, summary.into(), Some(log.into()), risk).await
+    }
+
+    async fn ask(&self, tool: &str, summary: String, log: Option<String>, risk: Risk) -> anyhow::Result<()> {
         let action = Action {
             agent: self.agent.clone(),
             tool: tool.to_string(),
-            summary: summary.into(),
+            summary,
             risk,
             offer_always: false,
+            log,
         };
         match self.guard.check(&action).await {
             Decision::Allow | Decision::AllowAlways => Ok(()),

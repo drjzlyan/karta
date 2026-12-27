@@ -134,29 +134,13 @@ impl Tool for Recall {
     }
 }
 
-#[async_trait]
-impl Tool for Forget {
-    fn spec(&self) -> ToolSpec {
-        ToolSpec {
-            name: "forget".into(),
-            description:
-                "Delete a remembered fact by its # number (from recall), when the owner asks or it is wrong."
-                    .into(),
-            parameters: json!({"type": "object", "properties": {"id": {"type": "integer"},
-                "quote": {"type": "string", "description": QUOTE}}, "required": ["id"]}),
-        }
-    }
-
-    fn output(&self) -> Output {
-        Output::Own
-    }
-
-    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
-        let id = args["id"].as_i64().context("missing `id`")?;
+impl Forget {
+    /// One wrong note, and nothing else.
+    fn fact(&self, ctx: &ToolCtx, args: &Value, id: i64) -> anyhow::Result<()> {
         // Or a web page could have the owner's facts deleted.
         let theirs =
             self.0.db().facts(&ctx.agent)?.iter().any(|f| f.id == id && f.from.source != Source::Outside);
-        if theirs && ctx.outside().is_some() && quoted(&self.0, ctx, &args)?.is_none() {
+        if theirs && ctx.outside().is_some() && quoted(&self.0, ctx, args)?.is_none() {
             bail!(
                 "you have read outside text in this conversation, so #{id} stays until your owner asks. If they did, call this again with \
                  their exact words in `quote`"
@@ -165,7 +149,120 @@ impl Tool for Forget {
         if !self.0.db().delete(&ctx.agent, id)? {
             bail!("no fact #{id}");
         }
-        Ok(format!("forgot #{id}"))
+        Ok(())
+    }
+
+    async fn mentioned(&self, words: &[String]) -> String {
+        let (files, all) = self.0.still_mentioned(words).await;
+        let mut out = String::new();
+        if !files.is_empty() {
+            let shown = files.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+            let more =
+                if files.len() > 20 { format!(" and {} more", files.len() - 20) } else { String::new() };
+            out.push_str(&format!(
+                "\nThese files still mention it, and were not changed: {shown}{more}. Tell your owner, and offer to change them."
+            ));
+        }
+        if !all {
+            out.push_str("\nToo many or too large: not all files were looked at.");
+        }
+        out
+    }
+}
+
+#[async_trait]
+impl Tool for Forget {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "forget".into(),
+            description:
+                "Remove something for good when your owner wants it forgotten: the facts, and every message that mentions it, in all \
+                 chats of all agents. Karta shows them the list and asks. To drop a fact that is only wrong or outdated, set \
+                 `only_fact`; the chats stay then."
+                    .into(),
+            parameters: json!({"type": "object", "properties": {
+                "words": {"type": "array", "items": {"type": "string"}, "description":
+                    "Rare words or phrases that give it away, like a name, a code or a thing (not `birthday`). Each message with one of them \
+                     goes. Needed unless `only_fact`"},
+                "ids": {"type": "array", "items": {"type": "integer"}, "description": "The # numbers of the facts, from recall"},
+                "only_fact": {"type": "boolean", "description": "true to delete just the facts in `ids` (default false)"},
+                "quote": {"type": "string", "description": format!("For `only_fact`: {QUOTE}")}
+            }}),
+        }
+    }
+
+    fn output(&self) -> Output {
+        Output::Own
+    }
+
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        let ids: Vec<i64> = args["ids"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        if args["only_fact"].as_bool() == Some(true) {
+            if ids.is_empty() {
+                bail!("missing `ids`");
+            }
+            for id in &ids {
+                self.fact(ctx, &args, *id)?;
+            }
+            let ids: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+            return Ok(format!("deleted {}. What was said in the chats is still there", ids.join(", ")));
+        }
+
+        let words: Vec<String> = args["words"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(String::from))
+            .collect();
+        if words.is_empty() {
+            bail!("missing `words`: which words give it away? To delete only a wrong fact, set `only_fact`");
+        }
+        let all = self.0.traces(&ids, &words)?;
+        // The others' stay unmentioned, as if they weren't there.
+        if let Some(f) =
+            all.facts.iter().find(|f| ids.contains(&f.id) && !f.agent.is_empty() && f.agent != ctx.agent)
+        {
+            bail!("no fact #{}", f.id);
+        }
+        if all.is_empty() {
+            let mentioned = self.mentioned(&words).await;
+            return Ok(format!("Nothing in the memory or the chats has these words.{mentioned}"));
+        }
+        let question = format!(
+            "forget this for good, in all chats:\n\n{}\n\nEach whole message goes, with everything in it. This can't be undone.",
+            all.list(&words)?
+        );
+        ctx.authorize_private("forget", question, format!("remove {}", all.count()), Risk::High).await?;
+
+        let chat = ctx.origin.as_ref().map(|o| o.key());
+        let chat = chat.as_deref().map(|c| (ctx.agent.as_str(), c));
+        let cleaned = self.0.forget(chat, all.clone(), &words).await?;
+        let (own, others) = all.split(&ctx.agent);
+        let mut out = match (own.is_empty(), others.is_empty()) {
+            (true, _) => format!("Removed {} of other agents", others.count()),
+            (_, true) => format!("Removed {}", own.count()),
+            _ => format!(
+                "Removed {}, and {} more of other agents",
+                own.count(),
+                others.facts.len() + others.messages.len()
+            ),
+        };
+        out.push_str(
+            ", for good. Don't repeat it in your answer. Karta can't delete what is in Telegram; your owner can do that there.",
+        );
+        if !cleaned {
+            out.push_str("\nThe database was busy, so its files are cleaned tonight.");
+        }
+        // Learned or said while the owner was deciding.
+        let late = self.0.traces(&[], &words)?;
+        if !late.is_empty() {
+            out.push_str(&format!(
+                "\n{} with these words came up in the meantime; call this again.",
+                late.count()
+            ));
+        }
+        out.push_str(&self.mentioned(&words).await);
+        Ok(out)
     }
 }
 

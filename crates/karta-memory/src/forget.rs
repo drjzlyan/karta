@@ -2,11 +2,12 @@
 //! the chats, the facts, the search and the copies made before upgrades.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, TransactionBehavior, params};
 
+use crate::Memory;
 use crate::store::{
     EPISODE_COLS, Episode, FACT_COLS, Fact, NEXT_COL, Store, episode, forget_links, plain, row_to_fact,
 };
@@ -20,6 +21,140 @@ pub const REMOVED: &str = "[removed at the owner's request]";
 pub struct Traces {
     pub facts: Vec<Fact>,
     pub messages: Vec<Episode>,
+}
+
+/// More can't be checked in one question.
+const MAX_ITEMS: usize = 20;
+/// Telegram shows 3,000 characters of a question.
+const MAX_LIST: usize = 2_800;
+const EXCERPT: usize = 120;
+
+impl Traces {
+    pub fn is_empty(&self) -> bool {
+        self.facts.is_empty() && self.messages.is_empty()
+    }
+
+    /// "2 memories and 1 message"
+    pub fn count(&self) -> String {
+        let n = |n: usize, one: &str, more: &str| match n {
+            0 => None,
+            1 => Some(format!("1 {one}")),
+            n => Some(format!("{n} {more}")),
+        };
+        let parts =
+            [n(self.facts.len(), "memory", "memories"), n(self.messages.len(), "message", "messages")];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(" and ")
+    }
+
+    /// What `agent` may know about, and the rest.
+    pub fn split(self, agent: &str) -> (Self, Self) {
+        let (facts, others_facts) =
+            self.facts.into_iter().partition(|f| f.agent.is_empty() || f.agent == agent);
+        let (messages, others_messages) = self.messages.into_iter().partition(|m| m.agent == agent);
+        (Self { facts, messages }, Self { facts: others_facts, messages: others_messages })
+    }
+
+    /// For the owner, who decides about each of them. An error if there are too
+    /// many for that.
+    pub fn list(&self, words: &[String]) -> anyhow::Result<String> {
+        let too_many = || {
+            anyhow::anyhow!(
+                "{} match, which is more than your owner can check at once. Be more specific: use rarer words or a phrase",
+                self.count()
+            )
+        };
+        if self.facts.len() + self.messages.len() > MAX_ITEMS {
+            return Err(too_many());
+        }
+        let facts = self.facts.iter().map(|f| {
+            let whose = if f.agent.is_empty() { String::new() } else { format!(" of {}", f.agent) };
+            format!("Memory{whose} ({}): {}", Memory::day(f.created), excerpt(&f.text, words))
+        });
+        let messages = self.messages.iter().map(|m| {
+            let who = match (m.role.as_str(), &m.typed) {
+                ("assistant", _) => m.agent.clone(),
+                (_, Some(_)) => format!("You to {}", m.agent),
+                _ => format!("Message to {}", m.agent),
+            };
+            let length = m.text.chars().count();
+            let whole = if length > EXCERPT {
+                format!(" (the whole message, {length} characters)")
+            } else {
+                String::new()
+            };
+            format!("{who} ({}): {}{whole}", Memory::day(m.ts), excerpt(&m.text, words))
+        });
+        let lines: Vec<String> =
+            facts.chain(messages).enumerate().map(|(i, l)| format!("{}. {l}", i + 1)).collect();
+        let list = lines.join("\n");
+        if list.chars().count() > MAX_LIST {
+            return Err(too_many());
+        }
+        Ok(list)
+    }
+}
+
+/// The part of `text` around the first of `words`, on one line.
+fn excerpt(text: &str, words: &[String]) -> String {
+    let text: Vec<&str> = text.split_whitespace().collect();
+    let text: Vec<char> = text.join(" ").chars().collect();
+    if text.len() <= EXCERPT {
+        return text.into_iter().collect();
+    }
+    let lower: Vec<char> = text.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let first = |w: &String| {
+        let w: Vec<char> = w.trim().to_lowercase().chars().collect();
+        lower.windows(w.len().max(1)).position(|part| part == w)
+    };
+    let at = words.iter().find_map(first).unwrap_or(0);
+    let start = at.saturating_sub(EXCERPT / 3).min(text.len() - EXCERPT);
+    let end = start + EXCERPT;
+    let dots = |there: bool| if there { "…" } else { "" };
+    let part: String = text[start..end].iter().collect();
+    format!("{}{part}{}", dots(start > 0), dots(end < text.len()))
+}
+
+/// Which files in `places` have one of `words`, and whether all were looked at.
+pub fn still_mentioned(places: &[PathBuf], words: &[String]) -> (Vec<String>, bool) {
+    const MAX_FILES: usize = 2_000;
+    const MAX_SIZE: u64 = 1_000_000;
+    // Large, and made by programs.
+    const SKIP: &[&str] = &[".git", "node_modules", "target", ".venv"];
+    let (mut found, mut all, mut looked) = (vec![], true, 0);
+    let mut left: Vec<(PathBuf, String)> = places
+        .iter()
+        .rev()
+        .filter_map(|p| Some((p.clone(), p.file_name()?.to_string_lossy().into_owned())))
+        .collect();
+    while let Some((path, name)) = left.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            let mut inside: Vec<_> = std::fs::read_dir(&path).into_iter().flatten().flatten().collect();
+            inside.sort_by_key(|f| std::cmp::Reverse(f.file_name()));
+            for f in inside {
+                let file = f.file_name().to_string_lossy().into_owned();
+                if !SKIP.contains(&file.as_str()) {
+                    left.push((f.path(), format!("{name}/{file}")));
+                }
+            }
+        } else if meta.is_file() {
+            looked += 1;
+            if looked > MAX_FILES {
+                all = false;
+                break;
+            }
+            if meta.len() > MAX_SIZE {
+                all = false;
+                continue;
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) if mentions(&String::from_utf8_lossy(&bytes), words) => found.push(name),
+                Ok(_) => {}
+                Err(_) => all = false,
+            }
+        }
+    }
+    (found, all)
 }
 
 /// Text as it is compared: only letters and digits count, whole words only.

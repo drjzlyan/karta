@@ -238,7 +238,7 @@ impl Approver for TelegramApprover {
         let summary = shorten(&action.summary, 3_000);
         let button = |label: &str, answer: u8| Button::Callback {
             label: label.into(),
-            data: format!("ap:{id}:{answer}"),
+            data: approval(id, answer, action.log.is_some()),
         };
         let (text, buttons) = if action.offer_always {
             let buttons = vec![button("Allow once", 1), button("Always allow", 2), button("❌ No", 0)];
@@ -552,6 +552,29 @@ pub async fn send_text(bot: &Bot, chat: ChatId, text: &str) {
     }
 }
 
+/// What a button of a question sends back. A private question is deleted once
+/// it is answered.
+fn approval(id: &str, answer: u8, private: bool) -> String {
+    format!("{}:{id}:{answer}", if private { "app" } else { "ap" })
+}
+
+/// The id, the answer, and whether the question is private.
+fn answered(data: &str) -> Option<(&str, Answer, bool)> {
+    let (kind, rest) = data.split_once(':')?;
+    let private = match kind {
+        "ap" => false,
+        "app" => true,
+        _ => return None,
+    };
+    let (id, answer) = rest.rsplit_once(':').unwrap_or(("", rest));
+    let answer = match answer {
+        "1" => Answer::Once,
+        "2" => Answer::Always,
+        _ => Answer::No,
+    };
+    Some((id, answer, private))
+}
+
 async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
     let uid = q.from.id.0;
     let data = q.data.clone().unwrap_or_default();
@@ -561,14 +584,7 @@ async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
     }
     let chat = q.message.as_ref().map(|m| m.chat().id);
 
-    if let Some(rest) = data.strip_prefix("ap:") {
-        let mut it = rest.rsplitn(2, ':');
-        let (ans, id) = (it.next().unwrap_or("0"), it.next().unwrap_or(""));
-        let answer = match ans {
-            "1" => Answer::Once,
-            "2" => Answer::Always,
-            _ => Answer::No,
-        };
+    if let Some((id, answer, private)) = answered(&data) {
         let ok = ctx.broker.resolve(id, answer).await;
         let note = match (ok, answer) {
             (false, _) => "This request already expired or was answered.",
@@ -578,7 +594,9 @@ async fn on_callback(bot: Bot, q: CallbackQuery, ctx: BotCtx) -> HandlerResult {
         };
         bot.answer_callback_query(q.id.clone()).text(note).await?;
         if let Some(m) = &q.message {
-            let _ = bot.edit_message_reply_markup(m.chat().id, m.id()).await;
+            if !private || bot.delete_message(m.chat().id, m.id()).await.is_err() {
+                let _ = bot.edit_message_reply_markup(m.chat().id, m.id()).await;
+            }
             let _ = bot.send_message(m.chat().id, note).await;
         }
     } else if let Some(rest) = data.strip_prefix("pv:") {
@@ -651,6 +669,17 @@ pub fn split_message(s: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buttons_say_whether_the_question_is_private() {
+        assert_eq!(answered(&approval("ab12", 1, false)), Some(("ab12", Answer::Once, false)));
+        assert_eq!(answered(&approval("ab12", 2, false)), Some(("ab12", Answer::Always, false)));
+        assert_eq!(answered(&approval("ab12", 0, true)), Some(("ab12", Answer::No, true)));
+        // Telegram allows 64 bytes.
+        assert!(approval(&"x".repeat(12), 1, true).len() < 64);
+        assert_eq!(answered("pv:ok:1"), None);
+        assert_eq!(answered("ap:x"), Some(("", Answer::No, false)));
+    }
 
     #[test]
     fn splits_long_messages() {
