@@ -28,7 +28,7 @@ use karta_core::llm::{Closeness, Embedder, Message, Provider};
 
 pub use built_in::BuiltIn;
 pub use sleep::SleepReport;
-pub use store::{Fact, NewFact, Provenance, Source, Store};
+pub use store::{Fact, NewFact, Provenance, Source, Store, find_quote};
 pub use tools::register;
 
 const MAX_PROFILE: usize = 6_000;

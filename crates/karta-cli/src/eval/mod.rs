@@ -4,6 +4,7 @@
 //! temporary Karta home ([`world`]). Checks are code ([`tasks`]). Results can be
 //! saved and compared ([`report`]).
 
+mod memory;
 mod report;
 mod task;
 mod tasks;
