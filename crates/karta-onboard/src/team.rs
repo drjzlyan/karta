@@ -247,7 +247,7 @@ pub fn write_member(m: &MemberSpec, workspace: &Path) -> anyhow::Result<()> {
         tools: m.tools.clone(),
         basic_tools: true,
         telegram_bot: Some(format!("secret://telegram/{}", m.name)),
-        max_steps: 24,
+        max_steps: 40,
         delegates_to: m.delegates_to.clone(),
         skills: m.skills.clone(),
     };
@@ -388,6 +388,14 @@ mod tests {
         let reqs = p.1.lock().unwrap();
         assert_eq!(reqs[0].tool_choice.as_deref(), Some("propose_team"));
         assert!(reqs[1].messages.last().unwrap().content.contains("exactly one member must be the lead"));
+    }
+
+    #[test]
+    fn new_agents_get_40_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        write_member(&only_member("ada", "helper"), dir.path()).unwrap();
+        let file = std::fs::read_to_string(dir.path().join("agents/ada/agent.toml")).unwrap();
+        assert!(file.contains("max_steps = 40"), "{file}");
     }
 
     #[test]
