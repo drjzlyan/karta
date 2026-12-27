@@ -170,7 +170,7 @@ pub async fn generate(
             })
             .await?;
         let call = resp.message.tool_calls.first().context("the model did not call propose_team")?.clone();
-        let spec: TeamSpec = match serde_json::from_str(&call.arguments) {
+        let mut spec: TeamSpec = match serde_json::from_str(&call.arguments) {
             Ok(s) => s,
             Err(e) if attempt == 0 => {
                 messages.push(resp.message.clone());
@@ -183,7 +183,13 @@ pub async fn generate(
             Err(e) => bail!("model returned an invalid team: {e}"),
         };
         match validate(&spec, model_roles, tool_names) {
-            Ok(()) => return Ok(spec),
+            Ok(()) => {
+                // Models forget this. A team the owner already has may be meant that way.
+                if previous.is_none_or(|p| p.members.len() == 1) {
+                    let_lead_delegate(&mut spec);
+                }
+                return Ok(spec);
+            }
             Err(errs) if attempt == 0 => {
                 messages.push(resp.message.clone());
                 messages.push(Message::tool_result(
@@ -195,6 +201,16 @@ pub async fn generate(
         }
     }
     unreachable!()
+}
+
+/// A lead who can't hand work to anyone would have to do it all alone.
+fn let_lead_delegate(spec: &mut TeamSpec) {
+    let names: Vec<String> = spec.members.iter().map(|m| m.name.clone()).collect();
+    if let Some(lead) = spec.members.iter_mut().find(|m| m.lead)
+        && lead.delegates_to.is_empty()
+    {
+        lead.delegates_to = names.into_iter().filter(|n| *n != lead.name).collect();
+    }
 }
 
 /// A short card for the terminal.
@@ -372,6 +388,32 @@ mod tests {
                 },
                 usage: Usage::default(),
             })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_lead_can_hand_work_to_everyone() {
+        let team = |lead: &[&str]| TeamSpec {
+            team_name: "t".into(),
+            members: vec![
+                member("forge", false, &[]),
+                member("vega", true, lead),
+                member("quill", false, &[]),
+            ],
+        };
+        let one = TeamSpec { team_name: "t".into(), members: vec![member("vega", true, &[])] };
+        for (previous, proposed, expected) in [
+            (None, team(&[]), team(&["forge", "quill"])),
+            (None, team(&["quill"]), team(&["quill"])),
+            (None, one.clone(), one.clone()),
+            (Some(one.clone()), team(&[]), team(&["forge", "quill"])),
+            // The owner has seen this team and may want it so.
+            (Some(team(&[])), team(&[]), team(&[])),
+        ] {
+            let p = Scripted(Mutex::new(vec![serde_json::to_string(&proposed).unwrap()]), Mutex::new(vec![]));
+            let wish = previous.as_ref().map(|_| "a change");
+            let got = generate(&p, "m", "x", previous.as_ref(), wish, &roles(), &tools()).await.unwrap();
+            assert_eq!(got, expected);
         }
     }
 
