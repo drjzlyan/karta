@@ -426,6 +426,12 @@ mod tests {
         assert_eq!(back.provider.api_key, "secret://synthetic");
     }
 
+    /// New agents get more, but those without a number keep what they had.
+    #[test]
+    fn a_file_without_a_step_limit_means_24() {
+        assert_eq!(toml::from_str::<AgentFile>("name = \"a\"").unwrap().max_steps, 24);
+    }
+
     #[test]
     fn finds_sudo_users_home() {
         let p = "root:x:0:0:root:/root:/bin/bash\nkim:x:1000:1000:Kim,,,:/home/kim:/bin/bash\n";
