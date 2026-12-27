@@ -189,6 +189,7 @@ impl Store {
             Err(e) if busy(&e) => return Ok(false),
             done => done?,
         }
+        // This still counts as unfinished until the old pages are gone.
         match self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0)) {
             Ok(0) => {}
             Ok(_) => return Ok(false),

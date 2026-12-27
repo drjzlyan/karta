@@ -42,6 +42,11 @@ pub trait MemoryHook: Send + Sync {
     async fn outside(&self, agent: &str, conversation: &str) -> Option<String>;
     /// The owner cleared the conversation; don't reload it.
     async fn cleared(&self, agent: &str, conversation: &str);
+    /// Goes up each time the owner has something forgotten. A chat loaded
+    /// before that may still have it.
+    async fn forgets(&self) -> u64 {
+        0
+    }
 }
 
 /// Adds a section to the system prompt each turn (e.g. the skills index).

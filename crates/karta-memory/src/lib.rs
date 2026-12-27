@@ -17,7 +17,7 @@ mod sleep;
 mod store;
 mod tools;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,9 +26,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use karta_core::Clock;
 use karta_core::hooks::{MemoryHook, Recalled, Said};
-use karta_core::llm::{Closeness, Embedder, Message, Provider};
+use karta_core::llm::{Closeness, Embedder, Message, Provider, Role};
 
 pub use built_in::BuiltIn;
+pub use forget::{REMOVED, Traces};
 pub use sleep::SleepReport;
 pub use store::{Fact, NewFact, Provenance, Source, Store, find_quote};
 pub use tools::register;
@@ -54,6 +55,9 @@ pub struct Memory {
     models: Vec<String>,
     /// Who did it last, since the owner was last told.
     learner: Mutex<Option<Learner>>,
+    /// What was just forgotten in a chat (agent, conversation), until the next
+    /// message there.
+    forgotten: Mutex<HashMap<(String, String), Vec<String>>>,
     user_file: PathBuf,
     /// agent → its SOUL.md
     souls: BTreeMap<String, PathBuf>,
@@ -81,6 +85,7 @@ impl Memory {
             provider,
             models,
             learner: Mutex::default(),
+            forgotten: Mutex::default(),
             user_file,
             souls,
         }))
@@ -190,6 +195,11 @@ impl Memory {
         Ok((db.add_fact(&f)?, true))
     }
 
+    /// Everything that would be forgotten. See [`Traces`].
+    pub fn traces(&self, ids: &[i64], words: &[String]) -> anyhow::Result<Traces> {
+        self.db().traces(ids, words)
+    }
+
     // ---- used by the console ----
 
     pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<(Fact, bool)>> {
@@ -202,6 +212,36 @@ impl Memory {
             self.db().set_embedding(id, &v)?;
         }
         Ok(done)
+    }
+
+    /// Remove exactly these, in every chat of every agent. `words` are what it
+    /// was found by: the answer in `chat` (agent, conversation) that is still
+    /// to come won't be saved with them. `false`: the files are cleaned later.
+    pub async fn forget(
+        self: &Arc<Self>,
+        chat: Option<(&str, &str)>,
+        t: Traces,
+        words: &[String],
+    ) -> anyhow::Result<bool> {
+        let m = self.clone();
+        let cleaned = tokio::task::spawn_blocking(move || {
+            let mut db = m.db();
+            db.remove(&t)?;
+            // It is gone from the chats and the search, whatever happens now.
+            anyhow::Ok(db.clean().unwrap_or_else(|e| {
+                tracing::warn!("could not clean the memory's files yet: {e:#}");
+                false
+            }))
+        })
+        .await??;
+        if let Some((agent, conversation)) = chat {
+            self.just_forgotten().insert((agent.into(), conversation.into()), words.to_vec());
+        }
+        Ok(cleaned)
+    }
+
+    fn just_forgotten(&self) -> MutexGuard<'_, HashMap<(String, String), Vec<String>>> {
+        self.forgotten.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn delete(&self, agent: &str, id: i64) -> anyhow::Result<bool> {
@@ -268,7 +308,13 @@ impl MemoryHook for Memory {
         Recalled { text: out, outside: from }
     }
 
-    async fn record(&self, agent: &str, conversation: &str, said: Said<'_>) {
+    async fn record(&self, agent: &str, conversation: &str, mut said: Said<'_>) {
+        let chat = (agent.to_string(), conversation.to_string());
+        if said.role == Role::User {
+            self.just_forgotten().remove(&chat);
+        } else if self.just_forgotten().get(&chat).is_some_and(|w| forget::mentions(said.text, w)) {
+            said.text = REMOVED;
+        }
         if let Err(e) = self.db().add_episode(agent, conversation, said) {
             tracing::error!("could not save to memory: {e:#}");
         }
@@ -287,6 +333,13 @@ impl MemoryHook for Memory {
         })
     }
 
+    async fn forgets(&self) -> u64 {
+        self.db().forgets().unwrap_or_else(|e| {
+            tracing::error!("could not read the memory: {e:#}");
+            0
+        })
+    }
+
     async fn cleared(&self, agent: &str, conversation: &str) {
         if let Err(e) = self.db().clear(agent, conversation) {
             tracing::error!("could not clear the conversation: {e:#}");
@@ -298,7 +351,7 @@ impl MemoryHook for Memory {
 mod tests {
     use super::*;
     use karta_core::guard::AllowAll;
-    use karta_core::llm::{ChatRequest, ChatResponse, Role, ToolCall, Usage};
+    use karta_core::llm::{ChatRequest, ChatResponse, ToolCall, Usage};
     use karta_core::notify::StderrNotifier;
     use karta_core::{Origin, ToolCtx, ToolRegistry};
     use serde_json::{Value, json};
@@ -335,6 +388,86 @@ mod tests {
                 usage: Usage::default(),
             })
         }
+    }
+
+    fn plain_memory(dir: &Path, p: Arc<dyn Provider>) -> Arc<Memory> {
+        Memory::open(dir, &dir.join("memory.db"), None, p, vec!["small".into()], BTreeMap::new()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_reply_is_not_saved_with_what_was_forgotten() {
+        let d = tempfile::tempdir().unwrap();
+        let m = plain_memory(d.path(), Arc::new(Script(Mutex::default(), Mutex::default())));
+        let reply = |text| Said { role: Role::Assistant, text, typed: None, outside: Some("a.com") };
+        let chat = "telegram:1";
+        let words = ["5093".to_string()];
+        m.record("a", chat, owner("Forget the code 5093")).await;
+        let t = m.traces(&[], &words).unwrap();
+        assert_eq!(t.messages.len(), 1);
+        m.forget(Some(("a", chat)), t, &words).await.unwrap();
+        m.record("b", chat, reply("someone else's 5093")).await;
+        m.record("a", chat, reply("Code 5093 is gone")).await;
+        assert_eq!(m.outside("a", chat).await.as_deref(), Some("a.com"));
+        // From then on it may be said again.
+        m.record("a", chat, owner("The new code is 5093")).await;
+        m.record("a", chat, reply("5093, got it")).await;
+        let said: Vec<String> = m.recent("a", chat).await.into_iter().map(|m| m.content).collect();
+        assert_eq!(said, [REMOVED, REMOVED, "The new code is 5093", "5093, got it"]);
+        assert_eq!(m.forgets().await, 1);
+    }
+
+    /// The owner has something forgotten while this model reads about it.
+    struct Forgets(std::sync::OnceLock<Arc<Memory>>, Mutex<Vec<String>>);
+    #[async_trait]
+    impl Provider for Forgets {
+        fn name(&self) -> &str {
+            "f"
+        }
+        async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+            let first = {
+                let mut read = self.1.lock().unwrap();
+                read.push(req.messages[1].content.clone());
+                read.len() == 1
+            };
+            let fact = |t: &str| json!({"facts": [{"text": t, "importance": 3, "entities": [], "about_owner_or_team": true}]});
+            let arguments = if first {
+                let (m, words) = (self.0.get().unwrap(), ["5093".to_string()]);
+                m.forget(None, m.traces(&[], &words).unwrap(), &words).await.unwrap();
+                fact("The code is 5093")
+            } else {
+                fact("The owner rides a bike")
+            };
+            let name = req.tool_choice.unwrap_or_default();
+            let tool_calls = vec![ToolCall { id: "1".into(), name, arguments: arguments.to_string() }];
+            let message = Message { tool_calls, ..Message::assistant("") };
+            Ok(ChatResponse { message, usage: Usage::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn learning_does_not_save_what_was_just_forgotten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Arc::new(Forgets(Default::default(), Mutex::default()));
+        let m = plain_memory(d.path(), p.clone());
+        p.0.set(m.clone()).ok();
+        m.record("a", "telegram:1", owner("The code is 5093")).await;
+        m.record("a", "telegram:1", owner("I ride a bike")).await;
+        let r = m.sleep("a").await.unwrap();
+        assert_eq!(r.learned, ["The owner rides a bike"]);
+        assert_eq!(p.1.lock().unwrap()[1], "owner: I ride a bike\n", "without the note that it was removed");
+        assert_eq!(m.browse("", 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cleaning_that_had_to_wait_is_done_at_night() {
+        let d = tempfile::tempdir().unwrap();
+        let m = plain_memory(d.path(), Arc::new(Script(Mutex::default(), Mutex::default())));
+        m.record("a", "telegram:1", owner("The code is 5093")).await;
+        let t = m.traces(&[], &["5093".into()]).unwrap();
+        m.db().remove(&t).unwrap();
+        assert!(m.db().needs_cleaning().unwrap());
+        m.fade().unwrap();
+        assert!(!m.db().needs_cleaning().unwrap());
     }
 
     #[tokio::test]
