@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use super::memory::Learned;
 use super::task::Group;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,6 +24,9 @@ pub enum Verdict {
 pub struct Run {
     pub verdict: Verdict,
     pub requests: u32,
+    /// For memory's nightly work, which plans may not count.
+    #[serde(default)]
+    pub background_requests: u32,
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub secs: f32,
@@ -65,9 +69,17 @@ pub struct Report {
     pub model: String,
     /// Writes the summaries of long chats.
     pub small_model: String,
+    /// What memory searches and learns with. Only if that is what was tested.
+    #[serde(default)]
+    pub embedding: String,
+    #[serde(default)]
+    pub background: String,
     pub at: String,
     /// False if it stopped early.
     pub finished: bool,
+    /// What was learned in each run, before the questions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub learning: Vec<Learned>,
     pub tasks: Vec<TaskResult>,
 }
 
@@ -87,7 +99,13 @@ impl Report {
 
     /// Results of different models say nothing about a prompt.
     pub fn same_model(&self, other: &Report) -> anyhow::Result<()> {
-        let models = |r: &Report| format!("{} {} (small: {})", r.provider, r.model, r.small_model);
+        let models = |r: &Report| {
+            let memory = match r.embedding.as_str() {
+                "" => String::new(),
+                e => format!(", memory: {} and {e}", r.background),
+            };
+            format!("{} {} (small: {}{memory})", r.provider, r.model, r.small_model)
+        };
         if models(self) != models(other) {
             bail!("the saved results are from {}, not {}", models(other), models(self));
         }
@@ -104,7 +122,7 @@ impl Report {
                     .expect("writing to a string");
             }
         };
-        for g in Group::ALL {
+        for g in Group::ALL.into_iter().chain(Group::REMEMBERING) {
             row(g.title(), &self.tasks.iter().filter(|t| t.group == g).collect::<Vec<_>>());
         }
         row("All", &self.tasks.iter().collect::<Vec<_>>());
@@ -333,6 +351,7 @@ mod tests {
         let run = |verdict| Run {
             verdict,
             requests: 4,
+            background_requests: 0,
             prompt_tokens: 900,
             completion_tokens: 100,
             secs: 2.0,
@@ -350,8 +369,11 @@ mod tests {
             provider: "synthetic".into(),
             model: "m".into(),
             small_model: "s".into(),
+            embedding: String::new(),
+            background: String::new(),
             at: String::new(),
             finished: true,
+            learning: vec![],
             tasks,
         }
     }
@@ -359,6 +381,21 @@ mod tests {
     fn ordinary(passed: &[usize]) -> Vec<TaskResult> {
         let name = |i| format!("t{i}");
         passed.iter().enumerate().map(|(i, p)| task(&name(i), Group::Everyday, *p, 3 - p)).collect()
+    }
+
+    #[test]
+    fn old_reports_still_load() {
+        let old = r#"{"karta": "0", "provider": "synthetic", "model": "m", "small_model": "s", "at": "",
+            "finished": true, "tasks": [{"name": "t0", "group": "everyday", "fingerprint": "f", "runs": [
+            {"verdict": "passed", "requests": 4, "prompt_tokens": 9, "completion_tokens": 1, "secs": 2.0}]}]}"#;
+        let old: Report = serde_json::from_str(old).unwrap();
+        let now = report(ordinary(&[3]));
+        now.same_model(&old).unwrap();
+        assert_eq!(compare(&old, &now).unwrap().tasks, 1);
+        // Memory learned with another model is another matter.
+        let memory = Report { embedding: "e".into(), background: "b".into(), ..now };
+        let e = memory.same_model(&old).unwrap_err().to_string();
+        assert!(e.contains("memory: b and e"), "{e}");
     }
 
     #[test]

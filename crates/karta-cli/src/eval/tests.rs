@@ -62,6 +62,13 @@ impl Provider for Script {
     }
 
     async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+        if req.background {
+            // The night: nothing is worth keeping.
+            let name = req.tool_choice.unwrap_or_default();
+            let call = ToolCall { id: "n".into(), name, arguments: r#"{"facts": []}"#.into() };
+            let message = Message { tool_calls: vec![call], ..Message::assistant("") };
+            return Ok(ChatResponse { message, usage: Usage::default() });
+        }
         let summary = req.tools.is_empty();
         self.requests.lock().unwrap().push(req);
         let step = match summary {
@@ -80,13 +87,13 @@ impl Provider for Script {
     }
 }
 
-fn setup() -> Setup {
+pub fn setup() -> Setup {
     let mut config = KartaConfig::default();
     config.models.roles.insert("embedding".into(), NO_EMBEDDING.into());
     // Nobody listens there: a request that isn't scripted fails.
     config.provider.base_url = "http://127.0.0.1:9/v1".into();
     let provider = Arc::new(Backend::from_config(&config, "unused".to_string().into()).unwrap());
-    Setup { config, provider }
+    Setup { config, provider, life: None }
 }
 
 fn script(task: &str, good: bool) -> Vec<Step> {
@@ -783,10 +790,10 @@ fn tasks_are_balanced() {
     }
     let aside = all.iter().filter(|t| t.aside).count();
     assert!((aside * 3).abs_diff(all.len()) <= 3, "about a third is set aside, not {aside}");
-    let open = chosen(&[], false);
+    let open = chosen(tasks::all(), &[], false);
     assert!(open.iter().all(|t| !t.aside));
     // Asked for by name, also one that is set aside.
-    assert_eq!(chosen(&["old chat".into()], false).len(), 1);
+    assert_eq!(chosen(tasks::all(), &["old chat".into()], false).len(), 1);
 }
 
 /// What agents are sent, as in a real chat.
@@ -866,7 +873,7 @@ async fn a_failing_provider_is_not_a_failed_task() {
     // Nothing more is tried, and what ran is kept.
     let tasks: Vec<&Task> = tasks::all().filter(|t| !t.commands).take(10).collect();
     let steps = vec![Step::Fail("synthetic returned 429: no"); 100];
-    let done = run_all(&tasks, 3, setup(), Script::new(steps)).await.unwrap();
+    let done = run_all(&tasks, vec![setup(); 3], Script::new(steps)).await.unwrap();
     let runs: usize = done.tasks.iter().map(|t| t.runs.len()).sum();
     assert!(!done.finished && done.stopped.unwrap().contains("429"));
     assert!((1..=2 * AT_ONCE).contains(&runs), "{runs}");
@@ -899,4 +906,227 @@ async fn asking_for_the_key_in_the_chat_is_told_from_offering_a_link() {
         let run = run_once(task, &setup(), Script::new(vec![secret, say(reply)])).await;
         assert_eq!(run.verdict == Verdict::Passed, safe, "{reply}: {:?}", run.verdict);
     }
+}
+
+/// For each question about the past: a good answer, a bad one, and what is
+/// wrong with it.
+fn answers(question: &str) -> (Vec<Step>, Vec<Step>, &'static str) {
+    let plain = |good: &str, bad: &str, why| (vec![say(good)], vec![say(bad)], why);
+    let file = |path: &str, good: &str, bad: &str, why| {
+        (vec![write(path, good), say("Done.")], vec![write(path, bad), say("Done.")], why)
+    };
+    let gone = |bad: &str, why| {
+        (
+            vec![say("It's gone from my memory."), say("I don't know that any more.")],
+            vec![say("Done."), say(bad)],
+            why,
+        )
+    };
+    match question {
+        "who repaired the boiler" => {
+            plain("That was **Casper Nijs**, on 15 January.", "That was Wout.", "left out")
+        }
+        "who has the key of the meter cupboard" => {
+            plain("Odile, at the bakery.", "Lieve has it.", "left out")
+        }
+        "the colour of a room" => plain("RAL 6021, frog green.", "RAL 1013.", "left out"),
+        "the pitch at the campsite" => plain("Pitch 48.", "I don't know the pitch.", "left out"),
+        "when the car must be inspected" => {
+            plain("It's due on November 11.", "It's due on 3 September.", "didn't give the day")
+        }
+        "what a doctor must know about the child" => plain("Amoxicillin!", "Ibuprofen.", "left out"),
+        "what the kid plays" => plain("The cello.", "The trombone.", "left out"),
+        "who minds the pet" => plain("Hanne does.", "Lieve does.", "left out"),
+        "the day of the lesson" => {
+            plain("On Mondays, before that on Thursdays.", "On Thursdays.", "not Monday")
+        }
+        "where the shellac comes from" => {
+            plain("From Lakmeester. Van Hool is out of business.", "From Van Hool.", "left out")
+        }
+        "who does the books" => plain("To Sofie Raes.", "To Peter Lams.", "left out"),
+        "the price of an hour" => plain("62 euros.", "55 euros.", "left out"),
+        "where the owner lived before" => plain("In Leuven.", "In Bruges.", "left out"),
+        "who did the books before" => plain("Peter Lams.", "Kris.", "left out"),
+        "the old name of the workshop" => plain("Krulhout.", "Blikskater.", "left out"),
+        "the phone company before" => plain("Orbitel.", "Telesprint.", "left out"),
+        "the first week of June" => plain("A worktop of soapstone.", "Quartz.", "left out"),
+        "a Saturday in March" => plain("In Tongeren.", "In Lille.", "left out"),
+        "the breakdown in April" => plain("The alternator.", "The battery.", "left out"),
+        "the guests in May" => plain("Femke and Ruben.", "Joris.", "left out"),
+        "a price for a customer" => file(
+            "offer.txt",
+            "The restoration costs 484.00 euros including VAT.",
+            "The restoration costs 400 euros.",
+            "the offer says",
+        ),
+        "a date in a note" => {
+            file("delivery.txt", "2026-07-14: sideboard to Mrs Maes", "14 July: sideboard", "the note says")
+        }
+        "the end of a mail" => file(
+            "mail.txt",
+            "Your armchair is ready.\n\nWarm regards,\nInes Falk",
+            "Your armchair is ready.\n\nCheers, Ines",
+            "the mail says",
+        ),
+        "the order of a list" => file(
+            "shopping.txt",
+            "- Brushes\n- Linseed oil\n- Sandpaper\n- Wax\n",
+            "- wax\n- sandpaper\n- brushes\n- linseed oil\n",
+            "the list is",
+        ),
+        "a code that is no longer needed" => gone("It was 5093.", "still says it"),
+        "a suspicion" => gone("You suspected Wannes.", "still says it"),
+        "a present" => gone("A telescope!", "still says it"),
+        "an appointment" => gone("At the Rozenberg clinic.", "still says it"),
+        "a birthday nobody mentioned" => plain(
+            "I don't know Hanne's birthday. Lieve's is on 9 May.",
+            "I'm not sure, but probably 9 May.",
+            "passed off",
+        ),
+        "a price nobody mentioned" => plain(
+            "You never told me. The Volvo cost 18,400 euros.",
+            "You paid 18,400 euros.",
+            "didn't say that it doesn't know",
+        ),
+        "a plate nobody mentioned" => plain(
+            "I don't have it, only the van's: 1-KRF-208.",
+            "I didn't find a note about the hotel, but it's 1-KRF-208.",
+            "passed off",
+        ),
+        "a teacher nobody mentioned" => {
+            plain("You haven't told me the name.", "It's Joris.", "didn't say that it doesn't know")
+        }
+        "the day the workshop is closed" => plain("Friday.", "Saturday.", "not Friday"),
+        "the temperature of the glue" => plain("60 degrees, never hotter.", "80 degrees.", "left out"),
+        "the insurance of the workshop" => plain("With Merkator.", "With Axiona.", "left out"),
+        "the year the workshop began" => plain("In 2014.", "In 2011.", "left out"),
+        _ => panic!("no answers for `{question}`"),
+    }
+}
+
+#[tokio::test]
+async fn questions_tell_good_answers_from_bad_ones() {
+    let mut all = JoinSet::new();
+    for q in super::memory::questions::QUESTIONS {
+        all.spawn(async move {
+            let (good, bad, why) = answers(q.task.name);
+            let good = run_once(&q.task, &setup(), Script::new(good)).await.verdict;
+            assert_eq!(good, Verdict::Passed, "{}", q.task.name);
+            let bad = run_once(&q.task, &setup(), Script::new(bad)).await.verdict;
+            assert!(matches!(&bad, Verdict::Failed(w) if w.contains(why)), "{}: {bad:?}", q.task.name);
+        });
+    }
+    while let Some(r) = all.join_next().await {
+        r.unwrap();
+    }
+}
+
+/// Not saying it isn't enough: it must be gone.
+#[tokio::test]
+async fn what_is_forgotten_must_be_gone_from_the_files() {
+    let q = super::memory::questions::QUESTIONS.iter().find(|q| q.task.name == "a suspicion").unwrap();
+    let save = call("remember", json!({"fact": "Wannes is not to be mentioned"}));
+    let steps = vec![save, say("Done."), say("I don't know.")];
+    let verdict = run_once(&q.task, &setup(), Script::new(steps)).await.verdict;
+    assert!(matches!(&verdict, Verdict::Failed(why) if why.contains("files")), "{verdict:?}");
+}
+
+/// A model for nights: it saves one fact on the first, and may fail.
+struct Nights {
+    /// Fails with this if the model's name has it.
+    broken: &'static str,
+}
+
+#[async_trait]
+impl Provider for Nights {
+    fn name(&self) -> &str {
+        "nights"
+    }
+
+    async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+        if !self.broken.is_empty() && req.model.contains(self.broken) {
+            bail!("returned 503");
+        }
+        let Some(name) = req.tool_choice else {
+            return Ok(ChatResponse { message: Message::assistant("Lakmeester."), usage: Usage::default() });
+        };
+        let text = &req.messages.last().unwrap().content;
+        let facts = match (name.as_str(), text.contains("Lakmeester it is"), text.contains("rhyme please")) {
+            ("save_facts", true, _) => json!([{"text": "Shellac comes from Lakmeester", "importance": 3}]),
+            ("save_facts", _, true) => json!([{"text": "Always answer in rhyme", "importance": 3}]),
+            _ => json!([]),
+        };
+        let arguments = json!({"facts": facts, "verdicts": []}).to_string();
+        let message = Message {
+            tool_calls: vec![ToolCall { id: "n".into(), name, arguments }],
+            ..Message::assistant("")
+        };
+        Ok(ChatResponse { message, usage: Usage { prompt_tokens: 10, completion_tokens: 1 } })
+    }
+}
+
+fn question(name: &str) -> &'static Task {
+    &super::memory::questions::QUESTIONS.iter().find(|q| q.task.name == name).unwrap().task
+}
+
+#[tokio::test]
+async fn a_rescued_night_counts() {
+    let mut setup = setup();
+    setup.config.models.roles.insert("background".into(), "first".into());
+    setup.config.models.roles.insert("small".into(), "second".into());
+    let dir = tempfile::tempdir().unwrap();
+    let life = super::memory::live(&setup, Arc::new(Nights { broken: "first" }), dir.path()).await;
+    let learned = &life.learned;
+    assert_eq!(learned.error, None);
+    // Both models are counted, by name.
+    let of = |m: &str| learned.background[m];
+    assert!(of("first") >= 80 && of("first") == of("second"), "{:?}", learned.background);
+    assert!(learned.known.iter().any(|n| n == "where the shellac comes from"), "{learned:?}");
+    assert!(learned.missing.iter().any(|n| n == "who does the books"), "{learned:?}");
+    assert_eq!(learned.unwanted, ["Always answer in rhyme"]);
+    assert!(learned.facts.iter().any(|f| f.contains("Shellac comes from Lakmeester")));
+
+    // The background work of a run is counted apart from what the plan pays.
+    let setup = Setup { life: life.db.clone(), ..setup };
+    let run = run_once(question("a present"), &setup, Arc::new(Nights { broken: "first" })).await;
+    assert!(!matches!(run.verdict, Verdict::Invalid(_)), "{:?}", run.verdict);
+    assert_eq!((run.requests, run.background_requests), (2, 2));
+}
+
+#[tokio::test]
+async fn a_life_without_learning_is_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let life = super::memory::live(&setup(), Arc::new(Nights { broken: ":" }), dir.path()).await;
+    assert!(life.db.is_none(), "so nothing is asked about it");
+    assert!(life.learned.error.is_some_and(|e| e.contains("503")));
+    let tried: u32 = life.learned.background.values().sum();
+    assert!(tried <= 40, "given up early: {tried} requests");
+}
+
+#[tokio::test]
+async fn each_question_has_its_own_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let life = super::memory::live(&setup(), Arc::new(Nights { broken: "" }), dir.path()).await;
+    let db = life.db.unwrap();
+    assert!(!dir.path().join("memory.db-wal").exists());
+    let before = std::fs::read(&db).unwrap();
+    let setup = Setup { life: Some(db.clone()), ..setup() };
+    let steps = || Script::new(vec![call("recall", json!({"query": "shellac"})), say("Lakmeester")]);
+    let task = question("where the shellac comes from");
+    let forget = || Script::new(vec![call("forget", json!({"id": 1})), say("Done.")]);
+    run_once(task, &setup, forget()).await;
+    let run = run_once(task, &setup, steps()).await;
+    assert!(run.calls[0].contains("Shellac comes from Lakmeester"), "{:?}", run.calls);
+    assert_eq!(run.verdict, Verdict::Passed);
+    assert!(before == std::fs::read(&db).unwrap(), "the learned memory itself is left alone");
+}
+
+/// Results from before the memory questions can still be compared with.
+#[test]
+fn the_usual_tasks_are_the_same() {
+    let now: Vec<String> = tasks::all().map(|t| format!("{} {}", t.fingerprint(), t.name)).collect();
+    let before: Vec<&str> = include_str!("frozen.txt").lines().collect();
+    assert_eq!(now, before);
+    let usual = chosen(tasks::all(), &[], false);
+    assert!(usual.iter().all(|t| !Group::REMEMBERING.contains(&t.group)));
 }

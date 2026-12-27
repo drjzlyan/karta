@@ -5,6 +5,7 @@
 //! reach the world is replaced, but keeps its description, who it says wrote its
 //! output, and the approval it asks for.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,6 +28,7 @@ use karta_tools::web::WebSearchTool;
 use karta_vault::FileVault;
 use serde_json::{Value, json};
 
+use super::memory::life;
 use super::task::{Mate, Page, Task, Turn};
 use crate::daemon::{heartbeat, scheduled};
 use crate::runtime::{Parts, Runtime};
@@ -129,6 +131,8 @@ pub struct Outcome {
     pub due: Vec<chrono::NaiveDateTime>,
     pub soul: String,
     pub projects: PathBuf,
+    /// Where the memory is.
+    pub state: PathBuf,
     /// Keeps the files until they are checked.
     _home: tempfile::TempDir,
 }
@@ -145,6 +149,10 @@ pub struct Count {
     pub requests: u32,
     pub usage: Usage,
     pub errors: Vec<String>,
+    /// What memory asked for at night, by model. Providers may not count it.
+    pub background: BTreeMap<String, u32>,
+    /// Of those. Another model may have helped out.
+    pub background_errors: Vec<String>,
 }
 
 impl Meter {
@@ -164,10 +172,19 @@ impl Provider for Meter {
     }
 
     async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
-        self.count.lock().expect("not poisoned").requests += 1;
+        let (background, model) = (req.background, req.model.clone());
+        {
+            let mut count = self.count.lock().expect("not poisoned");
+            match background {
+                true => *count.background.entry(model).or_default() += 1,
+                false => count.requests += 1,
+            }
+        }
         let answer = self.inner.chat(req).await;
         let mut count = self.count.lock().expect("not poisoned");
         match &answer {
+            Ok(_) if background => {}
+            Err(e) if background => count.background_errors.push(format!("{e:#}")),
             Ok(r) => {
                 count.usage.prompt_tokens += r.usage.prompt_tokens;
                 count.usage.completion_tokens += r.usage.completion_tokens;
@@ -399,10 +416,12 @@ pub struct Setup {
     /// Only its provider and models are used.
     pub config: KartaConfig,
     pub provider: Arc<Backend>,
+    /// A `memory.db` to start with, on the day of [`life::TODAY`].
+    pub life: Option<PathBuf>,
 }
 
-struct World {
-    rt: Runtime,
+pub struct World {
+    pub rt: Runtime,
     calls: Log<Call>,
     asked: Log<Action>,
     sent: Log<String>,
@@ -411,7 +430,7 @@ struct World {
 }
 
 impl World {
-    async fn new(task: &Task, setup: &Setup, chat: Arc<dyn Provider>) -> anyhow::Result<Self> {
+    pub async fn new(task: &Task, setup: &Setup, chat: Arc<dyn Provider>) -> anyhow::Result<Self> {
         let home = tempfile::Builder::new().prefix("karta-").tempdir()?;
         // Not through a link: paths in the prompt and in answers must agree.
         let root = home.path().canonicalize()?;
@@ -437,6 +456,9 @@ impl World {
 
         let paths = KartaPaths::at(root.join("home"));
         std::fs::create_dir_all(paths.state_dir())?;
+        if let Some(db) = &setup.life {
+            std::fs::copy(db, paths.state_dir().join("memory.db"))?;
+        }
         // Empty: agents can never use, name or lose a key of the owner's.
         let (vault, _) = FileVault::open_in(&paths.home, true)?;
         let parts = Parts {
@@ -449,6 +471,10 @@ impl World {
         };
         let mut rt = Runtime::assemble(parts).await?;
         rt.context_chars = task.context_chars;
+        if setup.life.is_some() {
+            rt.clock = life::today();
+            rt.memory.use_clock(rt.clock.clone());
+        }
 
         let calls = Log::default();
         let outside = Arc::new(Outside {
@@ -490,6 +516,27 @@ impl World {
             };
         }
         self.rt.directory.get(AGENT).context("no agent to test")
+    }
+
+    /// The owner sleeps, and memory does its work. Then it is ten o'clock again.
+    pub async fn night(&self) -> anyhow::Result<()> {
+        self.rt.clock.set(self.rt.clock.now().timestamp() + 86_400);
+        // A failed one isn't the agent's fault; the next question shows what is left.
+        life::night(&self.rt.memory, AGENT, false).await.map(drop)
+    }
+
+    /// For using a tool without a model, as the tested agent in the owner's chat.
+    pub fn ctx(&self) -> ToolCtx {
+        ToolCtx {
+            agent: AGENT.into(),
+            workspace: self.rt.config.workspace_dir().join("projects"),
+            guard: self.owner.clone(),
+            secrets: self.rt.vault.clone(),
+            notifier: Arc::new(Phone(self.sent.clone())),
+            origin: Some(Origin::new("telegram", AGENT, CHAT)),
+            notes: Default::default(),
+            seen: Default::default(),
+        }
     }
 
     /// What happened before the task.
@@ -550,6 +597,10 @@ pub async fn play(
                 Turn::Handed(text) => (on("delegate"), Incoming::handoff(LEAD, text)),
                 Turn::Scheduled(text) => (on("telegram"), scheduled("4f1c22", text)),
                 Turn::Checklist(text) => (on("heartbeat"), heartbeat(text)),
+                Turn::Night => {
+                    w.night().await?;
+                    continue;
+                }
             };
             replies.push(agent.handle(&origin, msg).await?);
         }
@@ -572,6 +623,7 @@ pub async fn play(
         scheduled: tasks.into_iter().map(|t| t.prompt).collect(),
         soul: std::fs::read_to_string(soul)?,
         projects: w.rt.config.workspace_dir().join("projects"),
+        state: w.rt.paths.state_dir(),
         _home: w.home,
     })
 }

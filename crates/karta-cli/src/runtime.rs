@@ -1,6 +1,7 @@
 //! Wiring: config + vault + provider + memory + tools → agents.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -88,6 +89,31 @@ pub async fn connect(paths: &KartaPaths) -> anyhow::Result<(KartaConfig, Arc<Fil
     Ok((config, vault, provider))
 }
 
+/// The agents' memory, and whether it searches by meaning.
+pub fn open_memory(
+    config: &KartaConfig,
+    provider: &Arc<Backend>,
+    chat: Arc<dyn Provider>,
+    dir: &Path,
+    db: &Path,
+    souls: BTreeMap<String, PathBuf>,
+) -> anyhow::Result<(Arc<Memory>, bool)> {
+    let embedding = config.models.resolve("embedding");
+    let built_in = embedding == BUILT_IN_EMBEDDING;
+    let embedder: Option<Arc<dyn Embedder>> = if built_in {
+        Some(Arc::new(BuiltIn::load()?))
+    } else {
+        provider.embeds().then(|| provider.clone() as _)
+    };
+    let embeds = embedder.is_some();
+    let models = vec![config.models.resolve("background"), config.models.resolve("small")];
+    let memory = Memory::open(dir, db, embedder, chat, models, souls)?;
+    if embeds {
+        memory.uses_embeddings_of(if built_in { BuiltIn::NAME } else { &embedding })?;
+    }
+    Ok((memory, embeds))
+}
+
 pub struct Runtime {
     pub paths: KartaPaths,
     pub config: KartaConfig,
@@ -155,25 +181,15 @@ impl Runtime {
         let mcp = McpHub::new(ws.join("mcp.toml"), &projects, sandbox.clone(), vault.clone(), policy.clone());
         let souls: BTreeMap<_, _> =
             agents.iter().map(|a| (a.file.name.clone(), a.dir.join("SOUL.md"))).collect();
-        let embedding = config.models.resolve("embedding");
-        let built_in = embedding == BUILT_IN_EMBEDDING;
-        let embedder: Option<Arc<dyn Embedder>> = if built_in {
-            Some(Arc::new(BuiltIn::load()?))
-        } else {
-            provider.embeds().then(|| provider.clone() as _)
-        };
-        let embeds = embedder.is_some();
-        let memory = Memory::open(
+        let (memory, embeds) = open_memory(
+            &config,
+            &provider,
+            chat.clone(),
             &ws.join("memory"),
             &state.join("memory.db"),
-            embedder,
-            chat.clone(),
-            vec![config.models.resolve("background"), config.models.resolve("small")],
             souls,
         )?;
-        if embeds {
-            memory.uses_embeddings_of(if built_in { BuiltIn::NAME } else { &embedding })?;
-        }
+        let built_in = config.models.resolve("embedding") == BUILT_IN_EMBEDDING;
         // After a change of model, don't wait for the night.
         if built_in {
             memory.fill_in().await; // takes no time

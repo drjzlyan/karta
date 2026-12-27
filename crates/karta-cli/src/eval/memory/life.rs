@@ -8,6 +8,8 @@ use karta_core::hooks::{MemoryHook, Said};
 use karta_core::{Clock, Role};
 use karta_memory::Memory;
 
+/// More failed nights in a row, and the model won't come back.
+const GIVE_UP: usize = 10;
 /// When the questions are asked: a Wednesday.
 pub const TODAY: &str = "2026-07-08T10:00:00";
 /// The owner's private chat, which never ends.
@@ -16,6 +18,7 @@ pub const TEXT: &str = include_str!("life.txt");
 
 #[derive(Debug)]
 pub struct Message {
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the tests"))]
     pub day: NaiveDate,
     /// By the owner. Otherwise by Karta or, if `role` is the user, a teammate.
     pub typed: bool,
@@ -46,6 +49,7 @@ pub struct Known {
     pub importance: u8,
     pub quote: String,
     pub text: String,
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the tests"))]
     pub day: NaiveDate,
     /// Only a page says so.
     pub outside: bool,
@@ -147,6 +151,7 @@ impl Life {
     }
 
     /// Every message and its chat.
+    #[cfg(test)]
     pub fn said(&self) -> impl Iterator<Item = (&str, &Message)> {
         self.entries.iter().filter_map(|e| match &e.what {
             What::Message(m) => Some((e.chat.as_str(), m)),
@@ -155,11 +160,19 @@ impl Life {
     }
 
     /// Let it all happen again, up to today, with a night after each day.
-    pub async fn replay(&self, memory: &Memory, clock: &Clock, agent: &str) -> anyhow::Result<()> {
+    /// `lived` hears of each day that is over.
+    pub async fn replay(
+        &self,
+        memory: &Memory,
+        clock: &Clock,
+        agent: &str,
+        lived: impl Fn(NaiveDate),
+    ) -> anyhow::Result<()> {
         let today: NaiveDateTime = TODAY.parse()?;
         let mut day = self.entries.first().context("an empty life")?.at.date();
         // Where outside text in a chat came from, as agents keep track of it.
         let mut outside: HashMap<&str, String> = HashMap::new();
+        let mut failed = 0;
         while day < today.date() {
             for e in self.entries.iter().filter(|e| e.at.date() == day) {
                 clock.set(timestamp(e.at)?);
@@ -179,34 +192,34 @@ impl Life {
                     }
                 }
             }
+            lived(day);
             day = day + Days::new(1);
             clock.set(timestamp(day.and_time(NaiveTime::from_hms_opt(3, 30, 0).context("a time")?))?);
-            night(memory, agent, day == today.date()).await?;
+            match night(memory, agent, day == today.date()).await? {
+                Ok(()) => failed = 0,
+                Err(_) if failed + 1 < GIVE_UP => failed += 1,
+                Err(e) => return Err(e.context(format!("{GIVE_UP} nights in a row failed"))),
+            }
         }
         clock.set(timestamp(today)?);
         Ok(())
     }
 }
 
-/// What the service does each night. A failed one goes on with the next, but
-/// after the last there is no other.
-pub async fn night(memory: &Memory, agent: &str, last: bool) -> anyhow::Result<()> {
-    let mut tries = if last { 3 } else { 1 };
-    loop {
-        tries -= 1;
-        match memory.sleep(agent).await {
-            Err(e) if tries == 0 && last => return Err(e.context("nothing was learned in the last night")),
-            Err(e) => {
-                tracing::warn!("a night failed: {e:#}");
-                if tries == 0 {
-                    break;
-                }
-            }
-            Ok(_) => break,
+/// What the service does each night. Without a model it goes on with the next
+/// night, which is the inner result. After the last there is no other.
+pub async fn night(memory: &Memory, agent: &str, last: bool) -> anyhow::Result<anyhow::Result<()>> {
+    let mut learned = memory.sleep(agent).await;
+    for _ in 0..2 {
+        if last && learned.is_err() {
+            learned = memory.sleep(agent).await;
         }
     }
+    if last {
+        learned = Ok(learned.context("nothing was learned in the last night")?);
+    }
     memory.fade()?;
-    Ok(())
+    Ok(learned.map(drop))
 }
 
 #[cfg(test)]
@@ -289,7 +302,7 @@ mod tests {
         let m = Memory::open(d.path(), &db, None, model.clone(), vec!["m".into()], Default::default());
         let m = m.unwrap();
         let text = "== 2026-07-01 08:10\nowner: one\nkarta x.com: two\nowner: three\nreset\nowner: four\n";
-        let e = parse(text).unwrap().replay(&m, &clock, "main").await.unwrap_err();
+        let e = parse(text).unwrap().replay(&m, &clock, "main", |_| ()).await.unwrap_err();
         assert!(format!("{e:#}").contains("down"), "{e:#}");
         let nights: Vec<String> = model.0.lock().unwrap().iter().map(|t| local(*t)).collect();
         // Every night until today, the last one three times.
@@ -303,7 +316,9 @@ mod tests {
         let quiet = parse("== 2026-07-07 08:00 heartbeat:1\nmate: anything?\n").unwrap();
         let d = tempfile::tempdir().unwrap();
         let m = Memory::open(d.path(), &d.path().join("m.db"), None, model, vec![], Default::default());
-        quiet.replay(&m.unwrap(), &clock, "main").await.unwrap();
+        let days = std::cell::Cell::new(0);
+        quiet.replay(&m.unwrap(), &clock, "main", |_| days.set(days.get() + 1)).await.unwrap();
+        assert_eq!(days.get(), 1);
         assert_eq!(clock.now().format("%A %F %H:%M").to_string(), "Wednesday 2026-07-08 10:00");
     }
 

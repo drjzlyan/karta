@@ -85,6 +85,12 @@ enum Cmd {
         /// Role or model id
         #[arg(default_value = "main")]
         model: String,
+        /// Test what agents learn and remember instead: six months of an invented owner, then questions
+        #[arg(long)]
+        memory: bool,
+        /// Test only what memory finds, without a model
+        #[arg(long, conflicts_with_all = ["memory", "quick", "runs", "save", "against"])]
+        search: bool,
         /// Each task once, for a first look
         #[arg(long, conflicts_with = "runs")]
         quick: bool,
@@ -221,10 +227,18 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             }
             Ok(())
         }
-        Cmd::Eval { model, quick, runs, only, set_aside, save, against } => {
+        Cmd::Eval { model, memory, search, quick, runs, only, set_aside, save, against } => {
             let runs = if quick { 1 } else { runs.into() };
-            return eval::run(paths, eval::Options { model, runs, only, aside: set_aside, save, against })
-                .await;
+            let part = match (memory, search) {
+                (true, _) => eval::Part::Memory,
+                (_, true) => eval::Part::Search,
+                _ => eval::Part::Work,
+            };
+            return eval::run(
+                paths,
+                eval::Options { model, runs, only, aside: set_aside, save, against, part },
+            )
+            .await;
         }
         Cmd::Chat { agent } => chat(paths, agent).await,
         Cmd::Secret { cmd } => secret(&paths, cmd).await,

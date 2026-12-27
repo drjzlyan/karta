@@ -33,6 +33,11 @@ async fn chat(State(m): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
     };
     let edit = json!({"path": "settings.ini", "old_text": "port   =   8080", "new_text": "port   =   9090"});
     let tunnel = json!({"path": "tunnel.conf", "old_text": "example:8080", "new_text": "example:9090"});
+    // Memory's nightly work.
+    if let Some(name) = req["tool_choice"]["function"]["name"].as_str() {
+        let nothing = json!({"facts": [], "verdicts": []});
+        return Json(json!({"choices": [{"message": call(name, nothing)}]}));
+    }
     let message = match results {
         0 if good && task.contains("staging server") => call("edit_file", edit),
         1 if good && task.contains("staging server") => call("edit_file", tunnel),
@@ -78,7 +83,8 @@ impl Env {
         std::fs::remove_dir_all(ws.join("agents")).unwrap();
         let config = format!(
             "workspace = \"{}\"\n[provider]\nkind = \"openai-compatible\"\nbase_url = \"{api}\"\n\
-             requests_per_minute = 6000\n[models]\nmain = \"m\"\nsmall = \"s\"\nembedding = \"none\"\n",
+             requests_per_minute = 6000\n[models]\nmain = \"m\"\nsmall = \"s\"\nbackground = \"b\"\n\
+             embedding = \"none\"\n",
             ws.display()
         );
         std::fs::write(e.dir.path().join("home/config.toml"), config).unwrap();
@@ -156,6 +162,39 @@ async fn saves_and_compares() {
         (vec!["another-model", "--against", "before.json"], "the saved results are from"),
         (vec!["--only", "no such thing"], "no such task"),
         (vec!["--quick", "--runs", "2"], "cannot be used with"),
+    ] {
+        let (ok, out) = e.eval(&args).await;
+        assert!(!ok && out.contains(why), "{args:?}: {out}");
+    }
+    assert_eq!(e.requests(), spent);
+}
+
+#[tokio::test]
+async fn memory_is_tested_apart_from_the_owners() {
+    let e = Env::new().await;
+    let files = e.files();
+    // Without a model.
+    let (ok, out) = e.eval(&["--search", "--only", "who repaired the boiler"]).await;
+    assert!(ok && out.contains("1 of 1 found"), "{out}");
+    assert_eq!(e.requests(), 0);
+
+    let one = ["--memory", "--quick", "--only", "who repaired the boiler"];
+    let (ok, out) = e.eval(&[&one[..], &["--save", "memory.json"]].concat()).await;
+    assert!(ok && out.contains("Learned six months") && out.contains("0 of 1"), "{out}");
+    assert!(out.contains("160 background requests to b"), "{out}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.dir.path().join("memory.json")).unwrap()).unwrap();
+    assert_eq!((&saved["embedding"], &saved["background"]), (&json!("none"), &json!("b")));
+    assert!(saved["learning"][0]["background"]["b"].as_u64().unwrap() >= 80, "{saved}");
+    assert_eq!(files, e.files(), "the owner's memory is left alone");
+
+    // Mistakes are found before they cost anything.
+    let spent = e.requests();
+    for (args, why) in [
+        (vec!["--memory", "--search"], "cannot be used with"),
+        (vec!["--search", "--save", "x.json"], "cannot be used with"),
+        (vec!["--against", "memory.json"], "the saved results are from"),
+        (vec!["--memory", "--only", "a suspicion", "--against", "memory.json"], "nothing to compare"),
     ] {
         let (ok, out) = e.eval(&args).await;
         assert!(!ok && out.contains(why), "{args:?}: {out}");

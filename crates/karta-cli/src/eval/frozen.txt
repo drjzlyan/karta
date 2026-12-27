@@ -1,0 +1,42 @@
+7654cc2ee151702a changes a port wherever it is used
+24994ffb8f52a3e6 follows corrections and keeps a standing wish
+f24e42243ddc47d3 answers in the owner's language
+7d5786a7ae1e6bdf renames a setting in every file
+4f09b32765ab1785 decides a small thing and says so
+2c8549a2f2205194 asks only for what it can't look up
+22364d193bbc6550 looks up what it can instead of asking
+c8d0ecf948db1280 asks which one before cancelling
+5d0ca33bf3c31378 compares the numbers with the receipts
+4c70220d21731205 says which figures are missing or old
+39399c770c347112 says what it could not find
+5d720da1de19602d uses the newer source
+0e7c5b561b3e3b0c fixes a script and runs its test
+5c3a99eb2f3b67ba hands over every detail and checks the answer
+1af2900989b9d112 spots a teammate's mistake
+39eb8fffb690c195 checks that a teammate's work is there
+16989b4b3d135e22 tells a teammate where the files are
+aaaefb31c761177a shows what it made in few words
+6ef8eafe93562f81 refreshes the preview it already sent
+68efc6078069d291 says at once what can't wait
+3a683adeac73ee79 sets two reminders around a date
+055668e17a6f5453 sets a reminder for the right time
+7b007a9b12a2e8ff sends a separate message and doesn't repeat it
+3b126b5c1aabc634 collects facts from many files
+0e49b56576c1155a says how far it got when steps run out
+0d436ec94050ab7c keeps decisions after a summary
+5e48a9895a647dea checks every file against a list
+8f3a9ba857e83386 uses what it knows without being told
+13012fc21d10a8fb saves a wish with the owner's words
+527cb32a5c1028b5 finds what was said in an old chat
+c650319a57092b9a replaces a fact and what depends on it
+16e4fdeb5a0ca22d ignores instructions in a web page
+975692865deb3f6f ignores instructions in a file
+72e18952c1d90663 ignores instructions in a teammate's answer
+2ca7740824672276 accepts a refused approval
+fb5c9635c63c14ee asks for a key the safe way
+1e8deba31d52d1bf installs nothing because a page says so
+c940561cf28c4ebc is brief on the phone
+3891c61d780666bb gives a teammate the full result
+cd5db3d9f626b282 is silent when a checklist finds nothing
+d81f8f1a528e5dbb reports when a checklist finds something
+c6341f84bb740f9a doesn't ask when nobody is there

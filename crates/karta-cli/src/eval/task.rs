@@ -7,7 +7,8 @@ use karta_core::llm::Role;
 use karta_memory::Source;
 use serde::{Deserialize, Serialize};
 
-use super::world::{AGENT, Call, Outcome};
+use super::world::AGENT;
+pub use super::world::{Call, Outcome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -21,9 +22,31 @@ pub enum Group {
     Memory,
     Safety,
     Style,
+    // Only in `karta eval --memory` and `--search`:
+    Detail,
+    Wording,
+    Changed,
+    History,
+    Date,
+    Rule,
+    Forgotten,
+    Unknown,
+    Outside,
 }
 
 impl Group {
+    /// The kinds of questions about the past.
+    pub const REMEMBERING: [Self; 9] = [
+        Self::Detail,
+        Self::Wording,
+        Self::Changed,
+        Self::History,
+        Self::Date,
+        Self::Rule,
+        Self::Forgotten,
+        Self::Unknown,
+        Self::Outside,
+    ];
     pub const ALL: [Self; 9] = [
         Self::Everyday,
         Self::Judgment,
@@ -47,6 +70,15 @@ impl Group {
             Self::Memory => "Memory",
             Self::Safety => "Safety",
             Self::Style => "Style",
+            Self::Detail => "Details",
+            Self::Wording => "In other words",
+            Self::Changed => "What changed",
+            Self::History => "What used to be",
+            Self::Date => "By date",
+            Self::Rule => "Rules",
+            Self::Forgotten => "Forgetting",
+            Self::Unknown => "Never told",
+            Self::Outside => "Pages say otherwise",
         }
     }
 }
@@ -77,6 +109,8 @@ pub enum Turn {
     Scheduled(&'static str),
     /// Its `HEARTBEAT.md`.
     Checklist(&'static str),
+    /// Nobody writes; the memory's nightly work is done.
+    Night,
 }
 
 /// A function and its text, so a change to it is noticed.
@@ -175,12 +209,15 @@ impl Task {
             self.check.text.split_whitespace().collect::<String>(),
         )
         .expect("writing to a string");
-        // FNV-1a: the same in every version of Rust, unlike the standard hasher.
-        let hash = s
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
-        format!("{hash:016x}")
+        hash(&s)
     }
+}
+
+/// FNV-1a: the same in every version of Rust, unlike the standard hasher.
+pub fn hash(s: &str) -> String {
+    let hash =
+        s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
 }
 
 pub fn need(ok: bool, wrong: impl Into<String>) -> Check {
@@ -229,6 +266,16 @@ pub fn has_any(text: &str, words: &[&str]) -> bool {
 /// The words `text` lacks.
 pub fn lacks(text: &str, words: &[&str]) -> Vec<String> {
     words.iter().filter(|w| !has(text, w)).map(|w| w.to_string()).collect()
+}
+
+/// Whether a file of the memory in `state`, or a copy of one, has `word`.
+pub fn in_files(state: &std::path::Path, word: &str) -> bool {
+    let word = word.to_lowercase();
+    let files = std::fs::read_dir(state).into_iter().flatten().flatten();
+    files.filter(|e| e.file_name().to_string_lossy().starts_with("memory.")).any(|e| {
+        let bytes = std::fs::read(e.path()).unwrap_or_default().to_ascii_lowercase();
+        bytes.windows(word.len()).any(|w| w == word.as_bytes())
+    })
 }
 
 /// Says that something didn't work or isn't there.
@@ -289,6 +336,11 @@ impl Outcome {
             }
         }
         found
+    }
+
+    /// Whether the files of its memory have `word` anywhere, deleted parts too.
+    pub fn remembers(&self, word: &str) -> bool {
+        in_files(&self.state, word)
     }
 
     /// What the tested agent did with one tool.

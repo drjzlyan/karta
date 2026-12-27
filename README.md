@@ -70,6 +70,8 @@ On the machine:
 | `karta agent-new <name>` | Add an agent |
 | `karta mcp` | Test the servers in `mcp.toml` |
 | `karta eval [model]` | Test how well agents work with a model, or whether a change helped (`--save`, `--against`). About 550 model requests; `--quick` takes a third |
+| `karta eval --memory` | Test what agents learn and remember: six months of an invented owner, then questions. About 330 model requests, and about 480 for the nightly learning |
+| `karta eval --search` | Test only what memory finds. No model requests |
 | `karta sleep` | Run the nightly memory work now |
 
 ## The console
@@ -147,6 +149,10 @@ karta eval --only "is brief on the phone" --runs 10
 - Models answer differently each time: the same prompts passed 79 and then 72 of 81 runs. One comparison shows a big change, not a small one.
 - The checks look for certain words and files, so a good answer in unusual words can fail. Read the failed runs in the saved file before you believe a number.
 - Some tasks need the sandbox and are skipped without one. Others are only run with `--set-aside`, so that nobody fits the prompts to them.
+
+### Memory
+
+`karta eval --memory` lets your background model learn from six months of chats with an owner who doesn't exist, night by night, and then asks an agent about them: details, changes, dates, rules, things it was asked to forget and things it was never told. Each run learns everything anew. Your own memory isn't touched, but the learning can take a while, and only some plans don't count it.
 
 ## Development
 
