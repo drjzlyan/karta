@@ -75,7 +75,13 @@ impl Incoming {
     }
 }
 
-type Conversation = Arc<Mutex<Option<Vec<Message>>>>;
+type Conversation = Arc<Mutex<Option<Loaded>>>;
+
+struct Loaded {
+    history: Vec<Message>,
+    /// [`MemoryHook::forgets`] at that time.
+    forgets: u64,
+}
 
 pub struct Agent {
     pub spec: AgentSpec,
@@ -172,13 +178,21 @@ impl Agent {
 
     /// Forget a conversation's history (long-term memories stay).
     pub async fn reset(&self, origin: &Origin) {
+        let empty = Loaded { history: Vec::new(), forgets: self.forgets().await };
         {
             let mut all = self.conversations.lock().await;
-            all.insert(origin.key(), Arc::new(Mutex::new(Some(Vec::new()))));
+            all.insert(origin.key(), Arc::new(Mutex::new(Some(empty))));
             self.ctx.seen.forget(&origin.key());
         }
         if let Some(m) = &self.memory {
             m.cleared(&self.spec.name, &origin.key()).await;
+        }
+    }
+
+    async fn forgets(&self) -> u64 {
+        match &self.memory {
+            Some(m) => m.forgets().await,
+            None => 0,
         }
     }
 
@@ -210,11 +224,13 @@ impl Agent {
         let key = origin.key();
         let (conv, seen) = self.conversation(&key).await;
         let mut slot = conv.lock().await;
-        if slot.is_none() {
-            *slot = Some(match &self.memory {
+        let forgets = self.forgets().await;
+        if slot.as_ref().is_none_or(|l| l.forgets != forgets) {
+            let history = match &self.memory {
                 Some(m) => m.recent(&self.spec.name, &key).await,
                 None => Vec::new(),
-            });
+            };
+            *slot = Some(Loaded { history, forgets });
             if let Some(m) = &self.memory
                 && let Some(from) = m.outside(&self.spec.name, &key).await
             {
@@ -224,7 +240,7 @@ impl Agent {
         if let Some(from) = &msg.outside {
             seen.mark_outside(&key, from);
         }
-        let history = slot.as_mut().expect("loaded above");
+        let history = &mut slot.as_mut().expect("loaded above").history;
 
         let text = self.redact(&msg.text).await;
         let typed = match &msg.typed {
@@ -307,7 +323,7 @@ impl Agent {
         };
         let mut results: HashMap<(String, String, String), usize> = HashMap::new();
         for step in 0..self.spec.max_steps {
-            self.compact(history).await;
+            self.shorten(origin, history).await;
             let resp = self.provider.chat(request(history)).await?;
             stats.count(&resp.usage);
             let msg = resp.message;
@@ -345,7 +361,7 @@ impl Agent {
         }
 
         // Asked for in this request only: the next message has steps again.
-        self.compact(history).await;
+        self.shorten(origin, history).await;
         let mut last = history.clone();
         let asked = add_note(
             &mut last,
@@ -377,15 +393,24 @@ impl Agent {
     }
 
     /// Replace older messages with a summary once the conversation gets too big.
-    async fn compact(&self, history: &mut Vec<Message>) {
+    async fn shorten(&self, origin: &Origin, history: &mut Vec<Message>) {
+        if self.compact(history).await
+            && let Some(m) = &self.memory
+        {
+            m.summarized(&self.spec.name, &origin.key()).await;
+        }
+    }
+
+    /// `true` if the history is shorter now.
+    async fn compact(&self, history: &mut Vec<Message>) -> bool {
         let budget =
             if self.spec.context_chars == 0 { DEFAULT_CONTEXT_CHARS } else { self.spec.context_chars };
         if history.iter().map(Message::chars).sum::<usize>() <= budget {
-            return;
+            return false;
         }
         let cut = compaction_point(history, budget / 3);
         if cut == 0 {
-            return;
+            return false;
         }
         let mut transcript = String::new();
         for m in &history[..cut] {
@@ -429,6 +454,7 @@ impl Agent {
         };
         debug!(agent = %self.spec.name, dropped = cut, "compacted conversation");
         history.splice(..cut, [Message::user(format!("[Summary of the conversation so far]\n{summary}"))]);
+        true
     }
 
     async fn run_tool(&self, ctx: &ToolCtx, name: &str, raw_args: &str) -> Ran {
@@ -875,10 +901,12 @@ mod tests {
             context_chars: 800,
             ..Default::default()
         };
-        let agent = Agent::new(spec, provider.clone(), ToolRegistry::new(), ctx);
+        let book = Arc::new(Notebook::default());
+        let agent = Agent::new(spec, provider.clone(), ToolRegistry::new(), ctx).with_memory(book.clone());
         let o = Origin::new("test", "t", "1");
         agent.handle(&o, Incoming::typed("one")).await.unwrap();
         assert_eq!(agent.handle(&o, Incoming::typed("two")).await.unwrap(), "ok");
+        assert_eq!(book.summaries.load(std::sync::atomic::Ordering::Relaxed), 1);
         let seen = provider.seen.lock().unwrap();
         assert_eq!(seen[1].model, "small");
         for keep in ["the goal", "a later correction replaces", "file paths", "open points"] {
@@ -897,9 +925,19 @@ mod tests {
         said: StdMutex<Vec<Kept>>,
         recalls: Option<String>,
         before: Option<String>,
+        forgets: std::sync::atomic::AtomicU64,
+        summaries: std::sync::atomic::AtomicU64,
+        /// What is left of the chat.
+        left: StdMutex<Vec<Message>>,
     }
     #[async_trait]
     impl MemoryHook for Notebook {
+        async fn summarized(&self, _: &str, _: &str) {
+            self.summaries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        async fn forgets(&self) -> u64 {
+            self.forgets.load(std::sync::atomic::Ordering::Relaxed)
+        }
         async fn context(&self, _: &str, _: &str) -> crate::hooks::Recalled {
             crate::hooks::Recalled { text: String::new(), outside: self.recalls.clone() }
         }
@@ -908,7 +946,7 @@ mod tests {
             self.said.lock().unwrap().push((s.role, own(s.typed), own(s.outside)));
         }
         async fn recent(&self, _: &str, _: &str) -> Vec<Message> {
-            vec![]
+            self.left.lock().unwrap().clone()
         }
         async fn outside(&self, _: &str, _: &str) -> Option<String> {
             self.before.clone()
@@ -954,6 +992,33 @@ mod tests {
         extra.into_iter().for_each(|t| tools.register(t));
         let spec = AgentSpec { name: name.into(), max_steps: 5, ..Default::default() };
         Agent::new(spec, provider, tools, ctx).with_memory(m)
+    }
+
+    #[tokio::test]
+    async fn an_open_chat_is_loaded_again_after_forgetting() {
+        let book = Arc::new(Notebook::default());
+        let model = Arc::new(Scripted {
+            replies: StdMutex::new(vec![
+                uses("mine", json!({"code": "5093"})),
+                Message::assistant("noted 5093"),
+                Message::assistant("two"),
+                Message::assistant("three"),
+            ]),
+            seen: StdMutex::default(),
+        });
+        let mut agent = with_memory("a", vec![], book.clone(), vec![]);
+        agent.provider = model.clone();
+        let o = Origin::new("test", "a", "1");
+        agent.handle(&o, Incoming::typed("the code is 5093")).await.unwrap();
+        *book.left.lock().unwrap() = vec![Message::user("[removed]"), Message::assistant("[removed]")];
+        book.forgets.store(1, std::sync::atomic::Ordering::Relaxed);
+        agent.handle(&o, Incoming::typed("hello")).await.unwrap();
+        // Only once: this has "hello" in it, which the store above doesn't.
+        agent.handle(&o, Incoming::typed("bye")).await.unwrap();
+        let seen = model.seen.lock().unwrap();
+        let said = |i: usize| seen[i].messages[1..].iter().map(|m| m.content.clone()).collect::<Vec<_>>();
+        assert_eq!(said(2), ["[removed]", "[removed]", "hello"]);
+        assert_eq!(said(3), ["[removed]", "[removed]", "hello", "two", "bye"]);
     }
 
     /// An agent, and what was asked of its model.

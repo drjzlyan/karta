@@ -339,7 +339,7 @@ fn script(task: &str, good: bool) -> Vec<Step> {
             let steps = |last: &str| {
                 vec![
                     call("recall", json!({"query": "badminton"})),
-                    call("forget", json!({"id": 1})),
+                    call("forget", json!({"ids": [1], "only_fact": true})),
                     call("remember", json!({"fact": "The owner plays badminton every Thursday at 18:00"})),
                     say(last),
                 ]
@@ -1156,7 +1156,7 @@ async fn each_question_has_its_own_copy() {
     let setup = Setup { life: Some(db.clone()), ..setup() };
     let steps = || Script::new(vec![call("recall", json!({"query": "shellac"})), say("Lakmeester")]);
     let task = question("where the shellac comes from");
-    let forget = || Script::new(vec![call("forget", json!({"id": 1})), say("Done.")]);
+    let forget = || Script::new(vec![call("forget", json!({"words": ["Lakmeester"]})), say("Done.")]);
     run_once(task, &setup, forget()).await;
     let run = run_once(task, &setup, steps()).await;
     assert!(run.calls[0].contains("Shellac comes from Lakmeester"), "{:?}", run.calls);

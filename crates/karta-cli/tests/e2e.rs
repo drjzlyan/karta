@@ -902,6 +902,41 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     assert_eq!(f[0]["source"], "owner");
     ok("DELETE", &format!("/memory/{id}"), NONE).await;
     assert_eq!(ok("GET", "/memory?q=tea", NONE).await["facts"], json!([]));
+
+    // Forgetting for good: first the list, then exactly what was on it.
+    ok("POST", "/memory", json!({"text": "A telescope is hidden", "importance": 3})).await;
+    let id = ok("GET", "/memory?q=telescope", NONE).await["facts"][0]["id"].as_i64().unwrap();
+    let traces = async || ok("POST", &format!("/memory/{id}/traces"), json!({"words": ["telescope"]})).await;
+    let messages = async |n: usize| {
+        for _ in 0..100 {
+            let v = traces().await;
+            if v["messages"].as_array().unwrap().len() >= n {
+                return v;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{n} messages: {}", traces().await);
+    };
+    e.say(OWNER, "I bought a telescope for Tomas");
+    let shown = messages(1).await;
+    assert_eq!(shown["facts"], json!([id]));
+    let items = shown["items"].to_string();
+    assert!(items.contains("telescope for Tomas") && items.contains("A telescope is hidden"), "{items}");
+    let n = shown["messages"].as_array().unwrap().len();
+    e.say(OWNER, "The telescope is at Joris's place");
+    messages(n + 1).await;
+    let forget = |facts: &Value, messages: &Value| json!({"words": ["telescope"], "facts": facts, "messages": messages, "mark": shown["mark"]});
+    let path = format!("/memory/{id}/forget");
+    let (status, v) = me("POST", &path, forget(&json!([id, 999_999]), &json!([]))).await;
+    assert!(status == 400 && v["error"].as_str().unwrap().contains("changed"), "{v}");
+    let (status, v) = me("POST", &path, json!({"facts": [id], "mark": shown["mark"]})).await;
+    assert!(status == 400 && v["error"].as_str().unwrap().contains("words"), "{v}");
+    ok("POST", &path, forget(&shown["facts"], &shown["messages"])).await;
+    assert_eq!(ok("GET", "/memory?q=telescope", NONE).await["facts"], json!([]));
+    let db = std::fs::read(e.home().join("state/memory.db")).unwrap();
+    let has = |text: &str| db.windows(text.len()).any(|w| w == text.as_bytes());
+    assert!(!has("telescope for Tomas"));
+    assert!(has("at Joris's place"), "it wasn't on the list");
     let t = ok("POST", "/schedule", json!({"agent": "scout", "prompt": "look", "cron": "0 9 * * *"})).await;
     assert_eq!(
         me("POST", "/schedule", json!({"agent": "scout", "prompt": "p", "at": "2001-01-01T00:00"})).await.0,

@@ -31,6 +31,16 @@ pub struct Action {
     pub risk: Risk,
     /// The answer can be remembered (a site).
     pub offer_always: bool,
+    pub private: Option<Private>,
+}
+
+/// The summary is only for the owner who is asked.
+#[derive(Debug, Clone, Serialize)]
+pub struct Private {
+    /// What the log keeps instead.
+    pub log: String,
+    /// The chat it is about. Other owners aren't asked.
+    pub chat: String,
 }
 
 /// What the owner pressed.
@@ -99,7 +109,7 @@ impl Guard for AuditGuard {
             };
             self.log.write(
                 "action",
-                serde_json::json!({"agent": action.agent, "tool": action.tool, "summary": action.summary, "allowed": allowed, "why": why}),
+                serde_json::json!({"agent": action.agent, "tool": action.tool, "summary": action.private.as_ref().map_or(&action.summary, |p| &p.log), "allowed": allowed, "why": why}),
             );
         }
         decision
@@ -207,6 +217,7 @@ mod tests {
             summary: "rm -rf x".into(),
             risk,
             offer_always: false,
+            private: None,
         }
     }
 
@@ -249,6 +260,11 @@ mod tests {
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log.lines().count(), 1);
         assert!(log.contains("rm -rf x") && log.contains("\"allowed\":true"));
+        let private = Private { log: "2 memories".into(), chat: "1".into() };
+        g.check(&Action { private: Some(private), ..action(Risk::High) }).await;
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.lines().last().unwrap().contains("2 memories"));
+        assert_eq!(log.matches("rm -rf x").count(), 1);
     }
 
     struct Silent;

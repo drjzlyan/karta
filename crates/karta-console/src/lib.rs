@@ -190,6 +190,8 @@ pub fn router(c: Arc<Console>) -> Router {
         .route("/mcp/{name}/tools", get(mcp_tools))
         .route("/memory", get(facts).post(add_fact))
         .route("/memory/{id}", put(put_fact).delete(remove_fact))
+        .route("/memory/{id}/traces", post(traces))
+        .route("/memory/{id}/forget", post(forget))
         .route("/profile", get(profile).put(put_profile))
         .route("/schedule", get(schedule).post(add_task))
         .route("/schedule/{agent}/{id}", axum::routing::delete(remove_task))
@@ -691,6 +693,45 @@ async fn remove_fact(State(c): Shared, Path(id): Path<i64>, Query(w): Query<Whos
         bail_with("this memory is already gone")?;
     }
     done()
+}
+
+#[derive(Deserialize)]
+struct ForgetIn {
+    /// Messages with these go as well.
+    #[serde(default)]
+    words: Vec<String>,
+    /// What the list had, when the owner agreed to it.
+    #[serde(default)]
+    facts: Vec<i64>,
+    #[serde(default)]
+    messages: Vec<i64>,
+    #[serde(default)]
+    mark: String,
+}
+
+/// What belongs to a memory, for the owner to look at before it goes.
+async fn traces(State(c): Shared, Path(id): Path<i64>, Json(b): Json<ForgetIn>) -> Reply {
+    const MAX: usize = 200;
+    let t = c.memory.traces(&[id], &b.words)?;
+    if t.facts.len() + t.messages.len() > MAX {
+        bail_with(&format!("{} have these words. Use rarer ones.", t.count()))?;
+    }
+    Ok(Json(json!({
+        "items": t.items(None),
+        "mark": t.mark(),
+        "facts": t.facts.iter().map(|f| f.id).collect::<Vec<_>>(),
+        "messages": t.messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+    })))
+}
+
+async fn forget(State(c): Shared, Path(id): Path<i64>, Json(b): Json<ForgetIn>) -> Reply {
+    if b.words.is_empty() {
+        bail_with("say which words give it away; without them it can't be found in chats and files")?;
+    }
+    let t = c.memory.traces(&[id], &b.words)?.only(&b.facts, &b.messages, &b.mark)?;
+    let cleaned = c.memory.forget(t).await?;
+    let (files, all) = c.memory.still_mentioned(&b.words).await;
+    Ok(Json(json!({"cleaned": cleaned, "files": files, "all": all})))
 }
 
 #[derive(Deserialize)]

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::store::{Episode, Fact, NewFact, Provenance, Source, find_quote};
-use crate::{Learner, Memory};
+use crate::{Learner, Memory, REMOVED};
 
 const CHUNK: usize = 24_000;
 const MAX_EPISODES: usize = 1_000;
@@ -182,12 +182,19 @@ impl Memory {
     pub async fn sleep(&self, agent: &str) -> anyhow::Result<SleepReport> {
         let mut report = SleepReport::default();
         self.fill_in().await;
+        // Again, if the owner had something forgotten that was being read.
+        while !self.round(agent, &mut report).await? {}
+        Ok(report)
+    }
+
+    async fn round(&self, agent: &str, report: &mut SleepReport) -> anyhow::Result<bool> {
+        let forgets = self.db().forgets()?;
         let key = format!("consolidated:{agent}");
         let after: i64 = self.db().get_state(&key)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         let episodes = self.db().episodes_after(agent, after, MAX_EPISODES)?;
 
         // The heartbeat talks to itself; there's nothing to learn from it.
-        let quiet = |e: &Episode| e.conversation.starts_with("heartbeat:");
+        let quiet = |e: &Episode| e.conversation.starts_with("heartbeat:") || e.text == REMOVED;
         let mut heard = Heard::default();
         for (i, e) in episodes.iter().enumerate() {
             if !quiet(e) {
@@ -206,8 +213,8 @@ impl Memory {
             // Text from outside never shares a round with the owner's own.
             let next = episodes[i + 1..].iter().find(|e| !quiet(e)).map(|e| label(e).source);
             if heard.transcript.len() > CHUNK || next != Some(heard.from.source) {
-                if !heard.transcript.is_empty() {
-                    self.learn(agent, &heard, &mut report).await?;
+                if !heard.transcript.is_empty() && !self.learn(agent, &heard, forgets, report).await? {
+                    return Ok(false);
                 }
                 // Saved per chunk: a failure later doesn't repeat this work.
                 self.db().set_state(&key, &e.id.to_string())?;
@@ -217,7 +224,7 @@ impl Memory {
         if let Some(last) = episodes.last() {
             self.db().set_state(&key, &last.id.to_string())?;
         }
-        Ok(report)
+        Ok(true)
     }
 
     /// Fade unused facts once per night, whatever the number of agents.
@@ -225,12 +232,23 @@ impl Memory {
         let db = self.db();
         let now = db.now();
         db.remove_old_copies();
+        if db.needs_cleaning()? && !db.clean()? {
+            tracing::warn!("someone is using the memory, so its files are cleaned another night");
+        }
         let last: i64 = db.get_state("faded_at")?.and_then(|s| s.parse().ok()).unwrap_or(now);
         db.set_state("faded_at", &now.to_string())?;
         db.fade((now - last) as f64 / 86_400.0)
     }
 
-    async fn learn(&self, agent: &str, heard: &Heard, report: &mut SleepReport) -> anyhow::Result<()> {
+    /// `false`, and nothing saved, if something was forgotten since `forgets`:
+    /// it may be in here.
+    async fn learn(
+        &self,
+        agent: &str,
+        heard: &Heard,
+        forgets: u64,
+        report: &mut SleepReport,
+    ) -> anyhow::Result<bool> {
         let tool = ToolSpec {
             name: "save_facts".into(),
             description: "Save what is worth remembering for months.".into(),
@@ -258,9 +276,12 @@ impl Memory {
             .filter(|f: &Extracted| !f.text.trim().is_empty())
             .collect();
         if facts.is_empty() {
-            return Ok(());
+            return Ok(self.db().forgets()? == forgets);
         }
         let vectors = self.embed_docs(&facts.iter().map(|f| f.text.clone()).collect::<Vec<_>>()).await;
+        if self.db().forgets()? != forgets {
+            return Ok(false);
+        }
 
         let closeness = self.closeness();
         let mut pairs: Vec<Pair> = Vec::new();
@@ -298,11 +319,12 @@ impl Memory {
             }));
             report.learned.push(f.text);
         }
-        self.settle(pairs, report).await
+        self.settle(pairs, forgets, report).await?;
+        Ok(true)
     }
 
     /// Ask which related pairs say the same thing or contradict each other.
-    async fn settle(&self, pairs: Vec<Pair>, report: &mut SleepReport) -> anyhow::Result<()> {
+    async fn settle(&self, pairs: Vec<Pair>, forgets: u64, report: &mut SleepReport) -> anyhow::Result<()> {
         if pairs.is_empty() {
             return Ok(());
         }
@@ -326,6 +348,10 @@ impl Memory {
             // Both facts simply stay.
             Err(_) => return Ok(()),
         };
+        // One of them may be gone, and must not take the other along.
+        if self.db().forgets()? != forgets {
+            return Ok(());
+        }
         let mut gone = HashSet::new();
         for v in v["verdicts"].as_array().into_iter().flatten() {
             let Ok(v) = serde_json::from_value::<Verdict>(v.clone()) else { continue };

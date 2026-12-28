@@ -14,6 +14,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 const SCHEMA: &str = "
 PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
+-- overwrite what is deleted
+PRAGMA secure_delete = ON;
 CREATE TABLE IF NOT EXISTS episodes(
   id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, agent TEXT NOT NULL,
   conversation TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
@@ -45,6 +47,10 @@ ALTER TABLE facts ADD COLUMN quote TEXT NOT NULL DEFAULT '';
 "];
 
 const DAY: f64 = 86_400.0;
+/// A chat is loaded again with messages of this many seconds, at most.
+pub(crate) const LOADED: i64 = 7 * 86_400;
+/// So many of the last messages are surely in front of the agent.
+const IN_VIEW: usize = 10;
 /// The copy made before an upgrade also has what was forgotten since.
 const KEEP_COPY: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
@@ -115,6 +121,7 @@ pub struct NewFact {
 #[derive(Debug, Clone)]
 pub struct Episode {
     pub id: i64,
+    pub agent: String,
     pub ts: i64,
     pub conversation: String,
     pub role: String,
@@ -125,7 +132,7 @@ pub struct Episode {
 }
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
     pub clock: Clock,
 }
 
@@ -167,7 +174,7 @@ fn fts_query(text: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" OR "))
 }
 
-fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
+pub(crate) fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
     Ok(Fact {
         id: r.get(0)?,
         agent: r.get(1)?,
@@ -185,11 +192,12 @@ fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
     })
 }
 
-const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote";
+pub(crate) const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote";
 /// The first column after [`FACT_COLS`].
-const NEXT_COL: usize = 11;
+pub(crate) const NEXT_COL: usize = 11;
 
-const EPISODE_COLS: &str = "e.id, e.ts, e.conversation, e.role, e.text, e.typed, e.outside";
+pub(crate) const EPISODE_COLS: &str =
+    "e.id, e.ts, e.conversation, e.role, e.text, e.typed, e.outside, e.agent";
 
 /// Switch to write-ahead logging, which the file then remembers. If two programs
 /// do this at once, SQLite fails at once instead of waiting for the busy timeout,
@@ -247,15 +255,25 @@ fn backup(path: &Path, version: usize) -> std::path::PathBuf {
 /// Did the owner say `quote` in one of the messages they typed? Only letters
 /// and digits count: phones type `’` where a model writes `'`.
 pub fn find_quote<'a>(quote: &str, typed: impl IntoIterator<Item = &'a str>) -> bool {
-    let plain = |s: &str| {
-        let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-        words.collect::<Vec<_>>().join(" ").to_lowercase()
-    };
     let quote = plain(quote);
     // Short answers count only as a whole: "in Berlin", but not any "in".
     let enough = quote.len() >= 10;
     !quote.is_empty()
         && typed.into_iter().map(plain).any(|t| t == quote || enough && t.contains(quote.as_str()))
+}
+
+/// Only the letters and digits of a text, in lower case.
+pub(crate) fn plain(s: &str) -> String {
+    let words = s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    words.collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// What points to a fact that is deleted. Its number may be used again.
+pub(crate) fn forget_links(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
+    db.execute("DELETE FROM entities WHERE fact=?", [id])?;
+    db.execute("UPDATE facts SET replaced_by=NULL WHERE replaced_by=?", [id])?;
+    Ok(())
 }
 
 impl Store {
@@ -274,11 +292,16 @@ impl Store {
         Ok(store)
     }
 
+    /// The copies made before upgrades that are still there.
+    pub(crate) fn copies(&self) -> Vec<std::path::PathBuf> {
+        let Some(path) = self.db.path().filter(|p| !p.is_empty()) else { return vec![] };
+        let copies = (0..MIGRATIONS.len()).map(|v| backup(Path::new(path), v));
+        copies.filter(|c| c.exists()).collect()
+    }
+
     /// Copies made before upgrades, once they are old.
     pub fn remove_old_copies(&self) {
-        let Some(path) = self.db.path().filter(|p| !p.is_empty()) else { return };
-        for v in 0..MIGRATIONS.len() {
-            let copy = backup(Path::new(path), v);
+        for copy in self.copies() {
             let age = std::fs::metadata(&copy).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
             if age.is_some_and(|a| a > KEEP_COPY) {
                 let _ = std::fs::remove_file(copy);
@@ -358,14 +381,37 @@ impl Store {
         Ok(())
     }
 
-    pub fn search_episodes(&self, agent: &str, query: &str, limit: usize) -> anyhow::Result<Vec<Episode>> {
+    /// `open` is the conversation the agent is in, and the first message there
+    /// that isn't only in a summary. What it still has in front of
+    /// it there isn't found: the last messages. Only those, as a chat may go on
+    /// for years.
+    pub fn search_episodes(
+        &self,
+        agent: &str,
+        query: &str,
+        limit: usize,
+        open: Option<(&str, i64)>,
+    ) -> anyhow::Result<Vec<Episode>> {
         let Some(q) = fts_query(query) else { return Ok(vec![]) };
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {EPISODE_COLS} FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
-             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 ORDER BY rank LIMIT ?3"
+             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 AND e.id NOT IN (
+               SELECT id FROM (
+                 SELECT id, ts FROM episodes WHERE agent = ?2 AND conversation = ?4 AND id >= ?6
+                 AND id > COALESCE((SELECT upto FROM cleared WHERE agent = ?2 AND conversation = ?4), 0)
+                 ORDER BY id DESC LIMIT {IN_VIEW})
+               WHERE ts >= ?5)
+             ORDER BY rank LIMIT ?3"
         ))?;
-        let rows = st.query_map(params![q, agent, limit as i64], episode)?;
+        let since = self.now() - LOADED;
+        let (open, from) = open.unzip();
+        let rows = st.query_map(params![q, agent, limit as i64, open, since, from.unwrap_or(0)], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn last_episode(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
+        let sql = "SELECT COALESCE(MAX(id), 0) FROM episodes WHERE agent=? AND conversation=?";
+        Ok(self.db.query_row(sql, [agent, conv], |r| r.get(0))?)
     }
 
     pub fn episodes_after(&self, agent: &str, after: i64, limit: usize) -> anyhow::Result<Vec<Episode>> {
@@ -593,8 +639,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let n = tx.execute("DELETE FROM facts WHERE id=? AND agent IN ('', ?)", params![id, agent])?;
         if n > 0 {
-            tx.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
-            tx.execute("DELETE FROM entities WHERE fact=?", [id])?;
+            forget_links(&tx, id)?;
         }
         tx.commit()?;
         Ok(n > 0)
@@ -665,9 +710,10 @@ impl Store {
     }
 }
 
-fn episode(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
+pub(crate) fn episode(r: &rusqlite::Row) -> rusqlite::Result<Episode> {
     Ok(Episode {
         id: r.get(0)?,
+        agent: r.get(7)?,
         ts: r.get(1)?,
         conversation: r.get(2)?,
         role: r.get(3)?,
@@ -747,7 +793,7 @@ mod tests {
         assert_eq!(s.recent("a", "c", 10, 0).unwrap().len(), 3);
         s.clear("a", "c").unwrap();
         assert!(s.recent("a", "c", 10, 0).unwrap().is_empty());
-        assert_eq!(s.search_episodes("a", "three", 5).unwrap().len(), 1);
+        assert_eq!(s.search_episodes("a", "three", 5, None).unwrap().len(), 1);
     }
 
     #[test]
@@ -798,7 +844,7 @@ INSERT INTO state VALUES('consolidated:a', '1');
         let mut s = Store::open(&path).unwrap();
         let f = s.recall("a", "tea", None, 5).unwrap();
         assert_eq!((f[0].text.as_str(), f[0].from.source), ("Kim likes green tea", Source::Unknown));
-        let e = s.search_episodes("a", "hello", 5).unwrap();
+        let e = s.search_episodes("a", "hello", 5, None).unwrap();
         assert_eq!((e[0].text.as_str(), &e[0].outside, &e[0].typed), ("hello there", &None, &None));
         assert_eq!(s.outside("a", "c").unwrap().as_deref(), Some("earlier messages"));
         assert_eq!(s.get_state("consolidated:a").unwrap().as_deref(), Some("1"));

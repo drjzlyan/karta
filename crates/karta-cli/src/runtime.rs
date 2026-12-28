@@ -192,6 +192,10 @@ impl Runtime {
         )
         .await?;
         note.into_iter().for_each(|n| chat.tell(n));
+        // Their approvals and schedules may name what the owner wants forgotten.
+        let mut places = vec![projects.clone(), skills_dir.clone()];
+        places.extend(["schedule.json", "audit.jsonl", "audit.old.jsonl"].map(|f| state.join(f)));
+        memory.look_in(places);
         // After a change of model, don't wait for the night.
         if search.as_ref().is_some_and(|s| s.is_built_in()) {
             memory.fill_in().await; // takes no time

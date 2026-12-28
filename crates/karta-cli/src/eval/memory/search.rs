@@ -145,11 +145,8 @@ async fn look(q: &Question, setup: &Setup, model: Arc<dyn Provider>) -> anyhow::
         let word = q.finds[0];
         ask(first).await;
         let before = tool("recall", query.clone()).await?;
-        for l in before.lines().filter(|l| has(l, word)) {
-            let id = l.strip_prefix('#').and_then(|l| l.split(' ').next()?.parse::<i64>().ok());
-            if let Some(id) = id {
-                tool("forget", json!({"id": id, "quote": first})).await?;
-            }
+        if has(&before, word) {
+            tool("forget", json!({"words": [word]})).await?;
         }
         w.night().await?;
         let shown = [ask(last).await, tool("recall", query).await?].concat();
@@ -263,9 +260,6 @@ mod tests {
         "a Saturday in March",
         "the breakdown in April",
         "a date in a note",
-        "a code that is no longer needed", // the messages stay
-        "a suspicion",
-        "a present",
         "the day the workshop is closed", // messages found don't say that a page is behind them
         "the temperature of the glue",
         "the insurance of the workshop",

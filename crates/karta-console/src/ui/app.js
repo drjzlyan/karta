@@ -302,9 +302,37 @@ const pages = {
           const save = (label, share, kind) => action(label, async () => { await api('PUT', `/memory/${f.id}`, { text: t.value, importance: Number(l.value), share }); dirty = false; await load(); }, { kind, ok: 'Memory saved' });
           el.replaceChildren(h('div', null, t, f.source === 'outside' && h('small', null, 'Saving confirms that this is true.'), h('div', { class: 'row' }, l,
             save('Save', false, 'main'), f.agent && save('Save and share with everyone', true, 'plain'),
-            action('Forget', async () => { await api('DELETE', `/memory/${f.id}?agent=${seg(f.agent)}`); dirty = false; await load(); }, { kind: 'risky', ok: 'Forgotten', sure: 'Forget this for good?' }),
+            h('button', { type: 'button', class: 'risky', onclick: forget }, 'Forget'),
             h('button', { type: 'button', class: 'plain', onclick: read }, 'Cancel'))));
           t.focus();
+        };
+        const forget = () => {
+          const words = h('input', { type: 'text', 'aria-label': 'Words' }), found = h('div');
+          const named = () => words.value.split(',').map((w) => w.trim()).filter(Boolean);
+          let shown, asked = 0;
+          const look = async () => {
+            const now = ++asked, w = named();
+            shown = null; all.disabled = true;
+            const r = await api('POST', `/memory/${f.id}/traces`, { words: w });
+            if (now !== asked) return;
+            shown = { words: w, facts: r.facts, messages: r.messages, mark: r.mark }; all.disabled = !w.length;
+            found.replaceChildren(list(r.items, ''));
+          };
+          const all = action('Remove all of this', async () => {
+            const r = await api('POST', `/memory/${f.id}/forget`, shown);
+            dirty = false;
+            const left = [r.files.length && `Still mentioned in: ${r.files.slice(0, 10).join(', ')}.`, !r.all && 'Not all files were looked at.', !r.cleaned && 'Its files still have traces, as they are in use or the disk is full. Karta tries again every few minutes.'].filter(Boolean).join(' ');
+            toast(left ? `Forgotten. ${left}` : 'Forgotten', Boolean(left));
+            await load();
+          }, { kind: 'risky', sure: 'Remove everything on this list for good?' });
+          let soon;
+          words.addEventListener('input', () => { shown = null; all.disabled = true; clearTimeout(soon); soon = setTimeout(() => look().catch((x) => toast(x.message, true)), 400); });
+          el.replaceChildren(h('div', null, field('Which words give it away?', words, 'Rare words, like a name or a code, separated by commas. Every message with one of them goes.'), found,
+            h('small', null, 'Whole messages go, with everything in them. Telegram keeps its own copy; delete it there.'), h('div', { class: 'row' }, all,
+            action('Only this memory', async () => { await api('DELETE', `/memory/${f.id}?agent=${seg(f.agent)}`); dirty = false; await load(); }, { kind: 'plain', ok: 'Memory deleted', sure: 'Delete this memory? What was said in chats stays.' }),
+            h('button', { type: 'button', class: 'plain', onclick: read }, 'Cancel'))));
+          look().catch((x) => toast(x.message, true));
+          words.focus();
         };
         read();
         return el;
