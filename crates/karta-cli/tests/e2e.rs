@@ -978,7 +978,8 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
         panic!("{n} messages: {}", traces().await);
     };
     e.say(OWNER, "I bought a telescope for Tomas");
-    let shown = messages(1).await;
+    // With the reply, which repeats it.
+    let shown = messages(2).await;
     assert_eq!(shown["facts"], json!([id]));
     let items = shown["items"].to_string();
     assert!(items.contains("telescope for Tomas") && items.contains("A telescope is hidden"), "{items}");
