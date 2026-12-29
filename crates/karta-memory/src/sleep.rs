@@ -282,9 +282,11 @@ impl Memory {
     async fn ask(&self, when: When, tool: ToolSpec, system: &str, user: String) -> anyhow::Result<Value> {
         let mut wrong: Option<anyhow::Error> = None;
         // The owner hears only about the nights: what fails by day isn't lost.
+        // But if the first model answers again, the next failure is news.
         let did = |who| {
-            if when == When::Night {
-                *guard(&self.learner) = Some(who);
+            let mut learner = guard(&self.learner);
+            if when == When::Night || learner.is_none() && matches!(who, Learner::Usual) {
+                *learner = Some(who);
             }
         };
         let models = match when {
@@ -397,20 +399,31 @@ impl Memory {
         Ok(report)
     }
 
-    /// Learn from the chats of an agent that have been quiet for so long. Whether
-    /// there were any. An error if a model failed: then that chat waits an hour,
+    /// Learn from the chats of an agent in which the owner said something, and
+    /// has said nothing more for so long since the answer. Whether there were any. An error if a model failed: then that chat waits an hour,
     /// or for the night.
     pub async fn learn_quiet(&self, agent: &str, pause: Duration) -> anyhow::Result<bool> {
         let key = |c: &Unread| (agent.to_string(), c.conversation.clone());
         let quiet = || {
             let db = self.db();
-            let (now, mut chats) = (db.now(), db.unread(agent)?);
+            let (now, mut chats, mut quiet) = (db.now(), db.unread(agent)?, vec![]);
             let waits = guard(&self.waits);
-            chats.retain(|c| {
-                let long = if c.answered { pause } else { pause.max(LONG_JOB) };
-                now - c.last_ts >= long.as_secs() as i64 && waits.get(&key(c)).is_none_or(|t| *t <= now)
-            });
-            anyhow::Ok(chats)
+            chats.retain(|c| waits.get(&key(c)).is_none_or(|t| *t <= now));
+            for c in chats {
+                // Scheduled tasks may go on all day in the same chat. They are
+                // no reason to wait, and by themselves nothing to learn from
+                // before the night.
+                let after = db.read_upto(agent, &c.conversation)?.id;
+                let Some(answered) = db.answered(agent, &c.conversation, after)? else { continue };
+                let (since, long) = match answered.filter(|_| c.answered) {
+                    Some(at) => (at, pause),
+                    None => (c.last_ts, pause.max(LONG_JOB)),
+                };
+                if now - since >= long.as_secs() as i64 {
+                    quiet.push(c);
+                }
+            }
+            anyhow::Ok(quiet)
         };
         if quiet()?.is_empty() {
             return Ok(false);

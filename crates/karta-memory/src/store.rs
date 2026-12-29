@@ -581,11 +581,24 @@ impl Store {
     ) -> anyhow::Result<Vec<Episode>> {
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {EPISODE_COLS} FROM episodes e WHERE agent=?1 AND conversation=?2 AND id<?3
-             AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2 AND upto<?3), 0)
+             AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)
              ORDER BY id DESC LIMIT ?4"
         ))?;
         let rows = st.query_map(params![agent, conv, id, limit as i64], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When the owner got an answer to the last thing they typed after `after`.
+    /// The inner `None`: not yet. The outer: they typed nothing.
+    pub fn answered(&self, agent: &str, conv: &str, after: i64) -> anyhow::Result<Option<Option<i64>>> {
+        let sql =
+            "SELECT MAX(id) FROM episodes WHERE agent=? AND conversation=? AND id>? AND typed IS NOT NULL";
+        let typed: Option<i64> =
+            self.db.prepare_cached(sql)?.query_row(params![agent, conv, after], |r| r.get(0))?;
+        let Some(typed) = typed else { return Ok(None) };
+        let sql = "SELECT ts FROM episodes WHERE agent=? AND conversation=? AND id>? AND role='assistant' ORDER BY id LIMIT 1";
+        let mut st = self.db.prepare_cached(sql)?;
+        Ok(Some(st.query_row(params![agent, conv, typed], |r| r.get(0)).optional()?))
     }
 
     fn mark_key(agent: &str, conv: &str) -> String {

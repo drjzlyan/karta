@@ -97,8 +97,9 @@ async fn all_of_2500_messages_are_read() {
         m.record("a", "telegram:1", owner(&format!("message no{n}."))).await;
     }
     m.sleep("a").await.unwrap();
-    let read = p.read().join("\n");
     // Those shown again as context don't count.
+    let new = |r: &String| r.split("New messages:").last().unwrap().to_string();
+    let read = p.read().iter().map(new).collect::<Vec<_>>().join("\n");
     assert!((0..2500).all(|n| read.contains(&format!("message no{n}."))));
 }
 
@@ -622,4 +623,92 @@ async fn a_doubt_that_was_settled_by_day_is_not_told() {
     clock.set(at("2026-03-04"));
     new_rule(&m, &phone, VAT_SAID, json!({"fact": VAT})).await.unwrap();
     assert!(m.changes_note().unwrap().is_none());
+}
+
+// ---- found in the review ----
+
+#[tokio::test]
+async fn a_scheduled_task_in_the_chat_is_no_reason_to_wait() {
+    let p = bike();
+    let (_d, m, clock) = memory(&p);
+    let start = time("2026-03-03 09:00");
+    clock.set(start);
+    m.record("a", "telegram:1", owner("I ride a bike")).await;
+    m.record("a", "telegram:1", karta("Nice!")).await;
+    let mut learned = vec![];
+    for minute in 1..=180 {
+        clock.set(start + minute * 60);
+        if minute % 10 == 0 {
+            let task = Said { typed: None, ..owner("[Scheduled task 1] check the site") };
+            m.record("a", "telegram:1", task).await;
+            m.record("a", "telegram:1", karta("It works.")).await;
+        }
+        if m.learn_quiet("a", PAUSE).await.unwrap() {
+            learned.push(minute);
+        }
+    }
+    // Then nobody but Karta says anything, which can wait for the night.
+    assert_eq!((learned, p.read().len()), (vec![15], 1));
+    found(&m, "The owner rides a bike");
+    m.sleep("a").await.unwrap();
+    assert_eq!(p.read().len(), 2);
+}
+
+#[tokio::test]
+async fn a_pause_counts_from_the_answer() {
+    let p = bike();
+    let (_d, m, clock) = memory(&p);
+    m.record("a", "telegram:1", owner("I ride a bike. Plan a tour!")).await;
+    clock.set(time("2026-03-03 09:52"));
+    m.record("a", "telegram:1", karta("Here it is.")).await;
+    clock.set(time("2026-03-03 10:06"));
+    assert!(!m.learn_quiet("a", PAUSE).await.unwrap());
+    clock.set(time("2026-03-03 10:07"));
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_second_outage_is_told_too() {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let is_down = down.clone();
+    let p = Reader::new(move |_| (!is_down.load(Ordering::SeqCst)).then(nothing));
+    let (_d, m, clock) = memory(&p);
+    m.record("a", "telegram:1", owner("one")).await;
+    assert!(m.sleep("a").await.is_err());
+    assert!(m.learner_note().unwrap().is_some());
+    // By day it works again, and the night has nothing to do.
+    down.store(false, Ordering::SeqCst);
+    clock.set(time("2026-03-03 12:00"));
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap());
+    m.sleep("a").await.unwrap();
+    assert!(m.learner_note().unwrap().is_none());
+    down.store(true, Ordering::SeqCst);
+    m.record("a", "telegram:1", owner("two")).await;
+    assert!(m.sleep("a").await.is_err());
+    assert!(m.learner_note().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn changed_and_changed_back_is_not_told() {
+    let p = moves();
+    let (_d, m, clock) = memory(&p);
+    changes(&m, &clock, "2026-03-03 09:00", TUE).await;
+    changes(&m, &clock, "2026-03-03 11:00", WED).await;
+    changes(&m, &clock, "2026-03-03 13:00", TUE).await;
+    assert!(m.changes_note().unwrap().is_none());
+    assert!(m.changes_note().unwrap().is_none(), "nor the night after");
+}
+
+#[tokio::test]
+async fn context_never_reaches_past_a_later_reset() {
+    let p = Reader::new(|_| Some(nothing()));
+    let (_d, m, _) = memory(&p);
+    m.record("a", "telegram:1", owner("old topic")).await;
+    m.sleep("a").await.unwrap();
+    m.cleared("a", "telegram:1").await;
+    m.record("a", "telegram:1", owner("second topic")).await;
+    m.cleared("a", "telegram:1").await;
+    m.record("a", "telegram:1", owner("third topic")).await;
+    m.sleep("a").await.unwrap();
+    assert!(!p.read().pop().unwrap().contains("old topic"));
 }

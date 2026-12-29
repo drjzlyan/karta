@@ -181,7 +181,7 @@ async fn memory_is_tested_apart_from_the_owners() {
     let one = ["--memory", "--quick", "--only", "who repaired the boiler"];
     let (ok, out) = e.eval(&[&one[..], &["--save", "memory.json"]].concat()).await;
     assert!(ok && out.contains("Learned six months") && out.contains("0 of 1"), "{out}");
-    assert!(out.contains("160 background requests to b"), "{out}");
+    assert!(out.contains("250 background requests to b"), "{out}");
     let saved: Value =
         serde_json::from_str(&std::fs::read_to_string(e.dir.path().join("memory.json")).unwrap()).unwrap();
     assert_eq!((&saved["embedding"], &saved["background"]), (&json!("none"), &json!("b")));

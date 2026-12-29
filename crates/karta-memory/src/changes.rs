@@ -77,16 +77,16 @@ impl Memory {
                     .iter()
                     .any(|(_, k, o, n)| is_changed(k) && o != old && versions(&all, *n).contains(old));
                 let first = all.get(old).filter(|r| !r.active).map(|r| &r.fact);
-                match first.zip(now(*new)).filter(|(a, b)| a.id != b.id && a.text != b.text) {
+                let way = versions(&all, *old);
+                let on_it = |(_, k, o, n): &&(String, String, i64, i64)| {
+                    is_changed(k) && way.contains(o) && way.contains(n)
+                };
+                let with = noted.iter().filter(on_it).map(|(key, ..)| key.clone()).chain(key());
+                match first.zip(now(*new)).filter(|(a, b)| a.id != b.id) {
                     Some(_) if middle => {}
-                    Some((a, b)) => {
-                        let way = versions(&all, *old);
-                        let on_it = |(_, k, o, n): &&(String, String, i64, i64)| {
-                            is_changed(k) && way.contains(o) && way.contains(n)
-                        };
-                        let with = noted.iter().filter(on_it).map(|(key, ..)| key.clone()).chain(key());
-                        changed.push((a.clone(), b.clone(), with.collect()));
-                    }
+                    // Changed, and changed back.
+                    Some((a, b)) if a.text == b.text => keys.extend(with),
+                    Some((a, b)) => changed.push((a.clone(), b.clone(), with.collect())),
                     None => keys.extend(key()),
                 }
                 continue;
