@@ -94,10 +94,12 @@ async fn another_model_helps_out_and_the_owner_knows() {
     karta(&["secret", "add", "synthetic"], "sk-owner").await;
     let config = format!(
         "workspace = \"{}\"\n[provider]\nkind = \"synthetic\"\nbase_url = \"{api}\"\nrequests_per_minute = 6000\n\
-         [models]\nmain = \"m\"\nsmall = \"s\"\nbackground = \"infinite:small:vision\"\nembedding = \"none\"\n",
+         [models]\nmain = \"m\"\nsmall = \"s\"\nvision = \"v\"\nbackground = \"infinite:small:vision\"\nembedding = \"none\"\n",
         ws.display()
     );
-    std::fs::write(dir.path().join("home/config.toml"), config).unwrap();
+    // Karta adds nobody to the owner's list by itself.
+    let listed = format!("{config}[models.backup]\nbackground = [\"syn:small:vision\"]\n");
+    std::fs::write(dir.path().join("home/config.toml"), &listed).unwrap();
 
     let night = async || {
         let (out, log) = karta(&["chat"], "I like tea\n").await;
@@ -122,21 +124,20 @@ async fn another_model_helps_out_and_the_owner_knows() {
 
     // The owner's own list, in its order.
     let file = dir.path().join("home/config.toml");
-    let before = std::fs::read_to_string(&file).unwrap();
+    let before = config;
     std::fs::write(&file, format!("{before}[models.backup]\nbackground = [\"infinite:b\", \"c\"]\n"))
         .unwrap();
     let (note, asked) = night().await;
     assert_eq!(asked, ["infinite:small:vision", "infinite:b", "c"]);
     assert!(note.contains("`c`"), "{note}");
-    std::fs::write(&file, &before).unwrap();
 
     // Nobody steps in: nothing is learned, which the owner must know, too.
-    std::fs::write(&file, format!("{before}[models.backup]\nbackground = []\n")).unwrap();
+    std::fs::write(&file, &before).unwrap();
     let (note, asked) = night().await;
     assert_eq!(asked, ["infinite:small:vision"]);
     assert!(note.contains("couldn't learn") && note.contains("Infinite mode"), "{note}");
     assert_eq!(night().await.0, "", "said once");
-    std::fs::write(&file, &before).unwrap();
+    std::fs::write(&file, &listed).unwrap();
     assert!(night().await.0.contains("`syn:small:vision`"), "learned after all");
 
     // It works again, and then not: that is news.

@@ -87,7 +87,7 @@ fn switch(ob: &mut Onboard, to: Option<&Choice>) -> anyhow::Result<()> {
         switch_to(&mut ob.cfg, to, &agents)
     }?;
     ob.save()?;
-    ui::ok(&format!("using {}, with its usual models", to.title));
+    ui::ok(&format!("using {}; its models come next", to.title));
     if !changed.is_empty() {
         ui::info(&format!("{} had a model of the old provider and now use `main`", changed.join(", ")));
     }

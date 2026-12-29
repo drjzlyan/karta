@@ -78,6 +78,7 @@ pub struct Parts {
 pub async fn connect(paths: &KartaPaths) -> anyhow::Result<(KartaConfig, Arc<FileVault>, Arc<Backend>)> {
     let config =
         KartaConfig::load(&paths.config_file()).context("no config found; run `karta onboard` first")?;
+    config.models.ready()?;
     let (vault, _) = FileVault::open_in(&paths.home, false)?;
     let vault = Arc::new(vault);
 
@@ -366,13 +367,15 @@ impl karta_core::hooks::PromptSection for TeamSection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use karta_core::config::CHAT_ROLES;
     use karta_core::guard::AllowAll;
     use karta_core::notify::StderrNotifier;
     use secrecy::SecretString;
 
     async fn runtime(dir: &std::path::Path, agent_toml: &str) -> Runtime {
         let paths = KartaPaths::at(dir.join("home"));
-        let cfg = KartaConfig { workspace: dir.join("ws").display().to_string(), ..Default::default() };
+        let mut cfg = KartaConfig { workspace: dir.join("ws").display().to_string(), ..Default::default() };
+        CHAT_ROLES.iter().for_each(|r| cfg.models.choose(r, &["m".into()]));
         cfg.save(&paths.config_file()).unwrap();
         let (vault, _) = FileVault::open_in(&paths.home, true).unwrap();
         vault

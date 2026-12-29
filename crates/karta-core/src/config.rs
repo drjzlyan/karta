@@ -106,8 +106,14 @@ impl Default for ProviderConfig {
 /// The `embedding` model that ships with Karta, for providers without one.
 pub const BUILT_IN_EMBEDDING: &str = "built-in";
 
+/// The roles an owner chooses models for. Memory search needs a model of its own
+/// kind; the others can share one.
+pub const CHAT_ROLES: [&str; 4] = ["main", "small", "vision", "background"];
+pub const MODEL_ROLES: [&str; 5] = ["main", "small", "vision", "background", "embedding"];
+
 /// Named model roles → model ids. Agents refer to roles ("main") or to a raw id.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Empty until the owner chooses: Karta never picks a model by itself.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelsConfig {
     #[serde(flatten)]
     pub roles: BTreeMap<String, String>,
@@ -116,49 +122,53 @@ pub struct ModelsConfig {
     pub backup: BTreeMap<String, Vec<String>>,
 }
 
-impl Default for ModelsConfig {
-    fn default() -> Self {
-        let roles = [
-            ("main", "syn:large:text"),
-            ("small", "syn:small:text"),
-            ("vision", "syn:large:vision"),
-            ("background", "infinite:small:vision"),
-            ("embedding", "hf:nomic-ai/nomic-embed-text-v1.5"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-        Self { roles, backup: BTreeMap::new() }
-    }
-}
-
 impl ModelsConfig {
     /// Resolve a role name to a model id; anything not a role is used as-is.
     pub fn resolve(&self, role_or_id: &str) -> String {
         self.roles.get(role_or_id).cloned().unwrap_or_else(|| role_or_id.to_string())
     }
 
-    /// The models of a role, in the order they are tried: its own, then the
-    /// owner's list.
+    /// The owner's models for a role, in the order they are tried. Empty if
+    /// they haven't chosen.
     pub fn list(&self, role: &str) -> Vec<String> {
-        let first = self.resolve(role);
-        let backup = match (self.backup.get(role), first.strip_prefix("infinite:")) {
-            (Some(own), _) => own.iter().map(|m| self.resolve(m)).collect(),
-            (None, _) if role != "background" => vec![],
-            // The owner never chose for the nightly work. Not every Synthetic plan
-            // has the `infinite:` models, but all have the same ones without it.
-            // (A model id has its own prefix.)
-            (None, Some(id)) if id.starts_with("hf:") => vec![id.to_string()],
-            (None, Some(alias)) => vec![format!("syn:{alias}")],
-            (None, None) => vec![self.resolve("small")],
-        };
-        let mut all = vec![first];
-        for m in backup {
+        if !self.chosen(role) && MODEL_ROLES.contains(&role) {
+            return vec![];
+        }
+        let mut all = vec![self.resolve(role)];
+        for m in self.backup.get(role).into_iter().flatten().map(|m| self.resolve(m)) {
             if !all.contains(&m) {
                 all.push(m);
             }
         }
         all
+    }
+
+    /// Use these for a role, the first one first.
+    pub fn choose(&mut self, role: &str, list: &[String]) {
+        let Some((first, others)) = list.split_first() else { return };
+        self.roles.insert(role.into(), first.clone());
+        self.backup.insert(role.into(), others.to_vec());
+    }
+
+    fn chosen(&self, role: &str) -> bool {
+        self.roles.get(role).is_some_and(|m| !m.trim().is_empty())
+    }
+
+    /// Roles the owner still has to choose a model for.
+    pub fn missing(&self) -> Vec<&'static str> {
+        MODEL_ROLES.into_iter().filter(|r| !self.chosen(r)).collect()
+    }
+
+    /// Agents need a model for every task: one list for all, or one for each.
+    /// Without one for memory search, words have to do.
+    pub fn ready(&self) -> anyhow::Result<()> {
+        let open: Vec<&str> = CHAT_ROLES.into_iter().filter(|r| !self.chosen(r)).collect();
+        anyhow::ensure!(
+            open.is_empty(),
+            "no model is chosen for `{}`; run `karta onboard models`",
+            open.join("`, `")
+        );
+        Ok(())
     }
 }
 
@@ -443,17 +453,8 @@ mod tests {
     #[test]
     fn every_role_has_the_owners_list() {
         let of = |text: &str| toml::from_str::<ModelsConfig>(text).unwrap();
-        // Nothing chosen: only the nightly work has a second model.
-        let new = ModelsConfig::default();
-        assert_eq!(new.list("background"), ["infinite:small:vision", "syn:small:vision"]);
-        assert_eq!(new.list("main"), ["syn:large:text"]);
-        assert_eq!(of("background = \"infinite:hf:a/b\"").list("background"), ["infinite:hf:a/b", "hf:a/b"]);
-        assert_eq!(of("background = \"a\"\nsmall = \"s\"").list("background"), ["a", "s"]);
-        assert_eq!(
-            of("background = \"s\"\nsmall = \"s\"").list("background"),
-            ["s"],
-            "not the same one twice"
-        );
+        // Only what the owner chose, also for the nightly work.
+        assert_eq!(of("background = \"infinite:a\"\nsmall = \"s\"").list("background"), ["infinite:a"]);
 
         let own = of("main = \"m\"\nsmall = \"s\"\nbackground = \"infinite:a\"\nembedding = \"e\"\n\
              [backup]\nmain = [\"b\", \"m\", \"small\"]\nbackground = []\nembedding = [\"built-in\"]");
@@ -477,7 +478,16 @@ mod tests {
         let cfg = KartaConfig::default();
         cfg.save(&path).unwrap();
         let back = KartaConfig::load(&path).unwrap();
-        assert_eq!(back.models.resolve("main"), "syn:large:text");
+        assert_eq!(back.models.missing(), MODEL_ROLES, "nothing is chosen for the owner");
+        assert!(MODEL_ROLES.iter().all(|r| back.models.list(r).is_empty()));
+        let mut models = back.models.clone();
+        for (i, role) in CHAT_ROLES.into_iter().enumerate() {
+            let why = models.ready().unwrap_err().to_string();
+            assert!(why.contains(&format!("`{role}`")) && why.contains("karta onboard models"), "{why}");
+            assert_eq!(why.matches('`').count(), 2 * (4 - i) + 2, "only what is missing: {why}");
+            models.choose(role, &["m".into()]);
+        }
+        models.ready().unwrap();
         assert_eq!(back.models.resolve("hf:zai-org/GLM-5.3"), "hf:zai-org/GLM-5.3");
         assert_eq!(back.provider.api_key, "secret://synthetic");
     }

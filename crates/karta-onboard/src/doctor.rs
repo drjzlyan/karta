@@ -214,6 +214,10 @@ async fn provider(r: &mut Report, ob: &Onboard) {
         Ok(available) => {
             r.add(true, Level::Fail, format!("provider answers ({} models)", available.len()), "");
             let models = &ob.cfg.models;
+            for role in models.missing() {
+                let level = if role == "embedding" { Level::Warn } else { Level::Fail };
+                r.add(false, level, format!("no model is chosen for `{role}`"), "`karta onboard models`");
+            }
             let all = models.roles.keys().flat_map(|r| models.list(r).into_iter().map(move |id| (r, id)));
             for (role, id) in all {
                 // Aliases (`syn:`, `infinite:`) may not be in the list.
@@ -238,8 +242,7 @@ async fn provider(r: &mut Report, ob: &Onboard) {
     }
     // The others count against the plan, so they aren't asked just to check.
     let list = ob.cfg.models.list("background");
-    let background = &list[0];
-    if background.starts_with("infinite:") {
+    if let Some(background) = list.first().filter(|m| m.starts_with("infinite:")) {
         let messages = vec![Message::user("Answer with ok.")];
         let req = ChatRequest { model: background.clone(), messages, background: true, ..Default::default() };
         let answer = tokio::time::timeout(Duration::from_secs(60), p.chat(req)).await;

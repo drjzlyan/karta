@@ -82,7 +82,7 @@ impl Backups {
     /// go by the list for pictures.
     fn list(&self, req: &ChatRequest) -> Option<&(&'static str, Vec<String>)> {
         let pictures = req.messages.iter().any(|m| !m.images.is_empty());
-        let of = |l: &&(&str, Vec<String>)| l.1[0] == req.model;
+        let of = |l: &&(&str, Vec<String>)| l.1.first() == Some(&req.model);
         let own = self.lists.iter().filter(|l| pictures && l.0 == "vision").find(of);
         own.or_else(|| self.lists.iter().find(of)).filter(|_| !req.background)
     }

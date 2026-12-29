@@ -253,7 +253,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         return rerun_with_sudo(&only, dry_run);
     }
     let mut ob = Onboard::new(paths, dry_run)?;
-    let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
+    let mut steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
     println!(
         "Karta onboarding{}. You can stop at any time and re-run a single step later with `karta onboard <step>`.",
         if dry_run {
@@ -262,8 +262,9 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             ""
         }
     );
-    let total = steps.len();
-    for (i, step) in steps.into_iter().enumerate() {
+    let mut i = 0;
+    while let Some(&step) = steps.get(i) {
+        let total = steps.len();
         ui::heading(i + 1, total, step.title());
         let r = match step {
             Step::System => steps::system::run(&mut ob).await,
@@ -271,6 +272,10 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             Step::Provider => steps::provider::run(&mut ob).await,
             Step::Models => steps::models::run(&mut ob).await,
             Step::Profile => steps::profile::run(&mut ob).await,
+            // These need models; the others can be done first.
+            Step::Team | Step::Verify | Step::Service if ob.cfg.models.ready().is_err() => {
+                ob.cfg.models.ready()
+            }
             Step::Team => steps::team::run(&mut ob).await,
             Step::Tailscale => steps::tailscale::run(&mut ob).await,
             Step::Telegram => steps::telegram::run(&mut ob).await,
@@ -282,14 +287,23 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         hand_back(&ob.paths);
         if let Err(e) = r {
             ui::warn(&format!("{} step failed: {e:#}", step.name()));
-            if i + 1 == total || !ui::confirm("Continue with the next step?", true)? {
+            // Choosing models can't be skipped.
+            let must = step == Step::Models && ob.cfg.models.ready().is_err();
+            if must || i + 1 == total || !ui::confirm("Continue with the next step?", true)? {
                 anyhow::bail!(
                     "stopped at step `{}`; re-run with `karta onboard {}`",
                     step.name(),
                     step.name()
                 );
             }
+        } else if step == Step::Provider
+            && !steps[i..].contains(&Step::Models)
+            && !ob.cfg.models.missing().is_empty()
+        {
+            // Nothing works until the owner has chosen.
+            steps.insert(i + 1, Step::Models);
         }
+        i += 1;
     }
     println!("\nDone. Run `karta doctor` any time to re-check the setup.");
     Ok(())

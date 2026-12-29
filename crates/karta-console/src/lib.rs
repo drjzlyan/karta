@@ -18,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use karta_core::SecretStore;
-use karta_core::config::{AgentDef, AgentFile, AutomationConfig, KartaConfig, KartaPaths, load_agents};
+use karta_core::config::{
+    AgentDef, AgentFile, AutomationConfig, KartaConfig, KartaPaths, MODEL_ROLES, load_agents,
+};
 use karta_core::secret::parse_handle;
 use karta_gateway::Gateway;
 use karta_mcp::{McpHub, ServerConfig};
@@ -26,7 +28,7 @@ use karta_memory::{Memory, Provenance, Source};
 use karta_net::policy::Site;
 use karta_onboard::doctor::{self, Level};
 use karta_onboard::steps::TOOL_NAMES;
-use karta_providers::Backend;
+use karta_providers::{Backend, Choice, Offer};
 use karta_scheduler::{Scheduler, Task};
 use karta_skills::SkillStore;
 use karta_vault::FileVault;
@@ -198,6 +200,7 @@ pub fn router(c: Arc<Console>) -> Router {
         .route("/keys", get(keys).put(put_key))
         .route("/keys/remove", post(remove_key))
         .route("/settings", get(settings).put(put_settings))
+        .route("/settings/models", get(provider_models))
         .route("/config", get(raw_config).put(put_raw_config))
         .route("/activity", get(activity))
         .route("/sites", get(sites).post(add_site))
@@ -875,15 +878,45 @@ async fn remove_key(State(c): Shared, Json(b): Json<KeyName>) -> Reply {
 
 async fn settings(State(c): Shared) -> Reply {
     let cfg = c.config()?;
-    let models = c.provider.list_models().await.unwrap_or_default();
+    let live = c.provider.listed().await;
+    let why = live.as_ref().err().map(|e| format!("{e:#}"));
+    let offer = Offer::new(live.unwrap_or_default(), c.provider.can_embed());
+    // Also those the owner hasn't chosen yet.
+    let models = MODEL_ROLES.map(|r| (r, cfg.models.roles.get(r).cloned().unwrap_or_default()));
     Ok(Json(json!({
-        "models": cfg.models.roles, "available": models, "automation": cfg.automation,
+        "models": std::collections::BTreeMap::from(models), "offer": offer, "no_offer": why, "automation": cfg.automation,
         "provider": cfg.provider.kind,
         "providers": karta_providers::CHOICES.iter().map(|p| json!({"kind": p.kind, "title": p.title, "key": p.key, "page": p.key_page})).collect::<Vec<_>>(),
         "requests_per_minute": cfg.provider.requests_per_minute,
         "approval_timeout_secs": cfg.telegram.approval_timeout_secs,
         "logins": c.gateway.logins().await, "address": cfg.gateway.public_base(),
     })))
+}
+
+#[derive(Deserialize)]
+struct ProviderAt {
+    provider: String,
+}
+
+async fn provider_key(c: &Console, to: &Choice) -> anyhow::Result<SecretString> {
+    c.vault.resolve(to.key, "provider").await.map_err(|_| {
+        anyhow::anyhow!(
+            "first save your {} key under Keys, named `{}` and allowed for `provider`",
+            to.title,
+            to.key
+        )
+    })
+}
+
+/// The models of a provider the owner may change to.
+async fn provider_models(State(c): Shared, Query(q): Query<ProviderAt>) -> Reply {
+    let to = karta_providers::choice(&q.provider).context("no such provider")?;
+    let key = provider_key(&c, to).await?;
+    let mut cfg = c.config()?;
+    cfg.provider.kind = to.kind.into();
+    cfg.provider.base_url = to.base_url.into();
+    let p = Backend::from_config(&cfg, key)?;
+    Ok(Json(json!(Offer::new(p.listed().await?, p.can_embed()))))
 }
 
 #[derive(Deserialize)]
@@ -897,10 +930,8 @@ struct SettingsIn {
 }
 
 fn check_config(cfg: &KartaConfig) -> anyhow::Result<()> {
-    for role in ["main", "small", "vision", "background", "embedding"] {
-        let ok = cfg.models.roles.get(role).is_some_and(|m| !m.trim().is_empty());
-        ensure!(ok, "choose a model for `{role}`");
-    }
+    let missing = cfg.models.missing();
+    ensure!(missing.is_empty(), "choose a model for `{}`", missing.join("`, `"));
     if !cfg.automation.sleep_at.is_empty() {
         let ok = chrono::NaiveTime::parse_from_str(&cfg.automation.sleep_at, "%H:%M").is_ok();
         ensure!(ok, "the nightly time must look like 03:30");
@@ -916,18 +947,18 @@ fn check_config(cfg: &KartaConfig) -> anyhow::Result<()> {
 
 async fn put_settings(State(c): Shared, Json(b): Json<SettingsIn>) -> Reply {
     let mut cfg = c.config()?;
-    cfg.models.roles = b.models;
     if let Some(to) = b.provider.filter(|p| *p != cfg.provider.kind) {
         let to = karta_providers::choice(&to).context("no such provider")?;
-        if c.vault.resolve(to.key, "provider").await.is_err() {
-            bail_with(&format!(
-                "first save your {} key under Keys, named `{}` and allowed for `provider`",
-                to.title, to.key
-            ))?;
+        provider_key(&c, to).await?;
+        // Before anything changes: agents lose models of their own here.
+        let open = |r: &&&str| b.models.get(**r).is_none_or(|m| m.trim().is_empty());
+        if let Some(role) = MODEL_ROLES.iter().find(open) {
+            bail_with(&format!("choose a model for `{role}`"))?;
         }
         let agents = cfg.agents_dir();
         karta_providers::switch_to(&mut cfg, to, &agents)?;
     }
+    cfg.models.roles = b.models;
     cfg.automation = b.automation;
     cfg.provider.requests_per_minute = b.requests_per_minute;
     cfg.telegram.approval_timeout_secs = b.approval_timeout_secs;

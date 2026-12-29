@@ -448,30 +448,47 @@ const pages = {
     }
     const s = await api('GET', '/settings');
     const what = { main: 'Thinking and planning', small: 'Quick jobs', vision: 'Looking at images', background: 'Work at night', embedding: 'Searching memory' };
-    const known = h('datalist', { id: 'known' }, s.available.map((m) => h('option', { value: m })));
-    const search = h('datalist', { id: 'search' }, ['built-in', ...s.available.filter((m) => m.includes('embed'))].map((m) => h('option', { value: m })));
-    const models = Object.entries(s.models).map(([r, m]) => [r, h('input', { value: m, list: r === 'embedding' ? 'search' : 'known', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' })]);
+    // Only what can be chosen; what is chosen already stays in the list.
+    const fill = (select, offer, now) => {
+      const all = now && !offer.includes(now) ? [now, ...offer] : offer, none = option('', 'Choose a model', now || '');
+      none.disabled = true;
+      select.replaceChildren(none, ...all.map((m) => option(m, m === 'built-in' ? 'built-in (on this machine)' : m === 'none' ? 'none (words only)' : m, now)));
+    };
+    // Some providers don't list their models for memory search: then the id can be typed.
+    const other = h('input', { 'aria-label': 'Model id for searching memory', placeholder: 'Model id', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false' });
+    const typing = () => { other.hidden = models.find(([r]) => r === 'embedding')[1].value !== '?'; };
+    const fillAll = (offer, now) => { for (const [r, i] of models) fill(i, { embedding: offer.search, vision: offer.vision }[r] || offer.chat, now[r]); if (offer.type_search) models.find(([r]) => r === 'embedding')[1].append(option('?', 'Another model of the provider…', '')); typing(); };
+    const models = Object.keys(s.models).map((r) => [r, h('select', { onchange: () => typing() })]);
+    fillAll(s.offer, s.models);
     const sleep = h('input', { type: 'time', value: s.automation.sleep_at }), beat = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.heartbeat_minutes }), doc = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.doctor_hours });
     const rpm = h('input', { type: 'number', inputmode: 'numeric', min: 1, value: s.requests_per_minute }), wait = h('input', { type: 'number', inputmode: 'numeric', min: 30, value: s.approval_timeout_secs });
     // A server of the owner's own is only in config.toml.
     const kinds = s.providers.some((p) => p.kind === s.provider) ? s.providers : [...s.providers, { kind: s.provider, title: 'Your own server' }];
-    const provider = h('select', null, kinds.map((p) => option(p.kind, p.title, s.provider))), hint = h('p', { class: 'faint' });
-    provider.addEventListener('change', () => {
-      const p = kinds.find((k) => k.kind === provider.value), other = p.kind !== s.provider;
-      hint.textContent = other ? `Needs a key from ${p.page}, saved under Keys as “${p.key}” and allowed for “provider”. Your agents switch to ${p.title}’s usual models; you can change them after saving.` : '';
-      for (const [, i] of models) i.disabled = other;
+    const provider = h('select', null, kinds.map((p) => option(p.kind, p.title, s.provider))), hint = h('p', { class: 'faint' }, s.no_offer && `The provider’s list of models could not be loaded: ${s.no_offer}`);
+    provider.addEventListener('change', async () => {
+      const p = kinds.find((k) => k.kind === provider.value);
+      if (p.kind === s.provider) { hint.textContent = s.no_offer || ''; return fillAll(s.offer, s.models); }
+      fillAll({ chat: [], vision: [], search: [] }, {});
+      hint.textContent = `Asking ${p.title} for its models…`;
+      let text = `Choose which of ${p.title}’s models to use. Agents with a model of their own go back to “main”.`, offer;
+      try { offer = await api('GET', `/settings/models?provider=${p.kind}`); } catch (e) { text = `${e.message}. Get a key from ${p.page}.`; }
+      // They may have gone on to another one meanwhile.
+      if (provider.value !== p.kind) return;
+      hint.textContent = text;
+      if (offer) fillAll(offer, {});
     });
     return [
-      h('h1', null, 'Settings'), h('h2', null, 'Models'), known, search,
+      h('h1', null, 'Settings'), h('h2', null, 'Models'),
       field('Provider', provider), hint,
       models.map(([r, i]) => field(what[r] || r, i, what[r] && `Used as “${r}”.${r === 'embedding' ? ' “built-in” runs on this machine: free, no key, English only. Other languages are found by words.' : ''}`)),
+      other,
       field('Model calls per minute, at most', rpm),
       h('h2', null, 'On its own'),
       field('Sort memories every night at', sleep, 'Empty turns this off.'), field('Go through checklists every … minutes', beat, '0 turns this off. Each time uses model calls.'),
       field('Check its own health every … hours', doc, '0 turns this off.'),
       h('h2', null, 'Approvals'), field('Wait for your answer, in seconds', wait, 'After this, the action is refused.'),
       h('div', { class: 'row save' }, action('Save changes', async () => {
-        await api('PUT', '/settings', { provider: provider.value, models: Object.fromEntries(models.map(([r, i]) => [r, i.value.trim()])), automation: { sleep_at: sleep.value, heartbeat_minutes: Number(beat.value), doctor_hours: Number(doc.value) }, requests_per_minute: Number(rpm.value), approval_timeout_secs: Number(wait.value) });
+        await api('PUT', '/settings', { provider: provider.value, models: Object.fromEntries(models.map(([r, i]) => [r, i.value === '?' ? other.value.trim() : i.value])), automation: { sleep_at: sleep.value, heartbeat_minutes: Number(beat.value), doctor_hours: Number(doc.value) }, requests_per_minute: Number(rpm.value), approval_timeout_secs: Number(wait.value) });
         go('#/settings');
       }, { kind: 'main', ok: 'Changes saved' }), h('a', { class: 'button', href: '#/settings/file' }, 'Edit config.toml')),
       h('h2', null, 'Access'), h('p', null, `Address: ${s.address}`), h('p', null, `Linked Tailscale logins: ${s.logins.join(', ') || 'none'}. Send /setup to your lead bot to link another device.`),

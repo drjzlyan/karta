@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use karta_core::config::{BUILT_IN_EMBEDDING, KartaConfig, load_agents};
+use karta_core::config::{BUILT_IN_EMBEDDING, KartaConfig, MODEL_ROLES, ModelsConfig, load_agents};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -22,8 +22,6 @@ pub struct Choice {
     /// Name of its key in the vault.
     pub key: &'static str,
     pub key_page: &'static str,
-    /// role → model
-    pub models: [(&'static str, &'static str); 5],
 }
 
 /// Stands for "no embeddings": memory then finds things by words.
@@ -36,13 +34,6 @@ pub const CHOICES: [Choice; 3] = [
         base_url: "https://api.synthetic.new/openai/v1",
         key: "synthetic",
         key_page: "https://synthetic.new (dashboard → API keys)",
-        models: [
-            ("main", "syn:large:text"),
-            ("small", "syn:small:text"),
-            ("vision", "syn:large:vision"),
-            ("background", "infinite:small:vision"),
-            ("embedding", "hf:nomic-ai/nomic-embed-text-v1.5"),
-        ],
     },
     Choice {
         kind: "openai",
@@ -50,13 +41,6 @@ pub const CHOICES: [Choice; 3] = [
         base_url: "https://api.openai.com/v1",
         key: "openai",
         key_page: "https://platform.openai.com/api-keys",
-        models: [
-            ("main", "gpt-6.2-sol"),
-            ("small", "gpt-6-luna"),
-            ("vision", "gpt-6.1-terra"),
-            ("background", "gpt-6-luna"),
-            ("embedding", "text-embedding-3-small"),
-        ],
     },
     Choice {
         kind: "anthropic",
@@ -64,15 +48,51 @@ pub const CHOICES: [Choice; 3] = [
         base_url: "https://api.anthropic.com/v1",
         key: "anthropic",
         key_page: "https://platform.claude.com/settings/keys",
-        models: [
-            ("main", "claude-opus-5-6"),
-            ("small", "claude-haiku-5-5"),
-            ("vision", "claude-sonnet-5-6"),
-            ("background", "claude-haiku-5-5"),
-            ("embedding", BUILT_IN_EMBEDDING),
-        ],
     },
 ];
+
+/// One entry of a provider's own list of models.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    /// Whether it can look at pictures, if the provider says so.
+    pub sees: Option<bool>,
+    /// It turns text into vectors, for memory search.
+    pub embeds: bool,
+}
+
+/// What the owner can choose from: what the provider lists right now. Only
+/// memory search also has Karta's own two.
+#[derive(Debug, Default, PartialEq, serde::Serialize)]
+pub struct Offer {
+    pub chat: Vec<String>,
+    /// Those of `chat` that may look at pictures.
+    pub vision: Vec<String>,
+    pub search: Vec<String>,
+    /// The provider lists no model for memory search but may have one, so the
+    /// owner can type its id.
+    pub type_search: bool,
+}
+
+impl Offer {
+    pub fn new(live: Vec<Listed>, can_embed: bool) -> Self {
+        let (search, chat): (Vec<_>, Vec<_>) = live.into_iter().partition(|m| m.embeds);
+        let ids = |l: Vec<Listed>| {
+            let mut ids: Vec<String> = l.into_iter().map(|m| m.id).collect();
+            ids.sort();
+            ids
+        };
+        let vision = chat.iter().filter(|m| m.sees != Some(false)).cloned().collect();
+        let type_search = can_embed && search.is_empty();
+        let own = [BUILT_IN_EMBEDDING, NO_EMBEDDING].map(String::from);
+        Self {
+            chat: ids(chat),
+            vision: ids(vision),
+            search: ids(search).into_iter().chain(own).collect(),
+            type_search,
+        }
+    }
+}
 
 pub fn choice(kind: &str) -> Option<&'static Choice> {
     CHOICES.iter().find(|c| c.kind == kind)
@@ -89,25 +109,26 @@ impl Kind {
     }
 }
 
-/// Use another provider, with its usual models. Model ids mean nothing to
-/// another provider, so agents that had one of their own go back to `main`;
-/// their names are returned.
+/// Use another provider. The owner then has to choose models: see [`forget_models`].
 pub fn switch_to(cfg: &mut KartaConfig, to: &Choice, agents: &Path) -> anyhow::Result<Vec<String>> {
     cfg.provider.kind = to.kind.into();
     cfg.provider.base_url = to.base_url.into();
     cfg.provider.api_key = karta_core::secret::handle(to.key);
+    forget_models(cfg, agents)
+}
+
+/// Model ids mean nothing to another provider, so none stays chosen. Agents that
+/// had one of their own go back to `main`; their names are returned.
+pub fn forget_models(cfg: &mut KartaConfig, agents: &Path) -> anyhow::Result<Vec<String>> {
     let mut changed = Vec::new();
     for mut a in load_agents(agents)? {
-        if !cfg.models.roles.contains_key(&a.file.model) {
+        if !MODEL_ROLES.contains(&a.file.model.as_str()) {
             a.file.model = "main".into();
             a.save()?;
             changed.push(a.file.name);
         }
     }
-    cfg.models.backup.clear();
-    for (role, model) in to.models {
-        cfg.models.roles.insert(role.into(), model.into());
-    }
+    cfg.models = ModelsConfig::default();
     Ok(changed)
 }
 
@@ -116,21 +137,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_providers_own_embeddings_come_first() {
+    fn each_task_offers_what_the_provider_lists() {
+        let m = |id: &str, sees, embeds| Listed { id: id.into(), sees, embeds };
+        let o = Offer::new(vec![m("z", None, false), m("e", None, true), m("a", Some(false), false)], true);
+        assert_eq!((o.chat, o.vision), (vec!["a".to_string(), "z".into()], vec!["z".to_string()]));
+        assert_eq!(o.search, ["e", BUILT_IN_EMBEDDING, NO_EMBEDDING]);
+        assert!(!o.type_search);
+        let nothing = Offer::new(vec![], true);
+        assert!(nothing.chat.is_empty() && nothing.type_search, "nothing that the provider doesn't have");
+        assert!(!Offer::new(vec![], false).type_search, "Claude has none");
+    }
+
+    #[test]
+    fn another_provider_needs_new_choices() {
         let d = tempfile::tempdir().unwrap();
-        let mut cfg = KartaConfig::default();
-        let own = [
-            ("openai", "text-embedding-3-small"),
-            ("anthropic", BUILT_IN_EMBEDDING),
-            ("synthetic", "hf:nomic-ai/nomic-embed-text-v1.5"),
-        ];
-        for (kind, model) in own {
-            cfg.models.backup.insert("main".into(), vec!["of-another-provider".into()]);
-            switch_to(&mut cfg, choice(kind).unwrap(), d.path()).unwrap();
-            assert_eq!(cfg.models.resolve("embedding"), model);
+        for c in &CHOICES {
+            let mut cfg = KartaConfig::default();
+            cfg.models.choose("main", &["of-another".into(), "provider".into()]);
+            switch_to(&mut cfg, c, d.path()).unwrap();
+            assert_eq!(cfg.models.missing(), MODEL_ROLES);
             assert!(cfg.models.backup.is_empty());
             let b = crate::Backend::from_config(&cfg, "k".into()).unwrap();
-            assert_eq!(b.embeds(), model != BUILT_IN_EMBEDDING);
+            assert!(!b.embeds(), "not without a choice");
         }
     }
 }

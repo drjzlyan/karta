@@ -1,84 +1,110 @@
-//! Step 4: pick a model per role from the live list, then test tool calling.
+//! Step 4: the owner chooses models from their provider's list, then tool calling
+//! is tested. Nothing is chosen for them.
 
 use std::time::Instant;
 
-use karta_core::config::BUILT_IN_EMBEDDING;
+use anyhow::Context;
+use karta_core::config::{BUILT_IN_EMBEDDING, CHAT_ROLES, ModelsConfig};
 use karta_core::llm::{ChatRequest, Message, Provider, ToolSpec};
-use karta_providers::Backend;
+use karta_providers::{Backend, NO_EMBEDDING, Offer, choice};
 use serde_json::json;
 
 use crate::{Onboard, ui};
 
-const ROLES: &[(&str, &str)] = &[
-    ("main", "main agent (planning, coding)"),
-    ("small", "cheap jobs (summaries, memory)"),
-    ("vision", "screenshots and images"),
-    ("background", "slow background work (nightly sleep)"),
-    ("embedding", "memory search"),
+const TASKS: [&str; 4] = [
+    "main agent (planning, coding)",
+    "cheap jobs (summaries, web search)",
+    "screenshots and images",
+    "background work (learning from your chats)",
 ];
-
-const ALIASES: &[&str] =
-    &["syn:large:text", "syn:small:text", "syn:large:vision", "syn:small:vision", "infinite:small:vision"];
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     let p = ob.provider().await?;
-    let mut live = p.list_models().await.unwrap_or_default();
-    live.sort();
+    let live = match p.listed().await {
+        // Some servers of the owner's own have no list.
+        Err(e) if choice(&ob.cfg.provider.kind).is_none() => {
+            ui::warn(&format!("your server gives no list of its models ({e:#}), so type their ids"));
+            vec![]
+        }
+        r => {
+            r.context("could not get the provider's list of models, so there is nothing to choose from yet")?
+        }
+    };
     ui::info(&format!("{} models available", live.len()));
-
-    let aliases = if ob.cfg.provider.kind == "synthetic" { ALIASES } else { &[] };
-    let chat: Vec<String> = aliases.iter().map(|s| s.to_string()).collect();
-    let chat: Vec<String> =
-        chat.into_iter().chain(live.iter().filter(|m| !m.contains("embed")).cloned()).collect();
-
+    let offer = Offer::new(live, p.can_embed());
     ui::info("If a model doesn't answer, the next one in your list does. Karta tells you when that happens.");
-    for (role, what) in ROLES {
-        let current = ob.cfg.models.resolve(role);
-        if *role == "embedding" && current == BUILT_IN_EMBEDDING && !p.can_embed() {
-            continue; // nothing else to choose
+
+    // Saved only when all is chosen.
+    let mut models = ob.cfg.models.clone();
+    let ways = ["One list of models for all tasks", "A list for each task"].map(String::from);
+    if ui::select("How do you want to choose models?", &ways, usize::from(differ(&models)))? == 0 {
+        let blind: Vec<&str> =
+            offer.chat.iter().filter(|m| !offer.vision.contains(m)).map(String::as_str).collect();
+        if !blind.is_empty() {
+            ui::info(&format!("These can't look at pictures: {}", blind.join(", ")));
         }
-        let all: Vec<String> = if *role == "embedding" {
-            ui::info("Memory search: `built-in` runs on this machine, is free and knows English.");
-            let own = live.iter().filter(|m| p.can_embed() && m.contains("embed"));
-            std::iter::once(BUILT_IN_EMBEDDING.to_string()).chain(own.cloned()).collect()
-        } else {
-            chat.clone()
-        };
-        let mut list: Vec<String> = Vec::new();
-        let first = loop {
-            if let Some(Some(m)) = choose(&format!("{role}: {what}"), Some(current.clone()), &all, &list)? {
-                break m;
-            }
-        };
-        ob.cfg.models.roles.insert(role.to_string(), first.clone());
-        list.push(first);
-        // Enter keeps the list as it is.
-        let mut before = ob.cfg.models.list(role).into_iter().skip(1);
-        let mut current = before.next();
-        while let Some(last) = list.last() {
-            let asks = format!("If {last} doesn't answer, who steps in?");
-            match choose(&asks, current.clone().filter(|m| !list.contains(m)), &all, &list)? {
-                Some(Some(m)) => {
-                    list.push(m);
-                    current = before.next();
-                }
-                Some(None) => break,
-                None => {}
-            }
+        let list = ask("all tasks", &models.list("main"), &offer.chat, offer.chat.is_empty())?;
+        CHAT_ROLES.iter().for_each(|r| models.choose(r, &list));
+    } else {
+        for (role, what) in CHAT_ROLES.iter().zip(TASKS) {
+            let all = if *role == "vision" { &offer.vision } else { &offer.chat };
+            let list = ask(&format!("{role}: {what}"), &models.list(role), all, all.is_empty())?;
+            models.choose(role, &list);
         }
-        ob.cfg.models.backup.insert(role.to_string(), list.split_off(1));
     }
+
+    ui::info("Memory search needs another kind of model, so it has its own list.");
+    ui::info(&format!(
+        "`{BUILT_IN_EMBEDDING}` runs on this machine, is free and knows English. `{NO_EMBEDDING}` finds things by words only."
+    ));
+    if offer.type_search {
+        ui::info("Your provider lists no models for this. If it has one, type its id.");
+    }
+    let list = ask("embedding: memory search", &models.list("embedding"), &offer.search, offer.type_search)?;
+    models.choose("embedding", &list);
+
+    ob.cfg.models = models;
     ob.save()?;
     test(ob, &p).await;
     Ok(())
 }
 
+/// Did the owner choose a list for each task?
+fn differ(models: &ModelsConfig) -> bool {
+    CHAT_ROLES.iter().any(|r| models.list(r) != models.list("main"))
+}
+
+/// Ask for a model, and who steps in for it. Enter keeps the list as it was; if
+/// there is none, the owner has to choose.
+fn ask(what: &str, before: &[String], all: &[String], typed: bool) -> anyhow::Result<Vec<String>> {
+    let mut list: Vec<String> = Vec::new();
+    let mut before = before.iter().cloned();
+    let mut current = before.next();
+    loop {
+        let prompt = match list.last() {
+            None => format!("Model for {what}"),
+            // Then there is nothing that could fail.
+            Some(last) if last == NO_EMBEDDING => return Ok(list),
+            Some(last) => format!("If {last} doesn't answer, who steps in?"),
+        };
+        match choose_one(&prompt, current.clone().filter(|m| !list.contains(m)), all, &list, typed)? {
+            Some(Some(m)) => {
+                list.push(m);
+                current = before.next();
+            }
+            Some(None) => return Ok(list),
+            None => {}
+        }
+    }
+}
+
 /// Ask for one more model of a list. `Some(None)`: nobody. `None`: ask again.
-fn choose(
+fn choose_one(
     prompt: &str,
     current: Option<String>,
     all: &[String],
     list: &[String],
+    typed: bool,
 ) -> anyhow::Result<Option<Option<String>>> {
     let mut choices: Vec<(String, Option<String>)> = Vec::new();
     choices.extend(current.iter().map(|m| (format!("keep {m}"), Some(m.clone()))));
@@ -88,8 +114,14 @@ fn choose(
     let others = all.iter().filter(|m| !list.contains(m) && Some(*m) != current.as_ref());
     choices.extend(others.map(|m| (m.clone(), Some(m.clone()))));
     let mut labels: Vec<String> = choices.iter().map(|c| c.0.clone()).collect();
-    labels.push("type a model id…".into());
-    let i = ui::select(prompt, &labels, 0)?;
+    // Only for what the provider doesn't list.
+    if typed {
+        labels.push("type a model id…".into());
+    }
+    let i = match list.is_empty() && current.is_none() {
+        true => ui::pick(&format!("{prompt} (choose with the arrow keys)"), &labels)?,
+        false => ui::select(prompt, &labels, 0)?,
+    };
     if let Some((_, chosen)) = choices.into_iter().nth(i) {
         return Ok(Some(chosen));
     }
@@ -103,8 +135,10 @@ fn choose(
 
 pub async fn test(ob: &Onboard, p: &Backend) {
     ui::info("Testing tool calling (this is what agents rely on)…");
-    for role in ["main", "small", "vision", "background"] {
+    let one = !differ(&ob.cfg.models);
+    for role in CHAT_ROLES.into_iter().take(if one { 1 } else { CHAT_ROLES.len() }) {
         let list = ob.cfg.models.list(role);
+        let role = if one { "all tasks" } else { role };
         for (i, model) in list.iter().enumerate() {
             let (ok, ms, note) = tool_call_test(p, model).await;
             let what = if i == 0 { format!("{role} = {model}") } else { format!("{role}, then {model}") };
@@ -117,6 +151,17 @@ pub async fn test(ob: &Onboard, p: &Backend) {
                 None => "consider another model: `karta onboard models`".into(),
             };
             ui::warn(&format!("{what}: tool call failed ({note}); {advice}"));
+        }
+    }
+    for model in ob.cfg.models.list("embedding") {
+        if [BUILT_IN_EMBEDDING, NO_EMBEDDING].contains(&model.as_str()) {
+            continue;
+        }
+        match p.embed_with(&model, &["test".into()]).await {
+            Ok(_) => ui::ok(&format!("embedding = {model}: answers ✓")),
+            Err(e) => {
+                ui::warn(&format!("embedding = {model} doesn't answer ({e:#}); `karta onboard models`"))
+            }
         }
     }
 }

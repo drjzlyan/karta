@@ -295,6 +295,7 @@ fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
     }
     println!(
         "\nNext:\n  karta secret add synthetic          # your synthetic.new API key\n  \
+         karta onboard models                # choose the models\n  \
          karta secret add telegram/main      # bot token from @BotFather\n  \
          karta pair && karta run"
     );

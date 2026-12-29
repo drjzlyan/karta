@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use tracing::warn;
 
 pub use backup::Backups;
-pub use kind::{CHOICES, Choice, Kind, NO_EMBEDDING, choice, switch_to};
+pub use kind::{CHOICES, Choice, Kind, Listed, NO_EMBEDDING, Offer, choice, forget_models, switch_to};
 pub use limiter::RateLimiter;
 use stream::STREAM_IDLE;
 
@@ -79,7 +79,7 @@ impl Backend {
                 .expect("http client"),
             limiter: RateLimiter::per_minute(requests_per_minute),
             max_retries: 3,
-            embedding_model: "hf:nomic-ai/nomic-embed-text-v1.5".into(),
+            embedding_model: NO_EMBEDDING.into(),
             search_model: String::new(),
             saving: AtomicBool::new(false),
         }
@@ -105,7 +105,7 @@ impl Backend {
             bail!("`kind` is {} but the address is Synthetic's; run `karta onboard provider`", p.kind);
         }
         Ok(Self::new(p.kind.clone(), p.base_url.clone(), api_key, p.requests_per_minute)
-            .with_embedding_model(cfg.models.resolve("embedding"))
+            .with_embedding_model(cfg.models.list("embedding").first().map_or(NO_EMBEDDING, |m| m))
             .with_search_model(cfg.models.resolve("small")))
     }
 
@@ -213,13 +213,21 @@ impl Backend {
 
     /// `GET /models`: model ids available to this key.
     pub async fn list_models(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self.listed().await?.into_iter().map(|m| m.id).collect())
+    }
+
+    /// The same, with what the provider says about each.
+    pub async fn listed(&self) -> anyhow::Result<Vec<Listed>> {
         let v = self.send_json(self.http.get(self.models_url()), Cost::Free).await?;
-        Ok(v["data"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["id"].as_str().map(String::from))
-            .collect())
+        let has = |v: &Value, what: &str| Some(v.as_array()?.iter().any(|m| m == what));
+        let all = v["data"].as_array().into_iter().flatten().filter_map(|m| {
+            let id = m["id"].as_str()?.to_string();
+            let vectors =
+                ["embedding", "embeddings"].iter().any(|w| has(&m["output_modalities"], w) == Some(true));
+            let embeds = self.can_embed() && (vectors || id.contains("embed"));
+            Some(Listed { sees: has(&m["input_modalities"], "image"), embeds, id })
+        });
+        Ok(all.collect())
     }
 
     /// Fails if the key is wrong. Synthetic lists its models to anyone, so only
@@ -476,7 +484,7 @@ fn closeness(model: &str) -> Closeness {
 }
 
 impl Backend {
-    async fn embed_with(&self, model: &str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+    pub async fn embed_with(&self, model: &str, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         #[derive(Deserialize)]
         struct Resp {
             data: Vec<Item>,
@@ -552,6 +560,7 @@ mod tests {
             SecretString::from("sk-test".to_string()),
             6000,
         )
+        .with_embedding_model("e")
     }
 
     #[tokio::test]
@@ -732,6 +741,22 @@ mod tests {
         quotas(404).mount(&server).await;
         assert!(provider(&server).check_key().await.is_err());
         assert!(provider(&server).check_key().await.is_ok(), "providers without quotas");
+    }
+
+    #[tokio::test]
+    async fn the_list_says_which_models_see() {
+        let server = MockServer::start().await;
+        let list = json!({"data": [{"id": "a", "input_modalities": ["text", "image"]},
+            {"id": "b", "input_modalities": ["text"]}, {"id": "c"}, {"id": "d", "output_modalities": ["embeddings"]}]});
+        Mock::given(path("/openai/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(list))
+            .mount(&server)
+            .await;
+        let o = Offer::new(provider(&server).listed().await.unwrap(), true);
+        assert_eq!(
+            (o.chat.join(""), o.vision.join(""), o.search[0].as_str()),
+            ("abc".into(), "ac".into(), "d")
+        );
     }
 
     #[tokio::test]
