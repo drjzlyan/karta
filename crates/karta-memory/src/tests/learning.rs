@@ -323,3 +323,291 @@ async fn context_is_short_and_without_what_was_removed() {
     assert!(read.contains("THE END") && read.chars().count() < 2_000);
     assert!(!read.contains(REMOVED) && !read.contains("5093"));
 }
+
+// ---- after a pause ----
+
+const PAUSE: Duration = Duration::from_secs(15 * 60);
+
+fn bike() -> Arc<Reader> {
+    Reader::new(|r| {
+        let bike = r.contains("I ride a bike");
+        Some(if bike { learned("The owner rides a bike", "I ride a bike") } else { nothing() })
+    })
+}
+
+#[tokio::test]
+async fn not_after_14_minutes_but_after_15() {
+    let p = bike();
+    let (_d, m, clock) = memory(&p);
+    m.record("a", "telegram:1", owner("I ride a bike")).await;
+    m.record("a", "telegram:1", karta("Nice!")).await;
+    clock.set(time("2026-03-03 09:26"));
+    assert!(!m.learn_quiet("a", PAUSE).await.unwrap());
+    // Another chat that goes on doesn't matter, nor does another agent.
+    m.record("a", "telegram:2", owner("hello")).await;
+    m.record("a", "telegram:2", karta("hello")).await;
+    clock.set(time("2026-03-03 09:27"));
+    assert!(!m.learn_quiet("b", PAUSE).await.unwrap());
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap());
+    found(&m, "The owner rides a bike");
+    assert!(!m.learn_quiet("a", PAUSE).await.unwrap(), "once");
+    assert_eq!(p.read().len(), 1);
+}
+
+#[tokio::test]
+async fn a_long_job_is_not_a_pause() {
+    let p = bike();
+    let (_d, m, clock) = memory(&p);
+    m.record("a", "telegram:1", owner("I ride a bike. Plan a tour!")).await;
+    clock.set(time("2026-03-03 11:11"));
+    assert!(!m.learn_quiet("a", PAUSE).await.unwrap());
+    clock.set(time("2026-03-03 11:12"));
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap(), "Karta was stopped, or it hangs");
+}
+
+/// Something happens while the model reads, the first time.
+struct Meanwhile(std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>, Arc<Reader>);
+#[async_trait]
+impl Provider for Meanwhile {
+    fn name(&self) -> &str {
+        "m"
+    }
+    async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+        let first = self.1.read().is_empty();
+        let answer = self.1.chat(req).await;
+        if first && let Some(f) = self.0.get() {
+            f();
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        answer
+    }
+}
+
+#[tokio::test]
+async fn pause_and_night_learn_once() {
+    let (d, p) = (tempfile::tempdir().unwrap(), Arc::new(Meanwhile(Default::default(), bike())));
+    let m = plain_memory(d.path(), p.clone());
+    let clock = Clock::fixed(time("2026-03-03 03:00"));
+    m.use_clock(clock.clone());
+    m.record("a", "telegram:1", owner("I ride a bike")).await;
+    m.record("a", "telegram:1", karta("Nice!")).await;
+    clock.set(time("2026-03-03 03:30"));
+    let (by_day, night) = tokio::join!(m.learn_quiet("a", PAUSE), m.sleep("a"));
+    assert!(by_day.unwrap() && night.unwrap().is_empty());
+    assert_eq!(p.1.read().len(), 1);
+}
+
+#[tokio::test]
+async fn another_process_was_faster() {
+    let (d, p) = (tempfile::tempdir().unwrap(), Arc::new(Meanwhile(Default::default(), bike())));
+    let m = plain_memory(d.path(), p.clone());
+    m.record("a", "telegram:1", owner("I ride a bike")).await;
+    let path = d.path().join("memory.db");
+    let other = move || {
+        let db = Store::open(&path).unwrap();
+        db.set_read_upto("a", "telegram:1", store::Mark { id: 1, parts: 0 }).unwrap();
+    };
+    p.0.set(Box::new(other)).ok();
+    assert!(m.sleep("a").await.unwrap().is_empty());
+    assert!(m.browse("", 9).unwrap().is_empty(), "the other one saves it");
+    assert_eq!(p.1.read().len(), 1);
+}
+
+#[tokio::test]
+async fn forgetting_meanwhile_saves_nothing() {
+    let (d, p) = (tempfile::tempdir().unwrap(), Arc::new(Meanwhile(Default::default(), bike())));
+    let m = plain_memory(d.path(), p.clone());
+    let clock = Clock::fixed(time("2026-03-03 09:12"));
+    m.use_clock(clock.clone());
+    m.record("a", "telegram:1", owner("I ride a bike")).await;
+    m.record("a", "telegram:1", karta("Nice!")).await;
+    clock.set(time("2026-03-03 10:00"));
+    // Even by another program.
+    let path = d.path().join("memory.db");
+    let other = move || {
+        let mut db = Store::open(&path).unwrap();
+        let t = db.traces(&[], &["bike".into()]).unwrap();
+        db.remove(&t).unwrap();
+    };
+    p.0.set(Box::new(other)).ok();
+    m.learn_quiet("a", PAUSE).await.unwrap();
+    assert!(m.browse("", 9).unwrap().is_empty());
+    assert!(p.1.read().iter().skip(1).all(|r| !r.contains("bike")));
+}
+
+#[tokio::test]
+async fn a_failure_waits_an_hour_and_asks_no_second_model() {
+    let d = tempfile::tempdir().unwrap();
+    let p = Reader::new(|r| (!r.contains("bad")).then(nothing));
+    let models = vec!["first".into(), "second".into()];
+    let m = Memory::open(d.path(), &d.path().join("m.db"), None, p.clone(), models, BTreeMap::new()).unwrap();
+    let clock = Clock::fixed(time("2026-03-03 09:00"));
+    m.use_clock(clock.clone());
+    m.record("a", "telegram:1", owner("a bad one")).await;
+    m.record("a", "telegram:1", karta("oh")).await;
+    clock.set(time("2026-03-03 09:15"));
+    assert!(m.learn_quiet("a", PAUSE).await.is_err());
+    clock.set(time("2026-03-03 10:14"));
+    assert!(!m.learn_quiet("a", PAUSE).await.unwrap());
+    assert_eq!(p.models(), ["first"]);
+    clock.set(time("2026-03-03 10:15"));
+    assert!(m.learn_quiet("a", PAUSE).await.is_err());
+    assert_eq!(p.models(), ["first", "first"]);
+    assert!(m.learner_note().unwrap().is_none(), "nothing is lost yet");
+    // The night doesn't wait, and goes through the list.
+    assert!(m.sleep("a").await.is_err());
+    assert_eq!(p.models()[2..], ["first", "second"]);
+}
+
+#[tokio::test]
+async fn the_rule_note_comes_after_the_comparison() {
+    struct Looks(std::sync::OnceLock<Arc<Memory>>, Mutex<Vec<usize>>);
+    #[async_trait]
+    impl Provider for Looks {
+        fn name(&self) -> &str {
+            "l"
+        }
+        async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+            let name = req.tool_choice.unwrap_or_default();
+            let answer = if name == "judge" {
+                self.1.lock().unwrap().push(self.0.get().unwrap().untold_rules()?.len());
+                verdict("both_true")
+            } else {
+                learned_rule(VAT, VAT_SAID, "always")
+            };
+            let tool_calls = vec![ToolCall { id: "1".into(), name, arguments: answer.to_string() }];
+            let message = Message { tool_calls, ..Message::assistant("") };
+            Ok(ChatResponse { message, usage: Usage::default() })
+        }
+    }
+    let d = tempfile::tempdir().unwrap();
+    let p = Arc::new(Looks(Default::default(), Mutex::default()));
+    let m = plain_memory(d.path(), p.clone());
+    p.0.set(m.clone()).ok();
+    let clock = Clock::fixed(time("2026-03-03 09:00"));
+    m.use_clock(clock.clone());
+    save(&m, "Prices for customers are in euros", &[]).await;
+    m.record("a", "telegram:1", owner(VAT_SAID)).await;
+    m.record("a", "telegram:1", karta("ok")).await;
+    clock.set(time("2026-03-03 09:15"));
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap());
+    assert_eq!(*p.1.lock().unwrap(), [0]);
+    assert_eq!(m.untold_rules().unwrap().len(), 1);
+}
+
+// ---- one note a day ----
+
+/// The owner says something new each time; it replaces what was known.
+async fn changes(m: &Memory, clock: &Clock, at: &str, text: &str) {
+    clock.set(time(at));
+    m.record("a", "telegram:1", owner(text)).await;
+    m.record("a", "telegram:1", karta("ok")).await;
+    clock.set(time(at) + 15 * 60);
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap());
+}
+
+/// Learns each new message word for word; all else is out of date.
+fn moves() -> Arc<Reader> {
+    Reader::new(|r| {
+        if r.contains("OLD:") {
+            return Some(verdict("outdated"));
+        }
+        let new = r.split("New messages:").last()?;
+        let said = new.lines().find_map(|l| l.split_once("owner: "))?.1;
+        Some(learned(said, said))
+    })
+}
+
+const TUE: &str = "Swimming lessons are on Tuesday";
+const WED: &str = "Swimming lessons are on Wednesday";
+const THU: &str = "Swimming lessons are on Thursday";
+
+#[tokio::test]
+async fn changes_of_the_day_are_in_the_nights_note() {
+    let d = tempfile::tempdir().unwrap();
+    let clock = Clock::fixed(0);
+    {
+        let m = plain_memory(d.path(), moves());
+        m.use_clock(clock.clone());
+        assert!(m.changes_note().unwrap().is_none());
+        changes(&m, &clock, "2026-03-03 09:00", TUE).await;
+        changes(&m, &clock, "2026-03-03 11:00", WED).await;
+    }
+    // Karta was started again.
+    let m = plain_memory(d.path(), moves());
+    m.sleep("a").await.unwrap();
+    let note = m.changes_note().unwrap().unwrap();
+    assert!(note.text.contains(TUE) && note.text.contains(WED), "{}", note.text);
+    // One that didn't arrive comes again.
+    assert_eq!(m.changes_note().unwrap().unwrap().text, note.text);
+    m.changes_told(&note).unwrap();
+    assert!(m.changes_note().unwrap().is_none());
+    let left: i64 =
+        m.db().db.query_row("SELECT count(*) FROM state WHERE key LIKE 'note:%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
+
+#[tokio::test]
+async fn a_forgotten_fact_is_not_in_the_note() {
+    let p = moves();
+    let (_d, m, clock) = memory(&p);
+    changes(&m, &clock, "2026-03-03 09:00", TUE).await;
+    changes(&m, &clock, "2026-03-03 11:00", WED).await;
+    m.forget(m.traces(&[], &["swimming".into()]).unwrap()).await.unwrap();
+    // Its number is used again.
+    save(&m, "The van is blue", &[]).await;
+    save(&m, "The bike is red", &[]).await;
+    assert!(m.changes_note().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn changed_twice_is_told_once() {
+    let p = moves();
+    let (_d, m, clock) = memory(&p);
+    changes(&m, &clock, "2026-03-03 09:00", TUE).await;
+    changes(&m, &clock, "2026-03-03 11:00", WED).await;
+    changes(&m, &clock, "2026-03-03 13:00", THU).await;
+    let note = m.changes_note().unwrap().unwrap();
+    assert!(note.text.contains(TUE) && note.text.contains(THU) && !note.text.contains(WED), "{}", note.text);
+    assert_eq!(note.text.matches("was:").count(), 1);
+    // What changes until this one has arrived comes with the next.
+    changes(&m, &clock, "2026-03-03 15:00", "Swimming lessons are on Friday").await;
+    m.changes_told(&note).unwrap();
+    let note = m.changes_note().unwrap().unwrap();
+    assert!(note.text.contains(THU) && note.text.contains("Friday") && !note.text.contains(TUE));
+}
+
+#[tokio::test]
+async fn more_changes_than_fit_come_the_next_day() {
+    let (_d, m) = scripted(vec![]);
+    for n in 0..12 {
+        let old = save(&m, &format!("Room {n} is blue"), &[]).await;
+        let new = save(&m, &format!("Room {n} is green"), &[]).await;
+        m.db().supersede(old, new, 1).unwrap();
+        m.db().note("changed", old, new).unwrap();
+    }
+    let mut told = 0;
+    for expected in [10, 2] {
+        let note = m.changes_note().unwrap().unwrap();
+        assert_eq!(note.text.matches("was:").count(), expected);
+        m.changes_told(&note).unwrap();
+        told += expected;
+    }
+    assert!(told == 12 && m.changes_note().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_doubt_that_was_settled_by_day_is_not_told() {
+    let (_d, m) = scripted(vec![]);
+    let phone = Arc::new(Phone::default());
+    let clock = Clock::fixed(at("2026-03-03"));
+    m.use_clock(clock.clone());
+    new_rule(&m, &phone, VAT_SAID, json!({"fact": VAT})).await.unwrap();
+    let rule = m.db().rules("a").unwrap()[0].id;
+    let fact = save(&m, "The customers want prices without VAT", &[]).await;
+    m.db().note("unsure", rule, fact).unwrap();
+    assert!(m.changes_note().unwrap().unwrap().text.contains("one of your rules"));
+    clock.set(at("2026-03-04"));
+    new_rule(&m, &phone, VAT_SAID, json!({"fact": VAT})).await.unwrap();
+    assert!(m.changes_note().unwrap().is_none());
+}

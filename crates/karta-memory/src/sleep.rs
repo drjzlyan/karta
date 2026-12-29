@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use anyhow::Context;
 use karta_core::llm::{ChatRequest, Message, ToolSpec};
@@ -44,37 +45,6 @@ pub struct SleepReport {
 impl SleepReport {
     pub fn is_empty(&self) -> bool {
         *self == Self::default()
-    }
-
-    /// A short note for the owner, if there is something to check.
-    pub fn note(&self) -> Option<String> {
-        let mut s = String::new();
-        if !self.changed.is_empty() {
-            s.push_str(
-                "🌙 While tidying my memory I found things that changed. Tell me if I got one wrong:\n",
-            );
-            for (old, new) in self.changed.iter().take(10) {
-                s.push_str(&format!("\n• was: {old}\n  now: {new}\n"));
-            }
-        }
-        if !self.unsure.is_empty() {
-            s.push_str(
-                "\n🌙 This may change one of your rules. The rule stays until you tell me that it changed:\n",
-            );
-            for (rule, new) in self.unsure.iter().take(10) {
-                s.push_str(&format!("\n• rule: {rule}\n  I heard: {new}\n"));
-            }
-        }
-        if !self.kept.is_empty() {
-            s.push_str(
-                "\n🌙 Something I read doesn't fit what I knew. I kept what I knew. Tell me if it changed:\n",
-            );
-            for (old, new, from) in self.kept.iter().take(10) {
-                let from = if from.is_empty() { "outside text" } else { from };
-                s.push_str(&format!("\n• I know: {old}\n  I read: {new} ({from})\n"));
-            }
-        }
-        (!s.is_empty()).then(|| s.trim_start().to_string())
     }
 }
 
@@ -262,7 +232,22 @@ impl Instruction {
     }
 }
 
-/// Counts while the night's work runs, however it ends.
+/// Who asks a model.
+#[derive(Clone, Copy, PartialEq)]
+enum When {
+    /// Goes through the owner's list.
+    Night,
+    /// Asks only the first model: another one may count against the plan, and
+    /// would do so all day.
+    Pause,
+}
+
+/// If the last message isn't an answer, an agent may still be at work.
+const LONG_JOB: Duration = Duration::from_secs(2 * 3600);
+/// After a failure in a pause, in seconds.
+const TRY_AGAIN: i64 = 3600;
+
+/// Counts while the work runs, however it ends.
 struct Asleep<'a>(&'a AtomicU32);
 
 impl<'a> Asleep<'a> {
@@ -294,10 +279,19 @@ struct Verdict {
 }
 
 impl Memory {
-    async fn ask(&self, tool: ToolSpec, system: &str, user: String) -> anyhow::Result<Value> {
+    async fn ask(&self, when: When, tool: ToolSpec, system: &str, user: String) -> anyhow::Result<Value> {
         let mut wrong: Option<anyhow::Error> = None;
-        let did = |who| *self.learner.lock().unwrap_or_else(|e| e.into_inner()) = Some(who);
-        for model in &self.models {
+        // The owner hears only about the nights: what fails by day isn't lost.
+        let did = |who| {
+            if when == When::Night {
+                *guard(&self.learner) = Some(who);
+            }
+        };
+        let models = match when {
+            When::Night => &self.models[..],
+            When::Pause => &self.models[..self.models.len().min(1)],
+        };
+        for model in models {
             let req = ChatRequest {
                 model: model.clone(),
                 messages: vec![Message::system(system), Message::user(user.clone())],
@@ -336,7 +330,7 @@ impl Memory {
     /// none. Said once, until that changes.
     pub fn learner_note(&self) -> anyhow::Result<Option<String>> {
         const TOLD: &str = "told_about_learner";
-        let last = self.learner.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let last = guard(&self.learner).take();
         let usual = self.models.first().map(String::as_str).unwrap_or_default();
         let short = |why: String| why.chars().take(300).collect::<String>();
         let (state, note) = match last {
@@ -371,6 +365,7 @@ impl Memory {
 
     /// Consolidate one agent's new conversations.
     pub async fn sleep(&self, agent: &str) -> anyhow::Result<SleepReport> {
+        let _alone = self.learning.lock().await;
         let _asleep = Asleep::new(&self.asleep);
         let mut report = SleepReport::default();
         self.fill_in().await;
@@ -378,7 +373,7 @@ impl Memory {
         let chats = self.db().unread(agent)?;
         let (mut failed, mut nobody) = (None, None);
         for chat in chats {
-            if let Err(e) = self.read(agent, &chat, &mut report).await {
+            if let Err(e) = self.read(When::Night, agent, &chat, &mut report).await {
                 tracing::warn!(chat = %chat.conversation, "could not learn from a chat: {e:#}");
                 if let Some(Learner::Nobody(why)) = &*guard(&self.learner) {
                     nobody = Some(why.clone());
@@ -386,7 +381,7 @@ impl Memory {
                 failed.get_or_insert(e);
             }
         }
-        self.settle(agent, &mut report).await?;
+        self.settle(When::Night, agent, &mut report).await?;
         // The owner has to know, even if the others went well.
         if let Some(why) = nobody {
             *guard(&self.learner) = Some(Learner::Nobody(why));
@@ -400,6 +395,51 @@ impl Memory {
             told.retain(|r| rules.iter().any(|now| now.id == r.id));
         }
         Ok(report)
+    }
+
+    /// Learn from the chats of an agent that have been quiet for so long. Whether
+    /// there were any. An error if a model failed: then that chat waits an hour,
+    /// or for the night.
+    pub async fn learn_quiet(&self, agent: &str, pause: Duration) -> anyhow::Result<bool> {
+        let key = |c: &Unread| (agent.to_string(), c.conversation.clone());
+        let quiet = || {
+            let db = self.db();
+            let (now, mut chats) = (db.now(), db.unread(agent)?);
+            let waits = guard(&self.waits);
+            chats.retain(|c| {
+                let long = if c.answered { pause } else { pause.max(LONG_JOB) };
+                now - c.last_ts >= long.as_secs() as i64 && waits.get(&key(c)).is_none_or(|t| *t <= now)
+            });
+            anyhow::Ok(chats)
+        };
+        if quiet()?.is_empty() {
+            return Ok(false);
+        }
+        let _alone = self.learning.lock().await;
+        // The night may have been here meanwhile.
+        let chats = quiet()?;
+        if chats.is_empty() {
+            return Ok(false);
+        }
+        let _asleep = Asleep::new(&self.asleep);
+        let (mut report, mut failed, mut read) = (SleepReport::default(), None, false);
+        for chat in chats {
+            match self.read(When::Pause, agent, &chat, &mut report).await {
+                Ok(()) => {
+                    guard(&self.waits).remove(&key(&chat));
+                    read = true;
+                }
+                Err(e) => {
+                    let again = self.db().now() + TRY_AGAIN;
+                    guard(&self.waits).insert(key(&chat), again);
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if read {
+            self.settle(When::Pause, agent, &mut report).await?;
+        }
+        failed.map_or(Ok(read), Err)
     }
 
     /// Once after an upgrade: which facts have been rules all along?
@@ -428,7 +468,9 @@ impl Memory {
             let line = |(i, f): (usize, &Fact)| format!("{i}. {}\n   Owner: {}", f.text, f.from.quote);
             let list: Vec<String> = part.iter().enumerate().map(line).collect();
             // Another night.
-            let Ok(v) = self.ask(tool.clone(), &system, list.join("\n")).await else { return Ok(()) };
+            let Ok(v) = self.ask(When::Night, tool.clone(), &system, list.join("\n")).await else {
+                return Ok(());
+            };
             let numbers = v["rules"].as_array().into_iter().flatten().filter_map(Value::as_u64);
             picked.extend(numbers.filter_map(|n| part.get(n as usize)));
         }
@@ -446,7 +488,13 @@ impl Memory {
     }
 
     /// Learn from what is new in a chat, up to the last message it had.
-    async fn read(&self, agent: &str, chat: &Unread, report: &mut SleepReport) -> anyhow::Result<()> {
+    async fn read(
+        &self,
+        when: When,
+        agent: &str,
+        chat: &Unread,
+        report: &mut SleepReport,
+    ) -> anyhow::Result<()> {
         loop {
             let (forgets, after, heard) = {
                 let db = self.db();
@@ -458,7 +506,7 @@ impl Memory {
             }
             let known = Known { chat: &chat.conversation, forgets, after };
             // If nothing was saved, it is looked at again.
-            self.learn(agent, &heard, known, report).await?;
+            self.learn(when, agent, &heard, known, report).await?;
         }
     }
 
@@ -476,6 +524,7 @@ impl Memory {
     /// here, or if someone else has read these messages.
     async fn learn(
         &self,
+        when: When,
         agent: &str,
         heard: &Heard,
         known: Known<'_>,
@@ -512,7 +561,7 @@ impl Memory {
              `rules`, also those said in passing. {RULE} List a wish for once there as well, as `once`, so that it isn't saved \
              as a fact. Don't repeat a rule among the facts."
         );
-        let v = self.ask(tool.clone(), &system, heard.text()).await?;
+        let v = self.ask(when, tool.clone(), &system, heard.text()).await?;
         let facts: Vec<Extracted> = v["facts"]
             .as_array()
             .into_iter()
@@ -529,7 +578,7 @@ impl Memory {
             let typed = heard.typed.iter().filter(|(_, _, t)| t.chars().count() <= PASTED);
             let typed: String = typed.map(|(_, ts, t)| format!("{}: {t}\n", head(*ts, "owner"))).collect();
             if !typed.is_empty() {
-                told.extend(Instruction::all(&self.ask(tool, &system, typed).await?));
+                told.extend(Instruction::all(&self.ask(when, tool, &system, typed).await?));
             }
         }
         let (once, always): (Vec<_>, Vec<_>) = told.into_iter().partition(|r| r.lasting == "once");
@@ -635,12 +684,13 @@ impl Memory {
 
     /// Ask which related facts say the same thing or contradict each other. What
     /// can't be answered tonight stays for the next night.
-    async fn settle(&self, agent: &str, report: &mut SleepReport) -> anyhow::Result<()> {
+    async fn settle(&self, when: When, agent: &str, report: &mut SleepReport) -> anyhow::Result<()> {
         // After an upgrade there may be hundreds of pairs.
         const PAIRS: usize = 40;
         const REQUESTS: usize = 10;
         let related = self.closeness().related;
-        let restored = self.db().never_compared()?;
+        // Those from an upgrade can wait for the night.
+        let restored = if when == When::Night { self.db().never_compared()? } else { vec![] };
         for id in restored {
             let mut db = self.db();
             if db.fact(agent, id)?.is_some() {
@@ -684,7 +734,7 @@ impl Memory {
                     )
                 })
                 .collect();
-            let Ok(v) = self.ask(tool.clone(), system, list.join("\n")).await else { break };
+            let Ok(v) = self.ask(when, tool.clone(), system, list.join("\n")).await else { break };
             // One of them may be gone, and must not take the other along.
             if self.db().forgets()? != forgets {
                 continue;
@@ -723,6 +773,7 @@ impl Memory {
         db.compared(old.id, new.id)?;
         match verdict {
             "outdated" if new.from.source < old.from.source => {
+                db.note("kept", old.id, new.id)?;
                 report.kept.push((old.text, new.text, new.from.origin));
             }
             // It may hold again after that day.
@@ -732,11 +783,13 @@ impl Memory {
             // Only a rule replaces a rule. Until the owner says so, agents see both.
             "outdated" if old.rule && !new.rule => {
                 db.doubt(old.id, new.id)?;
+                db.note("unsure", old.id, new.id)?;
                 report.unsure.push((old.text, new.text));
             }
             "outdated" => {
                 db.raise_importance(new.id, old.importance)?;
                 db.supersede(old.id, new.id, new.said)?;
+                db.note("changed", old.id, new.id)?;
                 report.changed.push((old.text, new.text));
             }
             "same" => {

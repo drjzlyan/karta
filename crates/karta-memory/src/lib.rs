@@ -7,11 +7,13 @@
 //! - **procedural**: skills (`karta-skills`)
 //! - **identity**: `SOUL.md` per agent and `USER.md` for the owner
 //!
-//! Every night [`Memory::sleep`] turns the day's episodes into facts.
+//! Soon after a chat [`Memory::learn_quiet`] turns its episodes into facts, and
+//! every night [`Memory::sleep`] does what was missed.
 //! If the embedding service is down, recall works on words and connections
 //! alone and missing vectors are filled in later.
 
 mod built_in;
+mod changes;
 mod forget;
 mod rules;
 mod sleep;
@@ -30,6 +32,7 @@ use karta_core::hooks::{MemoryHook, Recalled, Said};
 use karta_core::llm::{Closeness, Embedder, Message, Provider, Role};
 
 pub use built_in::BuiltIn;
+pub use changes::Changes;
 pub use forget::{REMOVED, Traces};
 pub use rules::{MAX_LIST, MAX_RULE};
 pub use sleep::SleepReport;
@@ -66,8 +69,13 @@ pub struct Memory {
     models: Vec<String>,
     /// Who did it last, since the owner was last told.
     learner: Mutex<Option<Learner>>,
-    /// Agents whose night is being worked on.
+    /// Agents whose chats are being learned from.
     asleep: AtomicU32,
+    /// Held meanwhile, so that nothing is read twice.
+    learning: tokio::sync::Mutex<()>,
+    /// Chats (agent, conversation) that a model failed to read, and until when
+    /// they wait.
+    waits: Mutex<HashMap<(String, String), i64>>,
     /// The words of what was forgotten, with [`Store::forgets`] after each.
     forgotten: Mutex<Vec<(u64, Vec<String>)>>,
     /// [`Store::forgets`] when the last turn began in a chat (agent, conversation).
@@ -110,6 +118,8 @@ impl Memory {
             models,
             learner: Mutex::default(),
             asleep: AtomicU32::new(0),
+            learning: Default::default(),
+            waits: Mutex::default(),
             forgotten: Mutex::default(),
             turns: Mutex::default(),
             summarized: Mutex::default(),
@@ -754,7 +764,7 @@ mod tests {
                 "Owner deploys the server on Monday".to_string()
             )]
         );
-        assert!(r.note().unwrap().contains("Monday"));
+        assert!(m.changes_note().unwrap().unwrap().text.contains("Monday"));
 
         let ctx = m.context("a", "when does the owner deploy? deploys").await.text;
         assert!(ctx.contains("Monday") && !ctx.contains("Friday"), "{ctx}");
@@ -907,7 +917,8 @@ mod tests {
             let all = m.db().facts("a").unwrap();
             assert_eq!(all.len(), facts, "{says}");
             assert!(all.iter().any(|f| f.text.contains("friday")));
-            assert_eq!(r.note().is_some_and(|n| n.contains(PAGE)), says == "outdated");
+            let note = m.changes_note().unwrap();
+            assert_eq!(note.is_some_and(|n| n.text.contains(PAGE)), says == "outdated");
             // Nor does it reach the team.
             assert_eq!(m.db().facts("b").unwrap().len(), 1);
         }
@@ -1696,7 +1707,7 @@ mod tests {
         m.db().drop_state("learned:a:telegram:1").unwrap();
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.rules.len(), r.unsure.len()), (0, 1), "{r:?}");
-        assert!(r.note().unwrap().contains("one of your rules"));
+        assert!(m.changes_note().unwrap().unwrap().text.contains("one of your rules"));
         let shown = m.context("a", "ok").await.text;
         assert!(shown.contains("friday (") && shown.contains("mondays”"), "{shown}");
     }

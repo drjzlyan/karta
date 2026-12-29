@@ -218,19 +218,19 @@ pub struct Found {
     pub was: Option<Fact>,
 }
 
-struct Row {
-    fact: Fact,
+pub(crate) struct Row {
+    pub(crate) fact: Fact,
     /// Not replaced; but it may have ended by itself.
-    active: bool,
+    pub(crate) active: bool,
     holds: bool,
     merged: bool,
-    by: Option<i64>,
+    pub(crate) by: Option<i64>,
     embedding: Option<Vec<f32>>,
 }
 
 /// The last version of a fact that is in `all`. `None` if it isn't known
 /// whether that one ever was wrong.
-fn newest(all: &HashMap<i64, Row>, mut id: i64) -> Option<i64> {
+pub(crate) fn newest(all: &HashMap<i64, Row>, mut id: i64) -> Option<i64> {
     let mut seen = HashSet::new();
     loop {
         let r = all.get(&id)?;
@@ -402,6 +402,7 @@ pub(crate) fn forget_links(db: &Connection, id: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
     db.execute("DELETE FROM entities WHERE fact=?", [id])?;
     db.execute("UPDATE facts SET replaced_by=NULL WHERE replaced_by=?", [id])?;
+    crate::changes::forget(db, id)?;
     // A copy may be older than these.
     if db.table_exists(None, "sources")? {
         db.execute("DELETE FROM sources WHERE fact=?", [id])?;
@@ -687,7 +688,7 @@ impl Store {
     }
 
     /// Of all agents, without one.
-    fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
+    pub(crate) fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
         let now = self.now();
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {FACT_COLS}, f.embedding, f.status, f.replaced_by FROM facts f
