@@ -554,9 +554,21 @@ async fn a_forgotten_fact_is_not_in_the_note() {
     changes(&m, &clock, "2026-03-03 09:00", TUE).await;
     changes(&m, &clock, "2026-03-03 11:00", WED).await;
     m.forget(m.traces(&[], &["swimming".into()]).unwrap()).await.unwrap();
-    // Its number is used again.
-    save(&m, "The van is blue", &[]).await;
-    save(&m, "The bike is red", &[]).await;
+    assert!(m.changes_note().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_number_that_is_used_again_is_not_in_the_note() {
+    let (_d, m) = scripted(vec![]);
+    let page = || Provenance { source: Source::Outside, origin: PAGE.into(), ..Default::default() };
+    let mine = save(&m, "The code is 5093", &[]).await;
+    let read = m.remember("a", "The code 5093 is 7741", 3.0, vec![], false, page()).await.unwrap();
+    m.db().note("kept", mine, read).unwrap();
+    assert!(m.changes_note().unwrap().unwrap().text.contains("7741"));
+    m.forget(m.traces(&[], &["5093".into()]).unwrap()).await.unwrap();
+    let van = save(&m, "The van is blue", &[]).await;
+    let bike = m.remember("a", "The bike is red", 3.0, vec![], false, page()).await.unwrap();
+    assert_eq!((van, bike), (mine, read), "or this shows nothing");
     assert!(m.changes_note().unwrap().is_none());
 }
 
