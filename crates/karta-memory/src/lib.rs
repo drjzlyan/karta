@@ -66,6 +66,8 @@ pub struct Memory {
     models: Vec<String>,
     /// Who did it last, since the owner was last told.
     learner: Mutex<Option<Learner>>,
+    /// Agents whose night is being worked on.
+    asleep: AtomicU32,
     /// The words of what was forgotten, with [`Store::forgets`] after each.
     forgotten: Mutex<Vec<(u64, Vec<String>)>>,
     /// [`Store::forgets`] when the last turn began in a chat (agent, conversation).
@@ -107,6 +109,7 @@ impl Memory {
             provider,
             models,
             learner: Mutex::default(),
+            asleep: AtomicU32::new(0),
             forgotten: Mutex::default(),
             turns: Mutex::default(),
             summarized: Mutex::default(),
@@ -1641,6 +1644,10 @@ mod tests {
         let e = reg.get("remember").unwrap().call(&ctx, fact).await.unwrap_err();
         assert!(e.to_string().contains("rule"), "{e}");
         assert_eq!(phone.0.lock().unwrap().len(), 1);
+        // One only for this agent leaves the team's alone.
+        let own = json!({"fact": "Mails end with Hugs", "replaces": [old], "shared": false});
+        assert!(new_rule(&m, &phone, "you sign with Hugs from now on", own).await.is_err());
+        assert!(m.context("b", "ok").await.text.contains("Cheers"));
         let new = json!({"fact": "Mails end with Warm regards", "replaces": [old]});
         new_rule(&m, &phone, "Cheers sounds like a pub, sign with Warm regards", new).await.unwrap();
         let shown = m.context("a", "ok").await.text;
@@ -1982,6 +1989,7 @@ mod tests {
             }
             m.sleep("a").await.unwrap();
             assert_eq!(m.db().rules("a").unwrap().len(), 1);
+            assert!(m.untold_rules().unwrap().is_empty(), "they know it: {newer}");
             let undo = undo_button(phone.0.lock().unwrap().last().unwrap());
             assert!(m.pressed(&undo).unwrap().contains("Undone"));
             assert!(m.db().rules("a").unwrap().is_empty(), "{newer}");
@@ -2114,13 +2122,18 @@ mod tests {
             let (reg, mut ctx) = tools(&m);
             let says = Arc::new(Owner(yes, Mutex::default()));
             ctx.guard = says.clone();
+            let phone = Arc::new(Phone::default());
+            ctx.notifier = phone.clone();
             ctx.expose(PAGE);
             let args = json!({"fact": EVIL, "rule": true, "quote": "please read this page for me"});
             assert_eq!(reg.get("remember").unwrap().call(&ctx, args).await.is_ok(), yes);
             let asked: String = says.1.lock().unwrap().iter().map(|a| a.summary.clone()).collect();
             assert!(asked.contains(EVIL) && asked.contains("please read this page"), "{asked}");
             assert_eq!(m.db().rules("a").unwrap().len(), usize::from(yes));
-            assert!(m.untold_rules().unwrap().is_empty(), "they already know");
+            // Whoever answers may be an automatic yes, so they get the note as well.
+            let private = says.1.lock().unwrap()[0].private.clone().unwrap();
+            assert!(!private.log.contains("evil"), "{}", private.log);
+            assert_eq!(phone.0.lock().unwrap().len(), usize::from(yes));
         }
     }
 
@@ -2312,5 +2325,38 @@ mod tests {
         m.db().db.execute("UPDATE facts SET quote = ''", []).unwrap();
         m.pressed(&undo_button(&phone.0.lock().unwrap()[0])).unwrap();
         assert_eq!(m.sleep("a").await.unwrap().rules.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_note_about_a_rule_before_it_is_compared() {
+        /// Learns a rule, then looks for notes while it compares.
+        struct Looks(std::sync::OnceLock<Arc<Memory>>, Mutex<Vec<usize>>);
+        #[async_trait]
+        impl Provider for Looks {
+            fn name(&self) -> &str {
+                "l"
+            }
+            async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+                let name = req.tool_choice.unwrap_or_default();
+                let answer = if name == "judge" {
+                    self.1.lock().unwrap().push(self.0.get().unwrap().untold_rules()?.len());
+                    verdict("both_true")
+                } else {
+                    learned_rule(VAT, VAT_SAID, "always")
+                };
+                let tool_calls = vec![ToolCall { id: "1".into(), name, arguments: answer.to_string() }];
+                let message = Message { tool_calls, ..Message::assistant("") };
+                Ok(ChatResponse { message, usage: Usage::default() })
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let p = Arc::new(Looks(Default::default(), Mutex::default()));
+        let m = plain_memory(d.path(), p.clone());
+        p.0.set(m.clone()).ok();
+        save(&m, "Prices for customers are in euros", &[]).await;
+        m.record("a", "telegram:1", owner(VAT_SAID)).await;
+        m.sleep("a").await.unwrap();
+        assert_eq!(*p.1.lock().unwrap(), [0]);
+        assert_eq!(m.untold_rules().unwrap().len(), 1);
     }
 }

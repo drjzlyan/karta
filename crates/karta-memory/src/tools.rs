@@ -129,14 +129,14 @@ impl Tool for Remember {
             }
         }
         // What was read may have put this into the agent's head.
-        let asked = rule && ctx.outside().is_some();
-        if asked {
+        if rule && ctx.outside().is_some() {
             let whose = if shared { "all agents" } else { "this agent" };
             let question = format!(
                 "make this a rule for {whose}, for every message:\n\n{fact}\n\nYou said: “{}”",
                 from.quote
             );
-            ctx.authorize("remember", question, Risk::High).await?;
+            // It may be forgotten one day, so the log doesn't get the text.
+            ctx.authorize_private("remember", question, "make a rule", Risk::High).await?;
         }
         let agent = ctx.agent.clone();
         let new =
@@ -159,7 +159,7 @@ impl Tool for Remember {
         }
         if rule {
             out.push_str(" as a rule");
-            if saved.ruled && !asked {
+            if saved.ruled {
                 self.0.db().tell(id, Some(if saved.new { Tell::New } else { Tell::Known }))?;
                 let now = self.0.db().fact(&ctx.agent, id)?.context("the rule is gone")?;
                 let origin = ctx.origin.as_ref().context("no chat")?;

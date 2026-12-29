@@ -124,6 +124,10 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             [member("vega", "lead", true, json!(["scout"])), member("scout", "research", false, json!([]))]
         };
         call("propose_team", json!({"team_name": "shop", "members": members}))
+    } else if req["tools"][0]["function"]["name"] == "save_facts" {
+        let rule = json!({"text": "Never use emojis", "quote": "never use emojis", "lasting": "always", "for_all_agents": true});
+        let heard = text.contains("never use emojis");
+        call("save_facts", json!({"rules": if heard { json!([rule]) } else { json!([]) }, "facts": []}))
     } else if req["tools"][0]["function"]["name"] == "get_weather" {
         call("get_weather", json!({"city": "Pune"}))
     } else if last["role"] == "tool" {
@@ -483,6 +487,32 @@ async fn a_day_in_the_life() {
             && audit.contains("rm -rf build")
     );
     assert!(std::fs::read_to_string(e.home().join("state/turns.jsonl")).unwrap().lines().count() > 5);
+}
+
+#[tokio::test]
+async fn a_rule_from_the_night_reaches_the_owner() {
+    let e = Env::new().await;
+    let code = e.cli(&["pair"], "").await;
+    let karta = e.start();
+    e.say(OWNER, &format!("/start {}", code.split_whitespace().nth(2).unwrap()));
+    e.expect("Paired").await;
+    e.say(OWNER, "thanks, but never use emojis");
+    e.expect("echo: thanks").await;
+    stop(karta).await;
+    assert!(e.cli(&["sleep"], "").await.contains("new rules"));
+
+    let karta = e.start();
+    let (_, text, kb) = e.expect("New rule").await;
+    assert!(text.contains("Never use emojis") && text.contains("You said: “never use emojis”"), "{text}");
+    stop(karta).await;
+    // Told once, and the button still works after a restart.
+    let karta = e.start();
+    e.say(OWNER, "good morning");
+    e.expect("echo: good morning").await;
+    assert!(!e.w.lock().unwrap().sent.iter().any(|(_, t, _)| t.contains("New rule")));
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    e.expect("No longer a rule: Never use emojis").await;
+    stop(karta).await;
 }
 
 #[tokio::test]

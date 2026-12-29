@@ -1,6 +1,8 @@
 //! The owner's rules: instructions for everything the agents do, in front of
 //! them with every message. Only the owner makes one, in their own words.
 
+use std::sync::atomic::Ordering;
+
 use karta_core::{Button, Notice};
 
 use crate::store::{Fact, Provenance, Source, Tell};
@@ -151,6 +153,10 @@ impl Memory {
     /// Notes about rules that haven't reached the owner, each with the rules it
     /// is about. Once it has, [`Memory::told`].
     pub fn untold_rules(&self) -> anyhow::Result<Vec<(Notice, Vec<i64>)>> {
+        // They may turn out to be ones the owner knows.
+        if self.asleep.load(Ordering::SeqCst) > 0 {
+            return Ok(vec![]);
+        }
         let (old, new): (Vec<_>, Vec<_>) =
             self.db().untold()?.into_iter().partition(|(_, how)| *how == Tell::Found);
         let old: Vec<Fact> = old.into_iter().map(|(f, _)| f).collect();

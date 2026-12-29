@@ -1086,6 +1086,12 @@ impl Store {
 
     /// Both say the same; `new` stays.
     pub fn merge(&self, old: i64, new: i64) -> anyhow::Result<()> {
+        // The owner has heard about this rule, in other words.
+        self.db.execute(
+            "UPDATE facts SET tell = 0 WHERE id = ?1 AND EXISTS (SELECT 1 FROM facts o
+             WHERE o.id = ?2 AND o.rule = 1 AND o.tell = 0 AND o.agent = facts.agent)",
+            [new, old],
+        )?;
         self.db.execute("UPDATE facts SET status='merged', replaced_by=? WHERE id=?", params![new, old])?;
         Ok(())
     }

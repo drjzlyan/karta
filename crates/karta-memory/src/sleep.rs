@@ -2,6 +2,7 @@
 //! merge duplicates and settle contradictions.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::Context;
 use karta_core::llm::{ChatRequest, Message, ToolSpec};
@@ -134,6 +135,22 @@ impl Instruction {
     }
 }
 
+/// Counts while the night's work runs, however it ends.
+struct Asleep<'a>(&'a AtomicU32);
+
+impl<'a> Asleep<'a> {
+    fn new(n: &'a AtomicU32) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(n)
+    }
+}
+
+impl Drop for Asleep<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Can `a` stand for `b` too, if both say the same?
 fn covers(a: &Fact, b: &Fact) -> bool {
     (a.agent.is_empty() || a.agent == b.agent)
@@ -227,6 +244,7 @@ impl Memory {
 
     /// Consolidate one agent's new conversations.
     pub async fn sleep(&self, agent: &str) -> anyhow::Result<SleepReport> {
+        let _asleep = Asleep::new(&self.asleep);
         let mut report = SleepReport::default();
         self.fill_in().await;
         self.find_rules(&mut report).await?;
