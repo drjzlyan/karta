@@ -44,9 +44,33 @@ ALTER TABLE episodes ADD COLUMN outside TEXT;
 ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown';
 ALTER TABLE facts ADD COLUMN origin TEXT NOT NULL DEFAULT '';
 ALTER TABLE facts ADD COLUMN quote TEXT NOT NULL DEFAULT '';
+", "
+-- an instruction of the owner for everything the agents do; -1: they said it isn't one
+ALTER TABLE facts ADD COLUMN rule INTEGER NOT NULL DEFAULT 0;
+-- when it was said, if that isn't when it was saved
+ALTER TABLE facts ADD COLUMN said INTEGER;
+-- since when a newer one holds; NULL = still true, or replaced before Karta kept track
+ALTER TABLE facts ADD COLUMN ended INTEGER;
+-- it holds until then by itself
+ALTER TABLE facts ADD COLUMN until INTEGER;
+-- a rule the owner still has to hear about: see `Tell`
+ALTER TABLE facts ADD COLUMN tell INTEGER NOT NULL DEFAULT 0;
+-- a fact that may have changed this rule
+ALTER TABLE facts ADD COLUMN doubt INTEGER;
+-- what replaced this one was a rule; undoing that brings it back
+ALTER TABLE facts ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0;
+-- the message with the quote
+CREATE TABLE sources(fact INTEGER NOT NULL, episode INTEGER NOT NULL, PRIMARY KEY(fact, episode));
+CREATE INDEX sources_episode ON sources(episode);
+-- facts still to be compared; old = 0: with whatever is similar
+CREATE TABLE compare(new INTEGER NOT NULL, old INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, tried INTEGER, PRIMARY KEY(new, old));
+-- nothing fades any more
+INSERT INTO compare(new, old) SELECT id, 0 FROM facts WHERE status='faded';
+UPDATE facts SET status='active', strength=max(strength, 1) WHERE status='faded';
+-- some of them are rules
+INSERT OR REPLACE INTO state SELECT 'find_rules', '1' WHERE EXISTS(SELECT 1 FROM facts);
 "];
 
-const DAY: f64 = 86_400.0;
 /// A chat is loaded again with messages of this many seconds, at most.
 pub(crate) const LOADED: i64 = 7 * 86_400;
 /// So many of the last messages are surely in front of the agent.
@@ -104,6 +128,14 @@ pub struct Fact {
     pub created: i64,
     pub last_used: i64,
     pub from: Provenance,
+    /// An instruction for everything the agents do.
+    pub rule: bool,
+    /// When the owner said it, or it was learned.
+    pub said: i64,
+    /// Since when a newer one holds.
+    pub ended: Option<i64>,
+    /// It holds until then by itself.
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -116,6 +148,12 @@ pub struct NewFact {
     pub entities: Vec<String>,
     pub embedding: Option<Vec<f32>>,
     pub from: Provenance,
+    pub rule: bool,
+    /// `None` = now.
+    pub said: Option<i64>,
+    pub until: Option<i64>,
+    /// The message with the quote.
+    pub heard_in: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +167,62 @@ pub struct Episode {
     pub typed: Option<String>,
     /// `Some("")` = no outside text, `None` = not known.
     pub outside: Option<String>,
+}
+
+/// How a rule came about, for the note to the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tell {
+    New = 1,
+    /// It was a fact until they said it as a rule.
+    Known = 2,
+    /// Found among the facts after an upgrade.
+    Found = 3,
+}
+
+/// A fact that holds, unless the search was for history.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub fact: Fact,
+    /// The older version that led to it, if it doesn't match by itself.
+    pub was: Option<Fact>,
+}
+
+struct Row {
+    fact: Fact,
+    /// Not replaced; but it may have ended by itself.
+    active: bool,
+    holds: bool,
+    merged: bool,
+    by: Option<i64>,
+    embedding: Option<Vec<f32>>,
+}
+
+/// The last version of a fact that is in `all`. `None` if it isn't known
+/// whether that one ever was wrong.
+fn newest(all: &HashMap<i64, Row>, mut id: i64) -> Option<i64> {
+    let mut seen = HashSet::new();
+    loop {
+        let r = all.get(&id)?;
+        match r.by.filter(|by| !r.active && all.contains_key(by) && seen.insert(id)) {
+            Some(by) => id = by,
+            None => return (r.active || r.fact.ended.is_some()).then_some(id),
+        }
+    }
+}
+
+/// The older versions, the last one first, by what holds now.
+fn older(rows: Vec<Row>) -> HashMap<i64, Vec<Fact>> {
+    let all: HashMap<i64, Row> = rows.into_iter().map(|r| (r.fact.id, r)).collect();
+    let mut found: HashMap<i64, Vec<Fact>> = HashMap::new();
+    for r in all.values().filter(|r| !r.active && !r.merged) {
+        if let Some(now) = newest(&all, r.fact.id).filter(|now| *now != r.fact.id) {
+            found.entry(now).or_default().push(r.fact.clone());
+        }
+    }
+    for old in found.values_mut() {
+        old.sort_by_key(|f| std::cmp::Reverse((f.ended, f.said, f.id)));
+    }
+    found
 }
 
 pub struct Store {
@@ -189,12 +283,16 @@ pub(crate) fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
             origin: r.get(9)?,
             quote: r.get(10)?,
         },
+        rule: r.get::<_, i64>(11)? == 1,
+        said: r.get(12)?,
+        ended: r.get(13)?,
+        until: r.get(14)?,
     })
 }
 
-pub(crate) const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote";
+pub(crate) const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote, f.rule, COALESCE(f.said, f.created), f.ended, f.until";
 /// The first column after [`FACT_COLS`].
-pub(crate) const NEXT_COL: usize = 11;
+pub(crate) const NEXT_COL: usize = 15;
 
 pub(crate) const EPISODE_COLS: &str =
     "e.id, e.ts, e.conversation, e.role, e.text, e.typed, e.outside, e.agent";
@@ -273,6 +371,11 @@ pub(crate) fn forget_links(db: &Connection, id: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
     db.execute("DELETE FROM entities WHERE fact=?", [id])?;
     db.execute("UPDATE facts SET replaced_by=NULL WHERE replaced_by=?", [id])?;
+    // A copy may be older than these.
+    if db.table_exists(None, "sources")? {
+        db.execute("DELETE FROM sources WHERE fact=?", [id])?;
+        db.execute("DELETE FROM compare WHERE new=?1 OR old=?1", [id])?;
+    }
     Ok(())
 }
 
@@ -363,14 +466,19 @@ impl Store {
         Ok(found.map(|from| from.unwrap_or_else(|| "earlier messages".into())))
     }
 
-    /// Did the owner type this in one of their last messages in a conversation?
-    pub fn owner_said(&self, agent: &str, conv: &str, quote: &str) -> anyhow::Result<bool> {
+    /// The message in which the owner typed this, if it is one of their last
+    /// in a conversation, and its length.
+    pub fn owner_said(&self, agent: &str, conv: &str, quote: &str) -> anyhow::Result<Option<(i64, usize)>> {
         let mut st = self.db.prepare_cached(
-            "SELECT typed FROM episodes WHERE agent=? AND conversation=? AND typed IS NOT NULL
+            "SELECT id, typed FROM episodes WHERE agent=? AND conversation=? AND typed IS NOT NULL
              ORDER BY id DESC LIMIT 500",
         )?;
-        let typed: Vec<String> = st.query_map([agent, conv], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        Ok(find_quote(quote, typed.iter().map(String::as_str)))
+        let typed: Vec<(i64, String)> =
+            st.query_map([agent, conv], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        Ok(typed
+            .into_iter()
+            .find(|(_, t)| find_quote(quote, [t.as_str()]))
+            .map(|(id, t)| (id, t.chars().count())))
     }
 
     pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<()> {
@@ -428,8 +536,8 @@ impl Store {
         let t = self.now();
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote)
-             VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote, rule, said, until)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 f.agent,
                 f.text,
@@ -439,11 +547,17 @@ impl Store {
                 f.embedding.as_deref().map(to_blob),
                 f.from.source.name(),
                 f.from.origin,
-                f.from.quote
+                f.from.quote,
+                f.rule,
+                f.said.unwrap_or(t),
+                f.until
             ],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO facts_fts(rowid, text) VALUES(?, ?)", params![id, f.text])?;
+        if let Some(episode) = f.heard_in {
+            tx.execute("INSERT OR IGNORE INTO sources VALUES(?, ?)", [id, episode])?;
+        }
         for e in &f.entities {
             let e = e.trim().to_lowercase();
             if !e.is_empty() {
@@ -454,23 +568,47 @@ impl Store {
         Ok(id)
     }
 
-    /// Active facts this agent may see (its own and the team's), with vectors.
-    fn visible(&self, agent: &str) -> anyhow::Result<Vec<(Fact, Option<Vec<f32>>)>> {
+    /// Every fact this agent may see (its own and the team's), older versions too.
+    fn all(&self, agent: &str) -> anyhow::Result<Vec<Row>> {
+        self.rows(Some(agent))
+    }
+
+    /// Of all agents, without one.
+    fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
+        let now = self.now();
         let mut st = self.db.prepare_cached(&format!(
-            "SELECT {FACT_COLS}, f.embedding FROM facts f WHERE f.status='active' AND f.agent IN ('', ?)"
+            "SELECT {FACT_COLS}, f.embedding, f.status, f.replaced_by FROM facts f
+             WHERE f.status IN ('active', 'replaced', 'merged') AND (?1 IS NULL OR f.agent IN ('', ?1))"
         ))?;
         let rows = st.query_map([agent], |r| {
-            Ok((row_to_fact(r)?, r.get::<_, Option<Vec<u8>>>(NEXT_COL)?.map(|b| from_blob(&b))))
+            let fact = row_to_fact(r)?;
+            let status: String = r.get(NEXT_COL + 1)?;
+            Ok(Row {
+                holds: status == "active" && fact.until.is_none_or(|end| end > now),
+                active: status == "active",
+                merged: status == "merged",
+                by: r.get(NEXT_COL + 2)?,
+                embedding: r.get::<_, Option<Vec<u8>>>(NEXT_COL)?.map(|b| from_blob(&b)),
+                fact,
+            })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// What holds now, with vectors.
+    fn visible(&self, agent: &str) -> anyhow::Result<Vec<(Fact, Option<Vec<f32>>)>> {
+        Ok(self.all(agent)?.into_iter().filter(|r| r.holds).map(|r| (r.fact, r.embedding)).collect())
+    }
+
+    /// What holds now.
     pub fn facts(&self, agent: &str) -> anyhow::Result<Vec<Fact>> {
         Ok(self.visible(agent)?.into_iter().map(|(f, _)| f).collect())
     }
 
     /// Hybrid recall. Keyword, vector and entity-graph hits are combined by
-    /// rank, then weighted by importance, strength (use) and age.
+    /// rank, then weighted by importance. An older version counts for the one
+    /// that holds now. With `history`, also what no longer holds and has no
+    /// newer version.
     pub fn recall(
         &self,
         agent: &str,
@@ -478,15 +616,29 @@ impl Store {
         // With the lowest score that counts.
         vector: Option<(&[f32], f32)>,
         limit: usize,
-    ) -> anyhow::Result<Vec<Fact>> {
-        let all = self.visible(agent)?;
+        history: bool,
+    ) -> anyhow::Result<Vec<Found>> {
+        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
         if all.is_empty() {
             return Ok(vec![]);
         }
         let mut score: HashMap<i64, f64> = HashMap::new();
+        // Those that match themselves, and the older version that led to a fact.
+        let mut hit: HashSet<i64> = HashSet::new();
+        let mut through: HashMap<i64, i64> = HashMap::new();
         let mut add = |ids: &[i64], weight: f64| {
-            for (rank, id) in ids.iter().enumerate() {
-                *score.entry(*id).or_default() += weight / (10.0 + rank as f64);
+            let mut seen = HashSet::new();
+            let now = ids.iter().filter_map(|id| newest(&all, *id)).filter(|id| seen.insert(*id));
+            for (rank, id) in now.enumerate() {
+                *score.entry(id).or_default() += weight / (10.0 + rank as f64);
+            }
+        };
+        let mut matches = |ids: &[i64]| {
+            hit.extend(ids);
+            for id in ids.iter().filter(|id| all.get(id).is_some_and(|r| !r.active && !r.merged)) {
+                if let Some(now) = newest(&all, *id).filter(|now| now != id) {
+                    through.entry(now).or_insert(*id);
+                }
             }
         };
 
@@ -494,21 +646,24 @@ impl Store {
         if let Some(q) = fts_query(query) {
             let mut st = self.db.prepare_cached(
                 "SELECT x.rowid FROM facts_fts x JOIN facts f ON f.id = x.rowid
-                 WHERE facts_fts MATCH ?1 AND f.status='active' AND f.agent IN ('', ?2) ORDER BY rank LIMIT 30",
+                 WHERE facts_fts MATCH ?1 AND f.agent IN ('', ?2)
+                 ORDER BY rank, COALESCE(f.said, f.created) DESC LIMIT 60",
             )?;
             let ids: Vec<i64> = st.query_map(params![q, agent], |r| r.get(0))?.collect::<Result<_, _>>()?;
             add(&ids, 1.0);
+            matches(&ids);
             direct.extend(ids.iter().take(5));
         }
         if let Some((v, found)) = vector {
-            let mut near: Vec<(i64, f32)> = all
-                .iter()
-                .filter_map(|(f, e)| Some((f.id, cosine(v, e.as_ref()?))))
+            let mut near: Vec<(&Fact, f32)> = all
+                .values()
+                .filter_map(|r| Some((&r.fact, cosine(v, r.embedding.as_ref()?))))
                 .filter(|(_, c)| *c > found)
                 .collect();
-            near.sort_by(|a, b| b.1.total_cmp(&a.1));
-            let ids: Vec<i64> = near.iter().take(30).map(|(id, _)| *id).collect();
+            near.sort_by(|a, b| b.1.total_cmp(&a.1).then((b.0.said, b.0.id).cmp(&(a.0.said, a.0.id))));
+            let ids: Vec<i64> = near.iter().take(60).map(|(f, _)| f.id).collect();
             add(&ids, 1.2);
+            matches(&ids);
             direct.extend(ids.iter().take(5));
         }
         // Graph: entities named in the question or attached to the best hits
@@ -532,19 +687,95 @@ impl Store {
         ids.sort_by_key(|(id, n)| (std::cmp::Reverse(*n), std::cmp::Reverse(*id)));
         add(&ids.iter().take(20).map(|(id, _)| *id).collect::<Vec<_>>(), 0.4);
 
-        let t = self.now();
-        let mut hits: Vec<(f64, Fact)> = all
-            .into_iter()
-            .filter_map(|(f, _)| {
-                let s = score.get(&f.id)?;
-                let age_days = (t - f.last_used).max(0) as f64 / DAY;
-                let recency = 0.5 + 0.5 * (-age_days / 60.0).exp();
-                let weight = recency * (0.7 + 0.1 * f.importance) * (0.8 + 0.2 * f.strength.min(3.0));
-                Some((s * weight, f))
-            })
+        let mut hits: Vec<(f64, &Row)> = score
+            .iter()
+            .filter_map(|(id, s)| Some((s, all.get(id)?)))
+            .filter(|(_, r)| r.holds || history)
+            .map(|(s, r)| (s * (0.7 + 0.1 * r.fact.importance), r))
             .collect();
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        Ok(hits.into_iter().take(limit).map(|(_, f)| f).collect())
+        hits.sort_by(|(a, x), (b, y)| {
+            b.total_cmp(a).then((y.fact.said, y.fact.id).cmp(&(x.fact.said, x.fact.id)))
+        });
+        let was = |id: &i64| {
+            let old = through.get(id).filter(|_| !hit.contains(id))?;
+            Some(all.get(old)?.fact.clone())
+        };
+        Ok(hits
+            .into_iter()
+            .take(limit)
+            .map(|(_, r)| Found { was: was(&r.fact.id), fact: r.fact.clone() })
+            .collect())
+    }
+
+    /// The older versions of every fact that this agent may see, the last one
+    /// first, by the current one. Of all agents, without one.
+    pub fn history(&self, agent: Option<&str>) -> anyhow::Result<HashMap<i64, Vec<Fact>>> {
+        Ok(older(self.rows(agent)?))
+    }
+
+    /// What holds now instead of a fact that came from this message, or that an
+    /// agent repeated in it: the newer version.
+    pub fn changed_since(&self, m: &Episode) -> anyhow::Result<Option<Fact>> {
+        // The answer to a message repeats it.
+        let asked = match m.role.as_str() {
+            "assistant" => self
+                .db
+                .prepare_cached(&format!(
+                    "SELECT {EPISODE_COLS} FROM episodes e WHERE agent=? AND conversation=? AND id<? ORDER BY id DESC LIMIT 1"
+                ))?
+                .query_row(params![m.agent, m.conversation, m.id], episode)
+                .optional()?,
+            _ => None,
+        };
+        let said = asked.as_ref().unwrap_or(m);
+        let Some(typed) = said.typed.as_deref() else { return Ok(None) };
+        let mut st = self.db.prepare_cached("SELECT fact FROM sources WHERE episode=?")?;
+        let linked: HashSet<i64> = st.query_map([said.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let all: HashMap<i64, Row> = self.all(&m.agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        // A quote could also be in a message from after the change.
+        let from_here = |r: &&Row| {
+            let quoted = || r.fact.from.quote.len() >= 10 && find_quote(&r.fact.from.quote, [typed]);
+            linked.contains(&r.fact.id) || quoted()
+        };
+        // It, or what it was merged into, was replaced since.
+        let changed = |r: &&Row| {
+            let (mut r, mut left) = (*r, 100);
+            loop {
+                if r.fact.ended.is_some_and(|end| end >= said.ts) {
+                    return true;
+                }
+                match r.by.filter(|_| !r.active && left > 0).and_then(|by| all.get(&by)) {
+                    Some(next) => (r, left) = (next, left - 1),
+                    None => return false,
+                }
+            }
+        };
+        let old = all.values().filter(from_here).filter(changed);
+        let now = old.filter_map(|r| all.get(&newest(&all, r.fact.id)?));
+        Ok(now.filter(|r| r.holds).map(|r| r.fact.clone()).max_by_key(|f| (f.said, f.id)))
+    }
+
+    /// What holds now about people and things that `text` names, the last one
+    /// first. Names that many facts have say nothing.
+    pub fn about(&self, agent: &str, text: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT e.fact, e.name FROM entities e WHERE length(e.name) > 3 AND instr(?1, e.name) > 0
+             AND (SELECT count(*) FROM entities o WHERE o.name = e.name) <= 8",
+        )?;
+        let lower = text.to_lowercase();
+        let named = st.query_map([&lower], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let named: Vec<(i64, String)> = named.collect::<Result<_, _>>()?;
+        let plain_text = format!(" {} ", plain(text));
+        let ids: HashSet<i64> = named
+            .into_iter()
+            .filter(|(_, name)| plain_text.contains(&format!(" {} ", plain(name))))
+            .map(|(id, _)| id)
+            .collect();
+        let mut facts = self.facts(agent)?;
+        facts.retain(|f| ids.contains(&f.id));
+        facts.sort_by_key(|f| std::cmp::Reverse((f.said, f.id)));
+        facts.truncate(limit);
+        Ok(facts)
     }
 
     /// Facts closest in meaning, for merging and contradiction checks.
@@ -568,12 +799,296 @@ impl Store {
         Ok(v)
     }
 
-    /// A fact proved useful or was seen again.
-    pub fn strengthen(&self, id: i64, by: f64) -> anyhow::Result<()> {
-        self.db.execute(
-            "UPDATE facts SET uses = uses + 1, last_used = ?, strength = MIN(strength + ?, 5) WHERE id = ?",
-            params![self.now(), by, id],
+    /// Facts that a new one may repeat or replace: close in meaning, with the
+    /// same names, or with the same words.
+    fn candidates(&self, agent: &str, id: i64, related: f32) -> anyhow::Result<Vec<i64>> {
+        const EACH: usize = 3;
+        const MAX: usize = 6;
+        let all = self.visible(agent)?;
+        let Some((new, vector)) = all.iter().find(|(f, _)| f.id == id) else { return Ok(vec![]) };
+        let near = match vector {
+            Some(v) => self.similar(agent, v, related, EACH + 1)?.into_iter().map(|(f, _)| f.id).collect(),
+            None => vec![],
+        };
+        // A name that few facts have says more.
+        let mut st = self.db.prepare_cached(
+            "SELECT o.fact FROM entities n JOIN entities o ON o.name = n.name WHERE n.fact = ?1 AND o.fact != ?1
+             GROUP BY o.fact ORDER BY sum(1.0 / (SELECT count(*) FROM entities c WHERE c.name = n.name)) DESC, o.fact DESC LIMIT 50",
         )?;
+        let named = st.query_map([id], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        let mut worded = vec![];
+        if let Some(q) = fts_query(&new.text) {
+            let mut st = self.db.prepare_cached(
+                "SELECT rowid FROM facts_fts WHERE facts_fts MATCH ? ORDER BY rank LIMIT 50",
+            )?;
+            worded = st.query_map([q], |r| r.get(0))?.collect::<Result<Vec<i64>, _>>()?;
+        }
+        let holds: HashSet<i64> = all.iter().map(|(f, _)| f.id).filter(|f| *f != id).collect();
+        let mut lists = [near, named, worded].map(|l| l.into_iter().filter(|f| holds.contains(f)).take(EACH));
+        let mut found = vec![];
+        for _ in 0..EACH {
+            for l in &mut lists {
+                if let Some(f) = l.next()
+                    && !found.contains(&f)
+                {
+                    found.push(f);
+                }
+            }
+        }
+        found.truncate(MAX);
+        Ok(found)
+    }
+
+    /// Note that a fact has to be compared with similar ones. They are asked
+    /// about at night, or the agent that saved it says what it replaces.
+    pub fn compare_later(&mut self, agent: &str, id: i64, related: f32) -> anyhow::Result<()> {
+        let found = self.candidates(agent, id, related)?;
+        let tx = self.db.transaction()?;
+        for old in found {
+            tx.execute("INSERT OR IGNORE INTO compare(new, old) VALUES(?, ?)", [id, old])?;
+        }
+        tx.execute("DELETE FROM compare WHERE new = ? AND old = 0", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Facts that came back with the upgrade, and weren't compared since.
+    pub fn never_compared(&self) -> anyhow::Result<Vec<i64>> {
+        let mut st = self.db.prepare_cached("SELECT new FROM compare WHERE old = 0")?;
+        Ok(st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// The facts this one is still to be compared with.
+    pub fn uncompared(&self, agent: &str, id: i64) -> anyhow::Result<Vec<Fact>> {
+        let pairs = self.pairs(agent)?.into_iter();
+        Ok(pairs
+            .filter_map(|(a, b)| match (a.id == id, b.id == id) {
+                (true, _) => Some(b),
+                (_, true) => Some(a),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Pairs still to be compared, the older fact first, the latest pairs first.
+    /// One of them may have a newer version by now: then that one counts.
+    pub fn pairs(&self, agent: &str) -> anyhow::Result<Vec<(Fact, Fact)>> {
+        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        let mut st =
+            self.db.prepare_cached("SELECT new, old FROM compare WHERE old != 0 ORDER BY new DESC, rowid")?;
+        let open: Vec<(i64, i64)> =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        let mut found: Vec<(Fact, Fact)> = vec![];
+        for (new, old) in open {
+            // Another agent's, or gone.
+            if !all.contains_key(&new) || !all.contains_key(&old) {
+                continue;
+            }
+            let now = |id| newest(&all, id).and_then(|id| all.get(&id)).filter(|r| r.holds).map(|r| &r.fact);
+            let pair = now(new).zip(now(old)).filter(|(a, b)| a.id != b.id);
+            let pair = pair.map(|(a, b)| if (a.said, a.id) < (b.said, b.id) { (a, b) } else { (b, a) });
+            let known = |a: &Fact, b: &Fact| found.iter().any(|(x, y)| (x.id, y.id) == (a.id, b.id));
+            match pair {
+                Some((a, b)) if [(new, old), (old, new)].contains(&(a.id, b.id)) => {
+                    if !known(a, b) {
+                        found.push((a.clone(), b.clone()));
+                    }
+                }
+                other => {
+                    self.db.execute("DELETE FROM compare WHERE new=? AND old=?", [new, old])?;
+                    if let Some((a, b)) = other {
+                        self.db
+                            .execute("INSERT OR IGNORE INTO compare(new, old) VALUES(?, ?)", [b.id, a.id])?;
+                        if !known(a, b) {
+                            found.push((a.clone(), b.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn compared(&self, a: i64, b: i64) -> anyhow::Result<()> {
+        self.db.execute("DELETE FROM compare WHERE (new=?1 AND old=?2) OR (new=?2 AND old=?1)", [a, b])?;
+        Ok(())
+    }
+
+    /// The model said nothing about this pair. It is asked on three days, by
+    /// however many agents.
+    pub fn no_answer(&self, a: i64, b: i64) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE compare SET tries = tries + 1, tried = ?3
+             WHERE ((new=?1 AND old=?2) OR (new=?2 AND old=?1)) AND tried IS NOT ?3",
+            [a, b, self.now() / 86_400],
+        )?;
+        self.db.execute("DELETE FROM compare WHERE tries >= 3", [])?;
+        Ok(())
+    }
+
+    pub fn tell(&self, id: i64, how: Option<Tell>) -> anyhow::Result<()> {
+        self.db
+            .execute("UPDATE facts SET tell = ? WHERE id = ?", params![how.map_or(0, |h| h as i64), id])?;
+        Ok(())
+    }
+
+    /// Rules of all agents that the owner hasn't heard about.
+    pub fn untold(&self) -> anyhow::Result<Vec<(Fact, Tell)>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {FACT_COLS}, f.tell FROM facts f WHERE f.tell > 0 AND f.rule = 1 AND f.status = 'active' ORDER BY f.id"
+        ))?;
+        let rows = st.query_map([], |r| {
+            let how = match r.get(NEXT_COL)? {
+                1i64 => Tell::New,
+                2 => Tell::Known,
+                _ => Tell::Found,
+            };
+            Ok((row_to_fact(r)?, how))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The owner's rules for this agent.
+    pub fn rules(&self, agent: &str) -> anyhow::Result<Vec<Fact>> {
+        Ok(self.facts(agent)?.into_iter().filter(|f| f.rule).collect())
+    }
+
+    /// This fact may have changed a rule.
+    pub fn doubt(&self, rule: i64, fact: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET doubt = ? WHERE id = ?", [fact, rule])?;
+        Ok(())
+    }
+
+    /// By rule: what may have changed it since the owner last said it.
+    pub fn doubts(&self, agent: &str) -> anyhow::Result<HashMap<i64, Fact>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id, doubt FROM facts WHERE doubt IS NOT NULL AND rule = 1 AND status = 'active'",
+        )?;
+        let doubted =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(i64, i64)>, _>>()?;
+        if doubted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        let since = |(id, fact): (i64, i64)| {
+            let (rule, now) = (all.get(&id)?, all.get(&newest(&all, fact)?)?);
+            (now.holds && now.fact.said >= rule.fact.said).then(|| (id, now.fact.clone()))
+        };
+        Ok(doubted.into_iter().filter_map(since).collect())
+    }
+
+    /// What the owner said in their own words, of all agents, and isn't a rule.
+    pub fn maybe_rules(&self) -> anyhow::Result<Vec<Fact>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {FACT_COLS} FROM facts f WHERE f.status = 'active' AND f.rule = 0 AND f.source = 'owner' AND f.quote != ''
+             AND f.until IS NULL ORDER BY f.id"
+        ))?;
+        Ok(st.query_map([], row_to_fact)?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn make_rule(&self, id: i64) -> anyhow::Result<()> {
+        self.set_rule(id, true)
+    }
+
+    pub fn set_rule(&self, id: i64, rule: bool) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET rule = ? WHERE id = ?", params![if rule { 1 } else { -1 }, id])?;
+        Ok(())
+    }
+
+    /// The owner didn't mean it as a rule. What it replaced holds again, as does a fact that became part of it. If it
+    /// was `known` as a fact before, it goes on as one. Returns its text, or
+    /// `None` if there is no such rule any more.
+    pub fn undo_rule(&mut self, id: i64, created: i64, known: bool) -> anyhow::Result<Option<String>> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The night may have merged it with its own version of the same rule.
+        let now: Option<i64> = tx
+            .query_row(
+                "WITH RECURSIVE v(id) AS (SELECT id FROM facts WHERE id = ?1 AND created = ?2 UNION
+                   SELECT f.replaced_by FROM facts f JOIN v ON f.id = v.id WHERE f.status = 'merged')
+                 SELECT f.id FROM facts f JOIN v ON f.id = v.id WHERE f.status = 'active' AND f.rule = 1",
+                [id, created],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(now) = now else { return Ok(None) };
+        tx.execute(
+            "WITH RECURSIVE v(id) AS (SELECT ?1 UNION
+               SELECT f.id FROM facts f JOIN v ON f.replaced_by = v.id WHERE f.status = 'merged')
+             UPDATE facts SET status = 'active', ended = NULL, replaced_by = NULL, by_rule = 0
+             WHERE replaced_by IN (SELECT id FROM v) AND (status = 'replaced' AND by_rule = 1
+               OR status = 'merged' AND rule != 1
+                 AND (SELECT rule FROM facts r WHERE r.id = facts.replaced_by) = 1)",
+            [now],
+        )?;
+        // Else it stays as a hidden row, or the night would learn it again.
+        let status = if known { "active" } else { "undone" };
+        tx.execute("UPDATE facts SET rule = -1, tell = 0, status = ?2 WHERE id = ?1", params![now, status])?;
+        let text = tx.query_row("SELECT text FROM facts WHERE id = ?", [now], |r| r.get(0))?;
+        tx.commit()?;
+        Ok(Some(text))
+    }
+
+    /// Did the owner undo or delete this rule, which comes from this message?
+    /// Other facts in the message are fine.
+    pub fn undone(&self, episode: i64, f: &NewFact) -> anyhow::Result<bool> {
+        let mut st = self.db.prepare_cached(
+            "SELECT f.quote, f.text FROM facts f JOIN sources s ON s.fact = f.id
+             WHERE s.episode = ? AND (f.status = 'undone' OR f.rule = -1 AND f.status = 'active')",
+        )?;
+        let undone = st
+            .query_map([episode], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        let quote = plain(&f.from.quote);
+        Ok(undone.iter().any(|(q, text)| {
+            let q = plain(q);
+            let same = !q.is_empty() && !quote.is_empty() && (q.contains(&quote) || quote.contains(&q));
+            text.eq_ignore_ascii_case(&f.text) || f.rule && same
+        }))
+    }
+
+    /// The same fact, if a newer one has replaced it since `said`.
+    pub fn replaced_since(&self, agent: &str, text: &str, said: i64) -> anyhow::Result<Option<i64>> {
+        let sql = "SELECT id FROM facts WHERE status = 'replaced' AND ended > ? AND agent IN ('', ?)
+                   AND lower(text) = lower(?) ORDER BY id DESC LIMIT 1";
+        Ok(self.db.query_row(sql, params![said, agent, text], |r| r.get(0)).optional()?)
+    }
+
+    pub fn share(&self, id: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET agent = '' WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// Everything long the owner typed or pasted.
+    pub fn pasted(&self, longer_than: usize) -> anyhow::Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT typed FROM episodes WHERE length(typed) > ?")?;
+        Ok(st.query_map([longer_than as i64], |r| r.get(0))?.collect::<Result<_, _>>()?)
+    }
+
+    /// The message a fact comes from.
+    pub fn heard_in(&self, id: i64, episode: i64) -> anyhow::Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO sources VALUES(?, ?)", [id, episode])?;
+        Ok(())
+    }
+
+    pub fn ends(&self, id: i64, until: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET until = ? WHERE id = ?", [until, id])?;
+        Ok(())
+    }
+
+    /// A fact as it is now, if it holds.
+    pub fn fact(&self, agent: &str, id: i64) -> anyhow::Result<Option<Fact>> {
+        Ok(self.facts(agent)?.into_iter().find(|f| f.id == id))
+    }
+
+    /// A fact was looked up.
+    pub fn used(&self, id: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET uses = uses + 1, last_used = ? WHERE id = ?", [self.now(), id])?;
+        Ok(())
+    }
+
+    /// The owner said it again: it still holds.
+    pub fn said_again(&self, id: i64, at: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET said = max(COALESCE(said, created), ?) WHERE id = ?", [at, id])?;
         Ok(())
     }
 
@@ -585,14 +1100,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn replace(&self, old: i64, new: i64) -> anyhow::Result<()> {
-        self.db.execute("UPDATE facts SET status='replaced', replaced_by=? WHERE id=?", params![new, old])?;
+    /// `new` holds since `at`; `old` becomes history.
+    pub fn supersede(&self, old: i64, new: i64, at: i64) -> anyhow::Result<()> {
+        self.db.execute(
+            "UPDATE facts SET status='replaced', replaced_by=?1, ended=?2,
+             by_rule = COALESCE((SELECT rule = 1 FROM facts WHERE id=?1), 0) WHERE id=?3",
+            params![new, at, old],
+        )?;
         Ok(())
     }
 
-    pub fn source(&self, id: i64) -> anyhow::Result<Source> {
-        let s = self.db.query_row("SELECT source FROM facts WHERE id=?", [id], |r| r.get::<_, String>(0));
-        Ok(Source::parse(&s?))
+    /// Both say the same; `new` stays.
+    pub fn merge(&self, old: i64, new: i64) -> anyhow::Result<()> {
+        // The owner has heard about this rule, in other words.
+        self.db.execute(
+            "UPDATE facts SET tell = 0 WHERE id = ?1 AND EXISTS (SELECT 1 FROM facts o
+             WHERE o.id = ?2 AND o.rule = 1 AND o.tell = 0 AND o.agent = facts.agent)",
+            [new, old],
+        )?;
+        self.db.execute("UPDATE facts SET status='merged', replaced_by=? WHERE id=?", params![new, old])?;
+        Ok(())
     }
 
     /// The same fact from a better source. `share` it with the team too?
@@ -604,25 +1131,24 @@ impl Store {
         Ok(())
     }
 
-    /// Facts for the console, newest first: any agent, faded ones included.
-    pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<(Fact, bool)>> {
+    /// What holds now, for the console: of any agent, the rules first, then the
+    /// newest.
+    pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
         let mut st = self.db.prepare_cached(&format!(
-            "SELECT {FACT_COLS}, f.status FROM facts f WHERE f.status IN ('active', 'faded')
-             AND instr(lower(f.text), lower(?1)) > 0 ORDER BY f.id DESC LIMIT ?2"
+            "SELECT {FACT_COLS} FROM facts f WHERE f.status = 'active' AND (f.until IS NULL OR f.until > ?3)
+             AND instr(lower(f.text), lower(?1)) > 0 ORDER BY f.rule DESC, f.id DESC LIMIT ?2"
         ))?;
-        let rows = st.query_map(params![query, limit as i64], |r| {
-            Ok((row_to_fact(r)?, r.get::<_, String>(NEXT_COL)? == "active"))
-        })?;
+        let rows = st.query_map(params![query, limit as i64, self.now()], row_to_fact)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// The owner corrects or confirms a fact by hand. A faded one comes back.
+    /// The owner corrects or confirms a fact by hand.
     pub fn edit(&mut self, id: i64, text: &str, importance: f64, share: bool) -> anyhow::Result<bool> {
         let t = self.now();
         let tx = self.db.transaction()?;
         let n = tx.execute(
-            "UPDATE facts SET embedding = CASE WHEN text = ?2 THEN embedding END, text = ?2, importance = ?3,
-             strength = max(strength, 1), last_used = ?4, status = 'active',
+            "UPDATE facts SET embedding = CASE WHEN text = ?2 THEN embedding END, importance = ?3, last_used = ?4,
+             said = CASE WHEN text = ?2 THEN said ELSE ?4 END, until = CASE WHEN text = ?2 THEN until END, text = ?2,
              source = 'owner', origin = '', quote = '', agent = CASE WHEN ?5 THEN '' ELSE agent END WHERE id = ?1",
             params![id, text, importance.clamp(1.0, 5.0), t, share],
         )?;
@@ -637,6 +1163,13 @@ impl Store {
     /// Forget on request: the text is really deleted.
     pub fn delete(&mut self, agent: &str, id: i64) -> anyhow::Result<bool> {
         let tx = self.db.transaction()?;
+        // The night would learn a rule again from the message.
+        let rule = "UPDATE facts SET status='undone', rule=-1, tell=0 WHERE id=? AND agent IN ('', ?) AND rule=1 AND status='active'
+                    AND EXISTS (SELECT 1 FROM sources WHERE fact = facts.id)";
+        if tx.execute(rule, params![id, agent])? > 0 {
+            tx.commit()?;
+            return Ok(true);
+        }
         let n = tx.execute("DELETE FROM facts WHERE id=? AND agent IN ('', ?)", params![id, agent])?;
         if n > 0 {
             forget_links(&tx, id)?;
@@ -645,28 +1178,8 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Let unused facts fade; returns how many dropped out of recall.
-    pub fn fade(&self, days: f64) -> anyhow::Result<usize> {
-        let idle = self.now() - 7 * DAY as i64;
-        // Important facts fade more slowly; 4 and 5 never disappear.
-        for importance in 1..=5 {
-            let factor = 0.985f64.powf(days * f64::from(6 - importance) / 3.0);
-            self.db.execute(
-                "UPDATE facts SET strength = strength * ?1
-                 WHERE status='active' AND last_used < ?2 AND CAST(importance AS INTEGER) = ?3",
-                params![factor, idle, importance],
-            )?;
-        }
-        Ok(self.db.execute(
-            "UPDATE facts SET status='faded' WHERE status='active' AND strength < 0.15 AND importance < 4",
-            [],
-        )?)
-    }
-
     pub fn missing_embeddings(&self, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
-        let mut st = self.db.prepare_cached(
-            "SELECT id, text FROM facts WHERE embedding IS NULL AND status='active' LIMIT ?",
-        )?;
+        let mut st = self.db.prepare_cached("SELECT id, text FROM facts WHERE embedding IS NULL LIMIT ?")?;
         let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -692,6 +1205,11 @@ impl Store {
         Ok(self.db.query_row("SELECT value FROM state WHERE key=?", [key], |r| r.get(0)).optional()?)
     }
 
+    pub fn drop_state(&self, key: &str) -> anyhow::Result<()> {
+        self.db.execute("DELETE FROM state WHERE key=?", [key])?;
+        Ok(())
+    }
+
     pub fn set_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
         self.db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", [key, value])?;
         Ok(())
@@ -700,13 +1218,6 @@ impl Store {
     #[cfg(test)]
     pub fn forget_labels(&self) {
         self.db.execute("UPDATE episodes SET typed = NULL, outside = NULL", []).unwrap();
-    }
-
-    #[cfg(test)]
-    pub fn age(&self, id: i64, days: i64) {
-        self.db
-            .execute("UPDATE facts SET last_used = last_used - ? WHERE id=?", params![days * 86_400, id])
-            .unwrap();
     }
 }
 
@@ -740,8 +1251,12 @@ mod tests {
             importance: 3.0,
             entities: entities.iter().map(|s| s.to_string()).collect(),
             embedding: v,
-            from: Provenance::default(),
+            ..Default::default()
         }
+    }
+
+    fn found(s: &Store, query: &str, vector: Option<(&[f32], f32)>) -> Vec<Fact> {
+        s.recall("a", query, vector, 5, false).unwrap().into_iter().map(|f| f.fact).collect()
     }
 
     #[test]
@@ -754,32 +1269,36 @@ mod tests {
         s.add_fact(&fact("", "Kim likes green tea", &["kim"], Some(vec![-1.0, 0.0]))).unwrap();
         s.add_fact(&fact("other", "private shop note", &["shop"], None)).unwrap();
         // Words, plus the invoice fact through the shared entity.
-        let r = s.recall("a", "where is the shop hosted?", None, 5).unwrap();
+        let r = found(&s, "where is the shop hosted?", None);
         assert_eq!(r[0].text, "The shop runs on Hetzner");
         assert!(r.iter().any(|f| f.text.contains("invoices")));
         assert!(!r.iter().any(|f| f.text.contains("tea") || f.text.contains("private")));
         // Meaning only: no words in common.
-        let r = s.recall("a", "beverage", Some((&[-0.9, 0.1], 0.55)), 5).unwrap();
+        let r = found(&s, "beverage", Some((&[-0.9, 0.1], 0.55)));
         assert_eq!(r[0].text, "Kim likes green tea");
         // Punctuation and FTS operators in user text are harmless.
-        s.recall("a", "\"NOT (shop* AND ^ : -", None, 5).unwrap();
+        found(&s, "\"NOT (shop* AND ^ : -", None);
     }
 
     #[test]
-    fn use_strengthens_and_neglect_fades() {
+    fn nothing_fades() {
         let (_d, mut s) = store();
-        let trivia =
-            s.add_fact(&NewFact { importance: 1.0, ..fact("", "trivia about cats", &[], None) }).unwrap();
-        let vital =
-            s.add_fact(&NewFact { importance: 5.0, ..fact("", "allergic to nuts", &[], None) }).unwrap();
-        s.age(trivia, 200);
-        s.age(vital, 200);
-        assert_eq!(s.fade(200.0).unwrap(), 1);
-        assert_eq!(s.facts("a").unwrap()[0].id, vital);
-        s.strengthen(vital, 1.0).unwrap();
-        assert_eq!(s.facts("a").unwrap()[0].uses, 1);
-        assert!(s.delete("a", vital).unwrap());
-        assert!(s.recall("a", "nuts", None, 5).unwrap().is_empty());
+        let old = s.add_fact(&fact("", "The cat is called Pixel", &[], None)).unwrap();
+        s.clock = Clock::fixed(s.now() + 2 * 365 * 86_400);
+        let weather = s.add_fact(&fact("", "A cat came by", &[], None)).unwrap();
+        let ids = |s: &Store, q: &str| -> Vec<i64> {
+            s.recall("a", q, None, 5, false).unwrap().into_iter().map(|f| f.fact.id).collect()
+        };
+        // What fits better comes first, however old it is.
+        assert_eq!(ids(&s, "what is the cat called? Pixel?"), [old, weather]);
+        // Age only decides between equals.
+        let (_d, mut s) = store();
+        s.clock = Clock::fixed(1_000);
+        let said = |said, text| NewFact { said: Some(said), ..fact("", text, &["tea"], None) };
+        let first = s.add_fact(&said(100, "first about tea")).unwrap();
+        let last = s.add_fact(&said(900, "final about tea")).unwrap();
+        let middle = s.add_fact(&said(500, "second about tea")).unwrap();
+        assert_eq!(ids(&s, "tea"), [last, middle, first]);
     }
 
     #[test]
@@ -842,7 +1361,7 @@ INSERT INTO state VALUES('consolidated:a', '1');
         old.execute_batch(RC7).unwrap();
 
         let mut s = Store::open(&path).unwrap();
-        let f = s.recall("a", "tea", None, 5).unwrap();
+        let f = found(&s, "tea", None);
         assert_eq!((f[0].text.as_str(), f[0].from.source), ("Kim likes green tea", Source::Unknown));
         let e = s.search_episodes("a", "hello", 5, None).unwrap();
         assert_eq!((e[0].text.as_str(), &e[0].outside, &e[0].typed), ("hello there", &None, &None));
@@ -879,6 +1398,87 @@ INSERT INTO state VALUES('consolidated:a', '1');
         assert!(!copy.exists() && path.exists());
     }
 
+    /// What v0.1.0-rc.8 created, with a faded fact and one that was replaced.
+    fn rc8(path: &Path) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(RC7).unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO facts(agent, text, importance, strength, created, last_used, status, replaced_by, source, quote) VALUES
+             ('', 'The ferry leaves at nine', 2, 0.1, 50, 60, 'faded', NULL, 'owner', 'the ferry leaves at nine'),
+             ('a', 'Kim likes coffee', 3, 1, 1, 1, 'replaced', 1, 'unknown', '');
+             INSERT INTO facts_fts(rowid, text) VALUES(2, 'The ferry leaves at nine'), (3, 'Kim likes coffee');",
+        )
+        .unwrap();
+    }
+
+    fn count(s: &Store, sql: &str) -> i64 {
+        s.db.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_brings_faded_facts_back() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("memory.db");
+        rc8(&path);
+        let s = Store::open(&path).unwrap();
+        let facts = s.facts("a").unwrap();
+        let ferry = facts.iter().find(|f| f.id == 2).expect("it is back");
+        assert_eq!((ferry.said, ferry.ended, ferry.until, ferry.rule), (50, None, None, false));
+        // Nobody compared it with what was learned since.
+        assert_eq!(count(&s, "SELECT count(*) FROM compare WHERE new = 2 AND old = 0"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM compare"), 1);
+        // The rules among them are found in the first night.
+        assert_eq!(s.get_state("find_rules").unwrap().as_deref(), Some("1"));
+        assert_eq!(store().1.get_state("find_rules").unwrap(), None, "not in a new database");
+        assert!(d.path().join("memory.v1.db").exists());
+    }
+
+    #[test]
+    fn an_upgrade_keeps_everything_else() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("memory.db");
+        rc8(&path);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.facts("a").unwrap().len(), 2, "the replaced one stays replaced");
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM facts WHERE status='replaced' AND replaced_by=1 AND ended IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            s.facts("a").unwrap().iter().find(|f| f.id == 2).unwrap().from.quote,
+            "the ferry leaves at nine"
+        );
+        assert_eq!(count(&s, "SELECT count(*) FROM episodes"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM entities"), 1);
+    }
+
+    #[test]
+    fn a_fact_keeps_when_and_where_it_was_said() {
+        let (_d, mut s) = store();
+        s.clock = Clock::fixed(5_000);
+        let new = NewFact {
+            said: Some(1_000),
+            until: Some(9_000),
+            rule: true,
+            heard_in: Some(7),
+            ..fact("", "x", &[], None)
+        };
+        let id = s.add_fact(&new).unwrap();
+        let f = s.facts("a").unwrap().remove(0);
+        assert_eq!((f.said, f.created, f.until, f.rule), (1_000, 5_000, Some(9_000), true));
+        assert_eq!(count(&s, "SELECT episode FROM sources"), 7);
+        // Nothing points to it once it is deleted.
+        s.db.execute("INSERT INTO compare(new, old) VALUES(?1, 0), (99, ?1)", [id]).unwrap();
+        s.set_rule(id, false).unwrap();
+        s.delete("a", id).unwrap();
+        assert_eq!(count(&s, "SELECT (SELECT count(*) FROM sources) + (SELECT count(*) FROM compare)"), 0);
+    }
+
     #[test]
     fn the_owner_confirms_and_shares_by_hand() {
         let (_d, mut s) = store();
@@ -901,13 +1501,19 @@ INSERT INTO state VALUES('consolidated:a', '1');
     #[test]
     fn two_programs_can_upgrade_at_once() {
         // Several times, as it depends on who comes first.
-        for _ in 0..20 {
+        for i in 0..20 {
             let d = tempfile::tempdir().unwrap();
             let path = d.path().join("m.db");
-            Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
+            let facts = if i % 2 == 0 {
+                Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
+                1
+            } else {
+                rc8(&path);
+                2
+            };
             std::thread::scope(|t| {
                 for h in [0, 1].map(|_| t.spawn(|| Store::open(&path).map(|s| s.facts("a").unwrap().len()))) {
-                    assert_eq!(h.join().unwrap().unwrap(), 1);
+                    assert_eq!(h.join().unwrap().unwrap(), facts);
                 }
             });
         }

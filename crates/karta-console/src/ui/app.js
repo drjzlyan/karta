@@ -284,7 +284,7 @@ const pages = {
 
   async memory() {
     const [{ text }, { agents }] = await Promise.all([api('GET', '/profile'), api('GET', '/agents')]);
-    const about = h('textarea', { value: text }), box = h('div'), q = h('input', { type: 'search', placeholder: 'Search memories', 'aria-label': 'Search memories' });
+    const about = h('textarea', { value: text }), box = h('div'), rules = h('div'), room = h('p', { class: 'faint' }), q = h('input', { type: 'search', placeholder: 'Search memories', 'aria-label': 'Search memories' });
     const levels = [[1, 'Trivial'], [2, 'Minor'], [3, 'Normal'], [4, 'Important'], [5, 'Essential']];
     const level = (now) => h('select', { 'aria-label': 'Importance' }, levels.map(([v, t]) => option(v, t, Math.round(now))));
     const source = (f) => {
@@ -294,14 +294,16 @@ const pages = {
     };
     const load = async () => {
       const r = await api('GET', `/memory?q=${seg(q.value)}`);
-      box.replaceChildren(list(r.facts.map((f) => {
-        const el = h('div', { class: 'split' }), who = f.agent || 'Everyone', when = new Date(f.created * 1000).toLocaleDateString();
-        const read = () => el.replaceChildren(h('div', null, f.text, h('small', null, `${who}, ${when}, used ${f.uses} times${f.faded ? ', faded' : ''}`), source(f)), h('button', { type: 'button', class: 'plain', onclick: edit }, 'Edit'));
+      const day = (t) => new Date(t * 1000).toLocaleDateString();
+      const row = (f) => {
+        const el = h('div', { class: 'split' }), who = f.agent || 'Everyone', when = `${day(f.said)}${f.until ? ` until ${day(f.until)}` : ''}`;
+        const old = f.before.map((b) => h('small', null, `${b.until ? `Until ${day(b.until)}` : 'An earlier version'}: ${b.text}`));
+        const read = () => el.replaceChildren(h('div', null, f.text, h('small', null, `${who}, ${when}${f.rule ? '' : `, used ${f.uses} times`}`), source(f), old), h('button', { type: 'button', class: 'plain', onclick: edit }, 'Edit'));
         const edit = () => {
           const t = h('textarea', { class: 'short', value: f.text, 'aria-label': 'Memory' }), l = level(f.importance);
-          const save = (label, share, kind) => action(label, async () => { await api('PUT', `/memory/${f.id}`, { text: t.value, importance: Number(l.value), share }); dirty = false; await load(); }, { kind, ok: 'Memory saved' });
+          const save = (label, share, kind, rule) => action(label, async () => { await api('PUT', `/memory/${f.id}`, { text: t.value, importance: Number(l.value), share, rule }); dirty = false; await load(); }, { kind, ok: 'Memory saved' });
           el.replaceChildren(h('div', null, t, f.source === 'outside' && h('small', null, 'Saving confirms that this is true.'), h('div', { class: 'row' }, l,
-            save('Save', false, 'main'), f.agent && save('Save and share with everyone', true, 'plain'),
+            save('Save', false, 'main'), f.agent && save('Save and share with everyone', true, 'plain'), save(f.rule ? 'Make it an ordinary memory' : 'Make it a rule', false, 'plain', !f.rule),
             h('button', { type: 'button', class: 'risky', onclick: forget }, 'Forget'),
             h('button', { type: 'button', class: 'plain', onclick: read }, 'Cancel'))));
           t.focus();
@@ -336,19 +338,27 @@ const pages = {
         };
         read();
         return el;
-      }), q.value ? 'Nothing matches.' : 'Nothing remembered yet. Agents add to this as you talk to them.'), r.more ? h('p', { class: 'faint' }, 'Only the newest 300 are shown. Search to find older ones.') : '');
+      };
+      const [on, off] = [r.facts.filter((f) => f.rule), r.facts.filter((f) => !f.rule)];
+      rules.replaceChildren(list(on.map(row), q.value ? 'No rule matches.' : 'No rules yet. Tell an agent how you want something done from now on, or add one below.'));
+      const full = r.rules.used > r.rules.max;
+      room.className = full ? 'bad' : 'faint';
+      room.textContent = `${r.rules.used.toLocaleString()} of ${r.rules.max.toLocaleString()} characters used.${full ? ' Agents don’t see all of them with each message. Merge or remove some.' : ''}`;
+      box.replaceChildren(list(off.map(row), q.value ? 'Nothing matches.' : 'Nothing remembered yet. Agents add to this as you talk to them.'), r.more ? h('p', { class: 'faint' }, 'Only the newest 300 are shown. Search to find older ones.') : '');
     };
     let wait;
     q.addEventListener('input', (e) => { e.stopPropagation(); clearTimeout(wait); wait = setTimeout(() => load().catch((x) => toast(x.message, true)), 250); });
     await load();
-    const fact = h('textarea', { class: 'short' }), who = h('select', null, option('', 'Everyone', ''), agents.map((a) => option(a.file.name, a.file.name, ''))), imp = level(3);
+    const fact = h('textarea', { class: 'short' }), kind = h('select', null, option('', 'A memory', ''), option('rule', 'A rule for every message', '')), who = h('select', null, option('', 'Everyone', ''), agents.map((a) => option(a.file.name, a.file.name, ''))), imp = level(3);
     return [
       h('h1', null, 'Memory'),
       field('About you', about, 'USER.md. Every agent reads this with each message.'),
       action('Save changes', async () => { await api('PUT', '/profile', { text: about.value, was: text }); go('#/memory'); }, { kind: 'main', ok: 'Changes saved' }),
-      h('h2', null, 'What they remember'), h('div', { class: 'row' }, q), box,
-      h('h2', null, 'Add a memory'), field('What to remember', fact), field('For', who), field('Importance', imp),
-      action('Add memory', async () => { await api('POST', '/memory', { text: fact.value, agent: who.value, importance: Number(imp.value) }); go('#/memory'); }, { ok: 'Memory added' }),
+      h('div', { class: 'row' }, q),
+      h('h2', null, 'Your rules'), h('p', null, 'Agents see these with every message and follow them in everything they do.'), rules, room,
+      h('h2', null, 'What they remember'), box,
+      h('h2', null, 'Add a memory'), field('What to remember', fact), field('Save as', kind), field('For', who), field('Importance', imp),
+      action('Add memory', async () => { await api('POST', '/memory', { text: fact.value, agent: who.value, importance: Number(imp.value), rule: kind.value === 'rule' }); go('#/memory'); }, { ok: 'Memory added' }),
     ];
   },
 

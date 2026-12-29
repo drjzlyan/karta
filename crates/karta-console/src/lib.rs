@@ -637,12 +637,19 @@ struct Search {
 async fn facts(State(c): Shared, Query(s): Query<Search>) -> Reply {
     const MAX: usize = 300;
     let list = c.memory.browse(s.q.trim(), MAX)?;
+    let mut before = c.memory.history()?;
+    // Of the agent that has the most.
+    let used =
+        c.agents()?.iter().map(|a| c.memory.rules_length(&a.file.name)).collect::<Result<Vec<_>, _>>()?;
     Ok(Json(json!({
         "more": list.len() == MAX,
-        "facts": list.iter().map(|(f, active)| json!({
+        "rules": {"used": used.into_iter().max().unwrap_or(0), "max": karta_memory::MAX_LIST},
+        "facts": list.iter().map(|f| json!({
             "id": f.id, "agent": f.agent, "text": f.text, "importance": f.importance, "uses": f.uses,
-            "created": f.created, "faded": !active, "source": f.from.source.name(), "origin": f.from.origin,
-            "quote": f.from.quote,
+            "created": f.created, "source": f.from.source.name(), "origin": f.from.origin,
+            "quote": f.from.quote, "rule": f.rule, "said": f.said, "until": f.until.map(|end| end - 1),
+            "before": before.remove(&f.id).unwrap_or_default().iter()
+                .map(|old| json!({"text": old.text, "until": old.ended})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     })))
 }
@@ -657,6 +664,17 @@ struct FactIn {
     /// For a change: let the whole team know it.
     #[serde(default)]
     share: bool,
+    /// Every agent sees it with every message. Left out: as it was.
+    rule: Option<bool>,
+}
+
+impl FactIn {
+    fn check(&self) -> anyhow::Result<()> {
+        if self.rule == Some(true) && self.text.trim().chars().count() > karta_memory::MAX_RULE {
+            bail_with(&format!("a rule may have {} characters", karta_memory::MAX_RULE))?;
+        }
+        Ok(())
+    }
 }
 
 async fn add_fact(State(c): Shared, Json(b): Json<FactIn>) -> Reply {
@@ -667,6 +685,11 @@ async fn add_fact(State(c): Shared, Json(b): Json<FactIn>) -> Reply {
     if !b.agent.is_empty() {
         c.agent(&b.agent)?;
     }
+    b.check()?;
+    if b.rule == Some(true) {
+        c.memory.add_rule(&b.agent, text, b.importance).await?;
+        return done();
+    }
     let from = Provenance { source: Source::Owner, ..Default::default() };
     c.memory.remember(&b.agent, text, b.importance, vec![], b.agent.is_empty(), from).await?;
     done()
@@ -676,8 +699,12 @@ async fn put_fact(State(c): Shared, Path(id): Path<i64>, Json(b): Json<FactIn>) 
     if b.text.trim().is_empty() {
         bail_with("the text is empty; use Forget to remove it")?;
     }
+    b.check()?;
     if !c.memory.edit(id, b.text.trim(), b.importance, b.share).await? {
         bail_with("this memory is gone")?;
+    }
+    if let Some(rule) = b.rule {
+        c.memory.set_rule(id, rule)?;
     }
     done()
 }

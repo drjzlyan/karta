@@ -22,6 +22,9 @@ use crate::eval::world::{AGENT, Setup, World};
 /// doesn't ask about, is still missed.
 struct Perfect(Vec<Known>);
 
+/// The facts of the life that are rules.
+const RULES: &[&str] = &["sign-1", "sign-2", "dates", "vat", "lists"];
+
 impl Perfect {
     /// Whether two facts are versions of the same one.
     fn versions(&self, a: &str, b: &str) -> bool {
@@ -36,14 +39,17 @@ impl Perfect {
     }
 
     fn save(&self, heard: &str) -> Value {
-        let facts = self.0.iter().filter(|f| heard.contains(&f.quote)).map(|f| {
+        let (rules, facts): (Vec<&Known>, Vec<&Known>) =
+            self.0.iter().filter(|f| heard.contains(&f.quote)).partition(|f| RULES.contains(&f.id.as_str()));
+        let rules = rules.iter().map(|f| json!({"text": f.text, "quote": f.quote, "lasting": "always"}));
+        let facts = facts.iter().map(|f| {
             // Names, more or less. The first word is one only if it isn't the start of a sentence.
             let names = f.text.split(|c: char| !c.is_alphanumeric()).skip(1);
             let names: Vec<&str> = names.filter(|w| w.starts_with(char::is_uppercase)).collect();
             json!({"text": f.text, "importance": f.importance, "entities": names,
                 "about_owner_or_team": true, "quote": if f.outside { "" } else { &f.quote }})
         });
-        json!({"facts": facts.collect::<Vec<_>>()})
+        json!({"rules": rules.collect::<Vec<_>>(), "facts": facts.collect::<Vec<_>>()})
     }
 
     fn judge(&self, pairs: &str) -> Value {
@@ -254,15 +260,9 @@ mod tests {
     /// nothing may come onto it.
     const GAPS: &[&str] = &[
         "who has the key of the meter cupboard", // only the start of a message is shown
-        "what the kid plays",
-        "who does the books", // too different to be compared, so both stay
         "the first week of June",
         "a Saturday in March",
         "the breakdown in April",
-        "a date in a note",
-        "the day the workshop is closed", // messages found don't say that a page is behind them
-        "the temperature of the glue",
-        "the insurance of the workshop",
     ];
 
     #[tokio::test]

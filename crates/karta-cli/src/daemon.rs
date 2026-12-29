@@ -12,7 +12,7 @@ use karta_channels::telegram::{
 };
 use karta_core::config::KartaPaths;
 use karta_core::guard::{ApprovalBroker, ApprovalGuard};
-use karta_core::notify::{Button, Notice};
+use karta_core::notify::{Button, Notice, Notifier};
 use karta_core::secret::parse_handle;
 use karta_core::team::HandoffWatcher;
 use karta_core::{Agent, Incoming, Origin, SecretStore, Situation};
@@ -48,12 +48,44 @@ pub struct Daemon {
 impl Daemon {
     /// Tell every owner something, through the lead's bot.
     async fn tell_owners(&self, text: &str) {
-        let Some(lead) = self.members.get(&self.lead) else { return };
+        self.notify_owners(Notice { text: text.into(), ..Default::default() }).await;
+    }
+
+    /// Whether it arrived.
+    async fn notify_owners(&self, n: Notice) -> bool {
+        let Some(lead) = self.members.get(&self.lead) else { return false };
+        let mut arrived = false;
         for o in self.owners.all().await {
             let origin = Origin::new("telegram", &self.lead, o.to_string());
-            if let Err(e) = lead.notifier.deliver(&origin, text).await {
-                warn!("could not reach an owner: {e:#}");
+            let sent = match n.buttons.is_empty() {
+                // This may be long.
+                true => lead.notifier.deliver(&origin, &n.text).await,
+                false => lead.notifier.notify(&origin, n.clone()).await,
+            };
+            match sent {
+                Ok(()) => arrived = true,
+                Err(e) => warn!("could not reach an owner: {e:#}"),
             }
+        }
+        arrived
+    }
+
+    /// Notes about new rules, until each has arrived.
+    async fn rule_notes(self: Arc<Self>) {
+        loop {
+            match self.rt.memory.untold_rules() {
+                Ok(notes) => {
+                    for (note, rules) in notes {
+                        if self.notify_owners(note).await
+                            && let Err(e) = self.rt.memory.told(&rules)
+                        {
+                            error!("could not note that the owner knows a rule: {e:#}");
+                        }
+                    }
+                }
+                Err(e) => error!("could not read the rules: {e:#}"),
+            }
+            tokio::time::sleep(Duration::from_secs(5 * 60)).await;
         }
     }
 
@@ -178,9 +210,10 @@ impl Daemon {
 }
 
 /// The nightly memory work for all agents. Returns a note for the owner if
-/// something should be checked.
+/// something should be checked. About new rules they hear separately.
 pub async fn consolidate(rt: &Runtime) -> Option<String> {
     let mut notes = Vec::new();
+    let mut full = None;
     // Before anything is learned: new facts are compared by it.
     if let Some(search) = &rt.search {
         match search.choose(&rt.memory).await {
@@ -199,14 +232,20 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
             Err(e) => error!(agent = %name, "memory consolidation failed, will continue tomorrow: {e:#}"),
         }
     }
+    for a in &rt.agents {
+        // Most rules are for all of them, so one question is enough.
+        match rt.memory.rules_note(&a.file.name) {
+            Ok(note) => full = full.or(note),
+            Err(e) => error!("could not read the rules: {e:#}"),
+        }
+    }
+    notes.extend(full);
     match rt.memory.learner_note() {
         Ok(note) => notes.extend(note),
         Err(e) => error!("could not see which model did the nightly work: {e:#}"),
     }
-    match rt.memory.fade() {
-        Ok(n) if n > 0 => info!("{n} unused fact(s) faded"),
-        Ok(_) => {}
-        Err(e) => error!("fading memories failed: {e:#}"),
+    if let Err(e) = rt.memory.tidy() {
+        error!("tidying the memory's files failed: {e:#}");
     }
     (!notes.is_empty()).then(|| notes.join("\n"))
 }
@@ -435,6 +474,9 @@ impl CommandHandler for Commands {
     }
 
     async fn pressed(&self, data: &str) -> Option<String> {
+        if let Some(answer) = self.0.get()?.rt.memory.pressed(data) {
+            return Some(answer);
+        }
         let id = karta_scheduler::cancel_pressed(data)?;
         Some(match self.0.get()?.rt.scheduler.cancel_any(id) {
             Ok(true) => "Task cancelled ✅".into(),
@@ -592,6 +634,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     tokio::spawn(d.clone().checkups());
     tokio::spawn(d.clone().quota_watch());
     tokio::spawn(d.clone().model_notes());
+    tokio::spawn(d.clone().rule_notes());
     let mcp = d.rt.mcp.clone();
     tokio::spawn(async move { mcp.warm_up().await });
 

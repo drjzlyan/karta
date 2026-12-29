@@ -280,6 +280,11 @@ impl Store {
         // A short quote like "yes" could be anywhere.
         let quotes: Vec<String> =
             facts.iter().map(|f| plain(&f.from.quote)).filter(|q| q.chars().count() >= 10).collect();
+        let mut st = self.db.prepare("SELECT fact, episode FROM sources")?;
+        let links =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(i64, i64)>, _>>()?;
+        let linked: HashSet<i64> =
+            links.into_iter().filter(|(f, _)| wanted.contains(f)).map(|(_, m)| m).collect();
         let mut st = self.db.prepare(&format!(
             "SELECT {EPISODE_COLS} FROM episodes e ORDER BY e.agent, e.conversation, e.id"
         ))?;
@@ -291,7 +296,8 @@ impl Store {
             let typed = m.typed.as_deref().map(plain);
             let place = (m.agent.clone(), m.conversation.clone());
             let answers = m.role == "assistant" && quoted.as_ref() == Some(&place);
-            let is_quoted = typed.is_some_and(|t| quotes.iter().any(|q| t.contains(q.as_str())));
+            let is_quoted = linked.contains(&m.id)
+                || typed.is_some_and(|t| quotes.iter().any(|q| t.contains(q.as_str())));
             let found = is_quoted || answers || named(&m.text) || m.typed.as_deref().is_some_and(named);
             quoted = is_quoted.then_some(place);
             if found && m.text != REMOVED {
@@ -333,6 +339,7 @@ impl Store {
                 bail!("a message has changed in the meantime; nothing was removed");
             }
             tx.execute("DELETE FROM episodes_fts WHERE rowid=?", [m.id])?;
+            tx.execute("DELETE FROM sources WHERE episode=?", [m.id])?;
         }
         tx.execute(
             "INSERT INTO state VALUES('forgets', '1') ON CONFLICT(key) DO UPDATE SET value = value + 1",
@@ -555,8 +562,8 @@ mod tests {
         let (_d, mut s) = store();
         let ids: Vec<i64> =
             ["Lives in Leuven", "Lives in Ghent", "Lives in Bruges"].map(|t| fact(&mut s, "", t, "")).into();
-        s.replace(ids[0], ids[1]).unwrap();
-        s.replace(ids[1], ids[2]).unwrap();
+        s.supersede(ids[0], ids[1], 5).unwrap();
+        s.merge(ids[1], ids[2]).unwrap();
         for id in &ids {
             let found = s.traces(&[*id], &[]).unwrap();
             assert_eq!(found.facts.iter().map(|f| f.id).collect::<Vec<_>>(), ids);
@@ -565,6 +572,38 @@ mod tests {
         s.delete("", ids[2]).unwrap();
         let new = fact(&mut s, "", "Likes tea", "");
         assert_eq!(s.traces(&[new], &[]).unwrap().facts.len(), 1);
+    }
+
+    #[test]
+    fn a_short_answer_is_found_by_its_link() {
+        let (_d, mut s) = store();
+        owner(&mut s, "a", "yes");
+        reply(&mut s, "a", "Fine, the gift is a telescope then.");
+        owner(&mut s, "a", "yes");
+        let from = Provenance { source: Source::Owner, quote: "yes".into(), ..Default::default() };
+        let new = NewFact {
+            text: "Joris gets a present".into(),
+            importance: 3.0,
+            from,
+            heard_in: Some(1),
+            ..Default::default()
+        };
+        let id = s.add_fact(&new).unwrap();
+        let t = s.traces(&[id], &[]).unwrap();
+        assert_eq!(texts(&t), ["yes", "Fine, the gift is a telescope then."]);
+        s.remove(&t).unwrap();
+        assert_eq!(s.db.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_copy_of_the_last_version_is_cleaned_too() {
+        let (d, mut s) = store();
+        let id = unit(&mut s);
+        s.db.execute("VACUUM INTO ?", [d.path().join("memory.v1.db").to_string_lossy()]).unwrap();
+        s.remove(&s.traces(&[id], &words(&["5093"])).unwrap()).unwrap();
+        s.clean().unwrap();
+        assert_eq!(in_files(d.path(), "5093"), [""; 0]);
+        assert_eq!(in_files(d.path(), "good morning").len(), 2);
     }
 
     #[test]
@@ -644,7 +683,7 @@ mod tests {
         let chat: Vec<String> = s.recent("a", CHAT, 30, 0).unwrap().into_iter().map(|m| m.content).collect();
         assert_eq!(chat, ["Good morning to you", REMOVED, REMOVED, "Thanks, see you tomorrow"]);
         assert_eq!(s.outside("a", CHAT).unwrap().as_deref(), Some("a.com"));
-        assert!(!s.owner_said("a", CHAT, "The code there is 5093").unwrap());
+        assert!(s.owner_said("a", CHAT, "The code there is 5093").unwrap().is_none());
     }
 
     #[test]

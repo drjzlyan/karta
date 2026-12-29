@@ -124,6 +124,10 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             [member("vega", "lead", true, json!(["scout"])), member("scout", "research", false, json!([]))]
         };
         call("propose_team", json!({"team_name": "shop", "members": members}))
+    } else if req["tools"][0]["function"]["name"] == "save_facts" {
+        let rule = json!({"text": "Never use emojis", "quote": "never use emojis", "lasting": "always", "for_all_agents": true});
+        let heard = text.contains("never use emojis");
+        call("save_facts", json!({"rules": if heard { json!([rule]) } else { json!([]) }, "facts": []}))
     } else if req["tools"][0]["function"]["name"] == "get_weather" {
         call("get_weather", json!({"city": "Pune"}))
     } else if last["role"] == "tool" {
@@ -483,6 +487,32 @@ async fn a_day_in_the_life() {
             && audit.contains("rm -rf build")
     );
     assert!(std::fs::read_to_string(e.home().join("state/turns.jsonl")).unwrap().lines().count() > 5);
+}
+
+#[tokio::test]
+async fn a_rule_from_the_night_reaches_the_owner() {
+    let e = Env::new().await;
+    let code = e.cli(&["pair"], "").await;
+    let karta = e.start();
+    e.say(OWNER, &format!("/start {}", code.split_whitespace().nth(2).unwrap()));
+    e.expect("Paired").await;
+    e.say(OWNER, "thanks, but never use emojis");
+    e.expect("echo: thanks").await;
+    stop(karta).await;
+    assert!(e.cli(&["sleep"], "").await.contains("new rules"));
+
+    let karta = e.start();
+    let (_, text, kb) = e.expect("New rule").await;
+    assert!(text.contains("Never use emojis") && text.contains("You said: “never use emojis”"), "{text}");
+    stop(karta).await;
+    // Told once, and the button still works after a restart.
+    let karta = e.start();
+    e.say(OWNER, "good morning");
+    e.expect("echo: good morning").await;
+    assert!(!e.w.lock().unwrap().sent.iter().any(|(_, t, _)| t.contains("New rule")));
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    e.expect("No longer a rule: Never use emojis").await;
+    stop(karta).await;
 }
 
 #[tokio::test]
@@ -904,6 +934,36 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     assert_eq!(ok("GET", "/memory?q=tea", NONE).await["facts"], json!([]));
 
     // Forgetting for good: first the list, then exactly what was on it.
+    // Rules, on top, and what they replaced.
+    let rules = async || {
+        let r = ok("GET", "/memory", NONE).await;
+        let facts = r["facts"].as_array().unwrap().clone();
+        (facts.into_iter().filter(|f| f["rule"] == true).collect::<Vec<_>>(), r["rules"].clone())
+    };
+    ok("POST", "/memory", json!({"text": "Prices with VAT", "importance": 4, "rule": true})).await;
+    ok("POST", "/memory", json!({"text": "Likes oolong", "importance": 3})).await;
+    let (list, room) = rules().await;
+    assert_eq!(
+        (list.len(), &list[0]["text"], &list[0]["before"]),
+        (1, &json!("Prices with VAT"), &json!([]))
+    );
+    assert!(room["used"].as_u64().unwrap() > 15 && room["max"] == 2000, "{room}");
+    let all = ok("GET", "/memory", NONE).await["facts"].clone();
+    assert_eq!(all[0]["rule"], true, "first, although it is older");
+    let long = json!({"text": "x".repeat(301), "importance": 4, "rule": true});
+    assert!(me("POST", "/memory", long).await.1.to_string().contains("300"));
+    let tea =
+        all.as_array().unwrap().iter().find(|f| f["text"] == "Likes oolong").unwrap()["id"].as_i64().unwrap();
+    ok("PUT", &format!("/memory/{tea}"), json!({"text": "Serve oolong", "importance": 3, "rule": true}))
+        .await;
+    assert_eq!(rules().await.0.len(), 2);
+    ok("PUT", &format!("/memory/{tea}"), json!({"text": "Serve oolong", "importance": 3})).await;
+    assert_eq!(rules().await.0.len(), 2, "a change of the text leaves it a rule");
+    ok("PUT", &format!("/memory/{tea}"), json!({"text": "Serve oolong", "importance": 3, "rule": false}))
+        .await;
+    assert_eq!(rules().await.0.len(), 1);
+    ok("DELETE", &format!("/memory/{tea}"), NONE).await;
+
     ok("POST", "/memory", json!({"text": "A telescope is hidden", "importance": 3})).await;
     let id = ok("GET", "/memory?q=telescope", NONE).await["facts"][0]["id"].as_i64().unwrap();
     let traces = async || ok("POST", &format!("/memory/{id}/traces"), json!({"words": ["telescope"]})).await;
@@ -918,7 +978,8 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
         panic!("{n} messages: {}", traces().await);
     };
     e.say(OWNER, "I bought a telescope for Tomas");
-    let shown = messages(1).await;
+    // With the reply, which repeats it.
+    let shown = messages(2).await;
     assert_eq!(shown["facts"], json!([id]));
     let items = shown["items"].to_string();
     assert!(items.contains("telescope for Tomas") && items.contains("A telescope is hidden"), "{items}");

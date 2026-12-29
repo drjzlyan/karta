@@ -226,6 +226,12 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             if let Some(note) = daemon::consolidate(&rt).await {
                 println!("{note}");
             }
+            let rules = rt.memory.untold_rules()?.len();
+            if rules > 0 {
+                println!(
+                    "There are new rules. Karta tells you about them on Telegram, and the console lists them."
+                );
+            }
             rt.chat.notes().iter().for_each(|n| println!("{n}"));
             Ok(())
         }
