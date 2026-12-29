@@ -1,6 +1,7 @@
 //! The owner's rules: instructions for everything the agents do, in front of
 //! them with every message. Only the owner makes one, in their own words.
 
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use karta_core::{Button, Notice};
@@ -42,7 +43,7 @@ pub(crate) fn fit(rules: &[Fact]) -> bool {
 
 /// The list for an agent and the rules on it. If not all fit, those in `first`
 /// come first, then the latest.
-pub(crate) fn list(mut rules: Vec<Fact>, first: &[i64]) -> (String, Vec<i64>) {
+pub(crate) fn list(mut rules: Vec<Fact>, first: &[i64], doubts: &HashMap<i64, Fact>) -> (String, Vec<i64>) {
     if rules.is_empty() {
         return Default::default();
     }
@@ -61,7 +62,20 @@ pub(crate) fn list(mut rules: Vec<Fact>, first: &[i64]) -> (String, Vec<i64>) {
     // Always in the same order, so that the text rarely changes.
     rules.sort_by_key(|f| f.id);
     let mut out = format!("{INTRO}\n");
-    rules.iter().for_each(|f| out.push_str(&line(f)));
+    for f in &rules {
+        let line = line(f);
+        match doubts.get(&f.id) {
+            Some(new) => {
+                let text: String = one_line(&new.text).chars().take(MAX_RULE).collect();
+                let day = Memory::day(new.said);
+                out.push_str(&format!(
+                    "{} (may be out of date: on {day} you heard “{text}”. Where they differ, go by that, and say so)\n",
+                    line.trim_end()
+                ));
+            }
+            None => out.push_str(&line),
+        }
+    }
     let more = all - rules.len();
     if more > 0 {
         out.push_str(&format!(

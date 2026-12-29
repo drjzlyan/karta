@@ -55,6 +55,8 @@ ALTER TABLE facts ADD COLUMN ended INTEGER;
 ALTER TABLE facts ADD COLUMN until INTEGER;
 -- a rule the owner still has to hear about: see `Tell`
 ALTER TABLE facts ADD COLUMN tell INTEGER NOT NULL DEFAULT 0;
+-- a fact that may have changed this rule
+ALTER TABLE facts ADD COLUMN doubt INTEGER;
 -- what replaced this one was a rule; undoing that brings it back
 ALTER TABLE facts ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0;
 -- the message with the quote
@@ -949,6 +951,30 @@ impl Store {
     /// The owner's rules for this agent.
     pub fn rules(&self, agent: &str) -> anyhow::Result<Vec<Fact>> {
         Ok(self.facts(agent)?.into_iter().filter(|f| f.rule).collect())
+    }
+
+    /// This fact may have changed a rule.
+    pub fn doubt(&self, rule: i64, fact: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET doubt = ? WHERE id = ?", [fact, rule])?;
+        Ok(())
+    }
+
+    /// By rule: what may have changed it since the owner last said it.
+    pub fn doubts(&self, agent: &str) -> anyhow::Result<HashMap<i64, Fact>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id, doubt FROM facts WHERE doubt IS NOT NULL AND rule = 1 AND status = 'active'",
+        )?;
+        let doubted =
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<(i64, i64)>, _>>()?;
+        if doubted.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        let since = |(id, fact): (i64, i64)| {
+            let (rule, now) = (all.get(&id)?, all.get(&newest(&all, fact)?)?);
+            (now.holds && now.fact.said >= rule.fact.said).then(|| (id, now.fact.clone()))
+        };
+        Ok(doubted.into_iter().filter_map(since).collect())
     }
 
     /// What the owner said in their own words, of all agents, and isn't a rule.

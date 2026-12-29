@@ -442,7 +442,12 @@ impl MemoryHook for Memory {
             }),
             false => vec![],
         };
-        let (list, shown) = rules::list(rules, &hits.iter().map(|f| f.fact.id).collect::<Vec<_>>());
+        let doubts = self.db().doubts(agent).unwrap_or_else(|e| {
+            tracing::error!("could not read what may have changed a rule: {e:#}");
+            Default::default()
+        });
+        let first: Vec<i64> = hits.iter().map(|f| f.fact.id).collect();
+        let (list, shown) = rules::list(rules, &first, &doubts);
         out.push_str(&list);
         let user = std::fs::read_to_string(&self.user_file).unwrap_or_default();
         if user.lines().filter(|l| !l.trim().is_empty()).count() > 1 {
@@ -1683,7 +1688,7 @@ mod tests {
         assert_eq!((r.rules.len(), r.unsure.len()), (0, 1), "{r:?}");
         assert!(r.note().unwrap().contains("one of your rules"));
         let shown = m.context("a", "ok").await.text;
-        assert!(shown.contains("friday") && !shown.contains("mondays"), "{shown}");
+        assert!(shown.contains("friday (") && shown.contains("mondays”"), "{shown}");
     }
 
     #[tokio::test]
@@ -2358,5 +2363,52 @@ mod tests {
         m.sleep("a").await.unwrap();
         assert_eq!(*p.1.lock().unwrap(), [0]);
         assert_eq!(m.untold_rules().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rule_shows_what_may_have_changed_it() {
+        const TAX: &str = "Letters from the tax office go to Peter";
+        let (_d, m) = scripted(vec![verdict("outdated")]);
+        let phone = Arc::new(Phone::default());
+        let clock = Clock::fixed(at("2026-01-22"));
+        m.use_clock(clock.clone());
+        new_rule(&m, &phone, "tax letters always go to Peter", json!({"fact": TAX})).await.unwrap();
+        let rule = m.db().rules("a").unwrap()[0].id;
+        clock.set(at("2026-04-17"));
+        let sofie = save(&m, "Peter retires; Sofie Raes does the tax letters", &[]).await;
+        assert!(!m.context("b", "ok").await.text.contains("Sofie"));
+        sleep_on(&m, "a").await;
+        // Every agent sees both, with every message.
+        let shown = m.context("b", "ok").await.text;
+        let line = shown.lines().find(|l| l.contains(TAX)).unwrap();
+        assert!(line.contains("2026-04-17") && line.contains("Sofie Raes"), "{shown}");
+        // What came after that counts.
+        let kim = save(&m, "Kim does the tax letters", &[]).await;
+        m.db().supersede(sofie, kim, at("2026-05-01")).unwrap();
+        let shown = m.context("b", "ok").await.text;
+        assert!(shown.contains("Kim") && !shown.contains("Sofie"), "{shown}");
+        // The owner says the rule again, or changes it: no more doubt.
+        clock.set(at("2026-06-01"));
+        new_rule(&m, &phone, "tax letters go to Peter, as always", json!({"fact": TAX})).await.unwrap();
+        assert!(!m.context("b", "ok").await.text.contains("Kim"));
+        clock.set(at("2026-07-01"));
+        let ann = save(&m, "Ann does the tax letters", &[]).await;
+        m.db().doubt(rule, ann).unwrap();
+        assert!(m.context("b", "ok").await.text.contains("Ann"));
+        clock.set(at("2026-08-01"));
+        m.edit(rule, "Letters from the tax office go to Peter's son", 3.0, false).await.unwrap();
+        assert!(!m.context("b", "ok").await.text.contains("Ann"));
+    }
+
+    #[tokio::test]
+    async fn a_page_casts_no_doubt_on_a_rule() {
+        let (_d, m) = scripted(vec![verdict("outdated")]);
+        let phone = Arc::new(Phone::default());
+        new_rule(&m, &phone, VAT_SAID, json!({"fact": VAT})).await.unwrap();
+        let from = Provenance { source: Source::Outside, origin: PAGE.into(), ..Default::default() };
+        m.remember("a", "Prices for customers never include VAT", 3.0, vec![], false, from).await.unwrap();
+        let r = sleep_on(&m, "a").await;
+        assert_eq!(r.kept.len(), 1);
+        assert!(!m.context("a", "ok").await.text.contains("never include"));
     }
 }

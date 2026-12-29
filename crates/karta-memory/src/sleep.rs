@@ -499,7 +499,7 @@ impl Memory {
             }, "required": ["pair", "verdict"]}}}, "required": ["verdicts"]}),
         };
         let system = "For each pair of remembered facts answer: `same` (they say the same thing), `outdated` (NEW makes OLD wrong, as \
-                      when someone else now does the job, or it now happens on another day), or `both_true`. When unsure, answer \
+                      when someone else now does the job, the person or shop it names is gone, or it now happens on another day), or `both_true`. When unsure, answer \
                       both_true. Give a verdict for every pair.";
         let mut asked: HashSet<(i64, i64)> = HashSet::new();
         for _ in 0..REQUESTS {
@@ -572,8 +572,11 @@ impl Memory {
             "outdated" if new.until.is_some() && old.until.is_none() => {}
             // One agent's own rule goes before the team's, which stays.
             "outdated" if old.rule && old.agent.is_empty() && !new.agent.is_empty() => {}
-            // Only a rule replaces a rule.
-            "outdated" if old.rule && !new.rule => report.unsure.push((old.text, new.text)),
+            // Only a rule replaces a rule. Until the owner says so, agents see both.
+            "outdated" if old.rule && !new.rule => {
+                db.doubt(old.id, new.id)?;
+                report.unsure.push((old.text, new.text));
+            }
             "outdated" => {
                 db.raise_importance(new.id, old.importance)?;
                 db.supersede(old.id, new.id, new.said)?;
