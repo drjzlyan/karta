@@ -214,10 +214,13 @@ impl Memory {
 
     /// Save a fact of `f.agent`, unless it is already known. Outside facts are
     /// never shared.
-    fn save(&self, mut f: NewFact, shared: bool) -> anyhow::Result<Saved> {
-        let shared = shared && f.from.source != Source::Outside;
+    fn save(&self, f: NewFact, shared: bool) -> anyhow::Result<Saved> {
         let related = self.closeness().related;
-        let mut db = self.db();
+        Self::save_in(&mut self.db(), related, f, shared)
+    }
+
+    fn save_in(db: &mut Store, related: f32, mut f: NewFact, shared: bool) -> anyhow::Result<Saved> {
+        let shared = shared && f.from.source != Source::Outside;
         let said = f.said.unwrap_or(db.now());
         // A rule for one agent doesn't make the team's fact one for all.
         let same = db.facts(&f.agent)?.into_iter().find(|o| {
@@ -523,6 +526,8 @@ impl MemoryHook for Memory {
 
 #[cfg(test)]
 mod tests {
+    mod learning;
+
     use super::*;
     use karta_core::guard::{Action, AllowAll, Decision};
     use karta_core::llm::{ChatRequest, ChatResponse, ToolCall, Usage};
@@ -666,11 +671,16 @@ mod tests {
         let p = Arc::new(Forgets(Default::default(), Mutex::default()));
         let m = plain_memory(d.path(), p.clone());
         p.0.set(m.clone()).ok();
+        m.use_clock(Clock::fixed(learning::time("2026-03-03 09:12")));
         m.record("a", "telegram:1", owner("The code is 5093")).await;
         m.record("a", "telegram:1", owner("I ride a bike")).await;
         let r = m.sleep("a").await.unwrap();
         assert_eq!(r.learned, ["The owner rides a bike"]);
-        assert_eq!(p.1.lock().unwrap()[1], "owner: I ride a bike\n", "without the note that it was removed");
+        assert_eq!(
+            p.1.lock().unwrap()[1],
+            "[Tue 2026-03-03 09:12] owner: I ride a bike\n",
+            "without the note that it was removed"
+        );
         assert_eq!(m.browse("", 10).unwrap().len(), 1);
     }
 
@@ -1683,7 +1693,7 @@ mod tests {
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.changed.len(), r.unsure.len()), (0, 1), "{r:?}");
         // Even in their words a fact is not a rule: they are asked.
-        m.db().set_state("consolidated:a", "1").unwrap();
+        m.db().drop_state("learned:a:telegram:1").unwrap();
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.rules.len(), r.unsure.len()), (0, 1), "{r:?}");
         assert!(r.note().unwrap().contains("one of your rules"));
