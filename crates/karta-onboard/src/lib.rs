@@ -272,6 +272,10 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             Step::Provider => steps::provider::run(&mut ob).await,
             Step::Models => steps::models::run(&mut ob).await,
             Step::Profile => steps::profile::run(&mut ob).await,
+            // These need models; the others can be done first.
+            Step::Team | Step::Verify | Step::Service if ob.cfg.models.ready().is_err() => {
+                ob.cfg.models.ready()
+            }
             Step::Team => steps::team::run(&mut ob).await,
             Step::Tailscale => steps::tailscale::run(&mut ob).await,
             Step::Telegram => steps::telegram::run(&mut ob).await,
@@ -283,7 +287,9 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         hand_back(&ob.paths);
         if let Err(e) = r {
             ui::warn(&format!("{} step failed: {e:#}", step.name()));
-            if i + 1 == total || !ui::confirm("Continue with the next step?", true)? {
+            // Choosing models can't be skipped.
+            let must = step == Step::Models && ob.cfg.models.ready().is_err();
+            if must || i + 1 == total || !ui::confirm("Continue with the next step?", true)? {
                 anyhow::bail!(
                     "stopped at step `{}`; re-run with `karta onboard {}`",
                     step.name(),

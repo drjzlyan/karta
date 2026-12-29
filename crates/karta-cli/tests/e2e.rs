@@ -1362,12 +1362,30 @@ async fn a_list_for_each_task_and_a_typed_search_model() {
     let file = e.home().join("config.toml");
     let cfg = std::fs::read_to_string(&file).unwrap();
     let start = cfg.split("[models]").next().unwrap().to_string();
-    std::fs::write(&file, &start).unwrap();
 
-    // Nothing runs, and nothing is chosen, before the owner has.
-    let out = e.karta().args(["sleep"]).output().await.unwrap();
+    // Nothing runs before the owner has chosen for every task.
+    for (some, open) in [
+        ("", "`main`, `small`, `vision`, `background`"),
+        ("main = \"m\"\nsmall = \"s\"\n", "`vision`, `background`"),
+    ] {
+        std::fs::write(&file, format!("{start}[models]\n{some}")).unwrap();
+        for args in [&["run"][..], &["onboard", "service"]] {
+            let out = e.karta().args(args).output().await.unwrap();
+            let said =
+                String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && said.contains(&format!("no model is chosen for {open};")),
+                "{said}"
+            );
+        }
+    }
+    // Nor can setup leave it out: here the list can't be loaded.
+    let no_key = start.replace("[provider]", "[provider]\napi_key = \"secret://nope\"");
+    std::fs::write(&file, no_key).unwrap();
+    let out = e.karta().args(["onboard", "models", "profile"]).output().await.unwrap();
     let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(!out.status.success() && said.contains("karta onboard models"), "{said}");
+    assert!(!out.status.success() && said.contains("stopped at step `models`"), "{said}");
+    std::fs::write(&file, &start).unwrap();
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
     cmd.args(["onboard", "provider"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");

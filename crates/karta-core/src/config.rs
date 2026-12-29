@@ -159,10 +159,16 @@ impl ModelsConfig {
         MODEL_ROLES.into_iter().filter(|r| !self.chosen(r)).collect()
     }
 
-    /// The model agents think with.
-    pub fn main(&self) -> anyhow::Result<String> {
-        anyhow::ensure!(self.chosen("main"), "no model is chosen yet; run `karta onboard models`");
-        Ok(self.resolve("main"))
+    /// Agents need a model for every task: one list for all, or one for each.
+    /// Without one for memory search, words have to do.
+    pub fn ready(&self) -> anyhow::Result<()> {
+        let open: Vec<&str> = CHAT_ROLES.into_iter().filter(|r| !self.chosen(r)).collect();
+        anyhow::ensure!(
+            open.is_empty(),
+            "no model is chosen for `{}`; run `karta onboard models`",
+            open.join("`, `")
+        );
+        Ok(())
     }
 }
 
@@ -474,7 +480,14 @@ mod tests {
         let back = KartaConfig::load(&path).unwrap();
         assert_eq!(back.models.missing(), MODEL_ROLES, "nothing is chosen for the owner");
         assert!(MODEL_ROLES.iter().all(|r| back.models.list(r).is_empty()));
-        assert!(back.models.main().unwrap_err().to_string().contains("karta onboard models"));
+        let mut models = back.models.clone();
+        for (i, role) in CHAT_ROLES.into_iter().enumerate() {
+            let why = models.ready().unwrap_err().to_string();
+            assert!(why.contains(&format!("`{role}`")) && why.contains("karta onboard models"), "{why}");
+            assert_eq!(why.matches('`').count(), 2 * (4 - i) + 2, "only what is missing: {why}");
+            models.choose(role, &["m".into()]);
+        }
+        models.ready().unwrap();
         assert_eq!(back.models.resolve("hf:zai-org/GLM-5.3"), "hf:zai-org/GLM-5.3");
         assert_eq!(back.provider.api_key, "secret://synthetic");
     }

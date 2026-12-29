@@ -20,7 +20,7 @@ const TEST_SECRET: &str = "karta-onboard-test";
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     // 1. Model.
     let p = ob.provider().await?;
-    let model = ob.cfg.models.main()?;
+    let model = ob.cfg.models.resolve("main");
     let r = p
         .chat(ChatRequest {
             model: model.clone(),

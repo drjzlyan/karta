@@ -203,6 +203,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path)
             Step::Provider => provider(&mut ob, &plan).await,
             Step::Models => models(&mut ob, &plan).await,
             Step::Profile => profile(&ob, &plan.answers.profile),
+            Step::Team | Step::Service if ob.cfg.models.ready().is_err() => ob.cfg.models.ready(),
             Step::Team => team(&ob, &plan).await,
             Step::Tailscale => tailscale(&mut ob, &plan).await,
             Step::Telegram => telegram(&mut ob, &plan).await,
@@ -480,7 +481,7 @@ async fn team(ob: &Onboard, p: &Plan) -> anyhow::Result<()> {
             Some(description) => {
                 println!("  Designing your team…");
                 let text = steps::team::brief(ob, description);
-                let model = ob.cfg.models.main()?;
+                let model = ob.cfg.models.resolve("main");
                 let (roles, tools) = (team_roles(), tool_names());
                 let b = ob.provider().await?;
                 let s = team::generate(&b, &model, &text, None, None, &roles, &tools).await?;

@@ -94,7 +94,7 @@ async fn another_model_helps_out_and_the_owner_knows() {
     karta(&["secret", "add", "synthetic"], "sk-owner").await;
     let config = format!(
         "workspace = \"{}\"\n[provider]\nkind = \"synthetic\"\nbase_url = \"{api}\"\nrequests_per_minute = 6000\n\
-         [models]\nmain = \"m\"\nsmall = \"s\"\nbackground = \"infinite:small:vision\"\nembedding = \"none\"\n",
+         [models]\nmain = \"m\"\nsmall = \"s\"\nvision = \"v\"\nbackground = \"infinite:small:vision\"\nembedding = \"none\"\n",
         ws.display()
     );
     // Karta adds nobody to the owner's list by itself.

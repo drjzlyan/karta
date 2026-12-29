@@ -83,7 +83,7 @@ impl Env {
         std::fs::remove_dir_all(ws.join("agents")).unwrap();
         let config = format!(
             "workspace = \"{}\"\n[provider]\nkind = \"openai-compatible\"\nbase_url = \"{api}\"\n\
-             requests_per_minute = 6000\n[models]\nmain = \"m\"\nsmall = \"s\"\nbackground = \"b\"\n\
+             requests_per_minute = 6000\n[models]\nmain = \"m\"\nsmall = \"s\"\nvision = \"v\"\nbackground = \"b\"\n\
              embedding = \"none\"\n",
             ws.display()
         );
