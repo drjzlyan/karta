@@ -203,10 +203,8 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
         Ok(note) => notes.extend(note),
         Err(e) => error!("could not see which model did the nightly work: {e:#}"),
     }
-    match rt.memory.fade() {
-        Ok(n) if n > 0 => info!("{n} unused fact(s) faded"),
-        Ok(_) => {}
-        Err(e) => error!("fading memories failed: {e:#}"),
+    if let Err(e) = rt.memory.tidy() {
+        error!("tidying the memory's files failed: {e:#}");
     }
     (!notes.is_empty()).then(|| notes.join("\n"))
 }

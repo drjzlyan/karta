@@ -1,7 +1,7 @@
 //! The nightly "sleep": replay the day's conversations, keep what matters,
-//! merge duplicates, settle contradictions, and let unused facts fade.
+//! merge duplicates and settle contradictions.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use karta_core::llm::{ChatRequest, Message, ToolSpec};
@@ -20,7 +20,6 @@ pub struct SleepReport {
     pub merged: usize,
     /// (old, new)
     pub changed: Vec<(String, String)>,
-    pub faded: usize,
     /// (what the owner said, what outside text says, where from)
     pub kept: Vec<(String, String, String)>,
 }
@@ -65,6 +64,8 @@ struct Extracted {
     about_owner_or_team: bool,
     #[serde(default)]
     quote: String,
+    #[serde(default)]
+    until: Option<String>,
 }
 
 /// Messages with the same label, for one round of learning.
@@ -73,8 +74,10 @@ struct Heard {
     transcript: String,
     /// What facts from here are, unless the owner said it themselves.
     from: Provenance,
-    /// What the owner typed.
-    typed: Vec<String>,
+    /// What the owner typed: the message, when, and the text.
+    typed: Vec<(i64, i64, String)>,
+    /// When the last message was written.
+    last: i64,
 }
 
 /// What a message counts as, by the conversation at that moment. Messages from
@@ -86,14 +89,6 @@ fn label(e: &Episode) -> Provenance {
         Some(from) => (Source::Outside, from),
     };
     Provenance { source, origin: origin.into(), quote: String::new() }
-}
-
-/// A new fact and a similar one that was there before.
-struct Pair {
-    old: Fact,
-    id: i64,
-    text: String,
-    from: Provenance,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +179,7 @@ impl Memory {
         self.fill_in().await;
         // Again, if the owner had something forgotten that was being read.
         while !self.round(agent, &mut report).await? {}
+        self.settle(agent, &mut report).await?;
         Ok(report)
     }
 
@@ -208,7 +204,8 @@ impl Memory {
                     (None, role) => role,
                 };
                 heard.transcript.push_str(&format!("{who}: {text}\n"));
-                heard.typed.extend(e.typed.clone());
+                heard.typed.extend(e.typed.clone().map(|t| (e.id, e.ts, t)));
+                heard.last = e.ts;
             }
             // Text from outside never shares a round with the owner's own.
             let next = episodes[i + 1..].iter().find(|e| !quiet(e)).map(|e| label(e).source);
@@ -227,17 +224,14 @@ impl Memory {
         Ok(true)
     }
 
-    /// Fade unused facts once per night, whatever the number of agents.
-    pub fn fade(&self) -> anyhow::Result<usize> {
+    /// Once per night, whatever the number of agents.
+    pub fn tidy(&self) -> anyhow::Result<()> {
         let db = self.db();
-        let now = db.now();
         db.remove_old_copies();
         if db.needs_cleaning()? && !db.clean()? {
             tracing::warn!("someone is using the memory, so its files are cleaned another night");
         }
-        let last: i64 = db.get_state("faded_at")?.and_then(|s| s.parse().ok()).unwrap_or(now);
-        db.set_state("faded_at", &now.to_string())?;
-        db.fade((now - last) as f64 / 86_400.0)
+        Ok(())
     }
 
     /// `false`, and nothing saved, if something was forgotten since `forgets`:
@@ -257,7 +251,8 @@ impl Memory {
                 "importance": {"type": "integer", "minimum": 1, "maximum": 5, "description": "1 trivia, 3 useful, 5 must never be forgotten"},
                 "entities": {"type": "array", "items": {"type": "string"}, "description": "People, projects, services, places it is about"},
                 "about_owner_or_team": {"type": "boolean", "description": "true if every teammate should know it"},
-                "quote": {"type": "string", "description": "The owner's exact words it comes from, copied from a line starting with `owner:`. Empty if the owner didn't say it"}
+                "quote": {"type": "string", "description": "The owner's exact words it comes from, copied from a line starting with `owner:`. Empty if the owner didn't say it"},
+                "until": {"type": "string", "description": "The last day it is true, as YYYY-MM-DD. Only if it ends by itself, like a trip"}
             }, "required": ["text", "importance", "entities", "about_owner_or_team"]}}}, "required": ["facts"]}),
         };
         let today = self.db().clock.now().format("%Y-%m-%d");
@@ -283,20 +278,15 @@ impl Memory {
             return Ok(false);
         }
 
-        let closeness = self.closeness();
-        let mut pairs: Vec<Pair> = Vec::new();
         for (i, f) in facts.into_iter().enumerate() {
             let vector = vectors.as_ref().map(|v| v[i].clone());
             let importance =
                 f.importance.as_f64().or_else(|| f.importance.as_str()?.parse().ok()).unwrap_or(2.0);
-            let near = match &vector {
-                Some(v) => self.db().similar(agent, v, closeness.related, 3)?,
-                None => Vec::new(),
-            };
-            let from = if find_quote(&f.quote, heard.typed.iter().map(String::as_str)) {
-                Provenance { source: Source::Owner, origin: String::new(), quote: f.quote }
-            } else {
-                heard.from.clone()
+            // They may have said it twice; the last time counts.
+            let said = heard.typed.iter().rev().find(|(_, _, t)| find_quote(&f.quote, [t.as_str()]));
+            let from = match said {
+                Some(_) => Provenance { source: Source::Owner, origin: String::new(), quote: f.quote },
+                None => heard.from.clone(),
             };
             let new = NewFact {
                 agent: agent.into(),
@@ -304,30 +294,35 @@ impl Memory {
                 importance,
                 entities: f.entities,
                 embedding: vector,
-                from: from.clone(),
+                from,
+                said: Some(said.map_or(heard.last, |(_, ts, _)| *ts)),
+                until: f.until.as_deref().and_then(Self::end_of),
+                heard_in: said.map(|(id, ..)| *id),
                 ..Default::default()
             };
-            let (id, is_new) = self.save(new, f.about_owner_or_team)?;
+            let (_, is_new) = self.save(new, f.about_owner_or_team)?;
             if !is_new {
                 report.merged += 1;
                 continue;
             }
-            pairs.extend(near.into_iter().map(|(old, _)| Pair {
-                old,
-                id,
-                text: f.text.clone(),
-                from: from.clone(),
-            }));
             report.learned.push(f.text);
         }
-        self.settle(pairs, forgets, report).await?;
         Ok(true)
     }
 
-    /// Ask which related pairs say the same thing or contradict each other.
-    async fn settle(&self, pairs: Vec<Pair>, forgets: u64, report: &mut SleepReport) -> anyhow::Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
+    /// Ask which related facts say the same thing or contradict each other. What
+    /// can't be answered tonight stays for the next night.
+    async fn settle(&self, agent: &str, report: &mut SleepReport) -> anyhow::Result<()> {
+        // After an upgrade there may be hundreds of pairs.
+        const PAIRS: usize = 40;
+        const REQUESTS: usize = 10;
+        let related = self.closeness().related;
+        let restored = self.db().never_compared()?;
+        for id in restored {
+            let mut db = self.db();
+            if db.fact(agent, id)?.is_some() {
+                db.compare_later(agent, id, related)?;
+            }
         }
         let tool = ToolSpec {
             name: "judge".into(),
@@ -337,49 +332,86 @@ impl Memory {
                 "verdict": {"type": "string", "enum": ["same", "outdated", "both_true"]}
             }, "required": ["pair", "verdict"]}}}, "required": ["verdicts"]}),
         };
-        let list: Vec<String> = pairs
-            .iter()
-            .enumerate()
-            .map(|(i, p)| format!("{i}. OLD: {}\n   NEW: {}", p.old.text, p.text))
-            .collect();
-        let system = "For each pair of remembered facts answer: `same` (they say the same thing), `outdated` (NEW makes OLD wrong), \
-                      or `both_true`. When unsure, answer both_true.";
-        let v = match self.ask(tool, system, list.join("\n")).await {
-            Ok(v) => v,
-            // Both facts simply stay.
-            Err(_) => return Ok(()),
-        };
-        // One of them may be gone, and must not take the other along.
-        if self.db().forgets()? != forgets {
-            return Ok(());
-        }
-        let mut gone = HashSet::new();
-        for v in v["verdicts"].as_array().into_iter().flatten() {
-            let Ok(v) = serde_json::from_value::<Verdict>(v.clone()) else { continue };
-            let Some(Pair { old, id, text, from }) = pairs.get(v.pair) else { continue };
-            if v.verdict == "both_true" || old.id == *id || gone.contains(&old.id) || gone.contains(id) {
+        let system = "For each pair of remembered facts answer: `same` (they say the same thing), `outdated` (NEW makes OLD wrong, as \
+                      when someone else now does the job, or it now happens on another day), or `both_true`. When unsure, answer \
+                      both_true. Give a verdict for every pair.";
+        let mut asked: HashSet<(i64, i64)> = HashSet::new();
+        for _ in 0..REQUESTS {
+            let forgets = self.db().forgets()?;
+            let mut pairs = self.db().pairs(agent)?;
+            pairs.retain(|(old, new)| !asked.contains(&(old.id, new.id)));
+            pairs.truncate(PAIRS);
+            if pairs.is_empty() {
+                break;
+            }
+            let list: Vec<String> = pairs
+                .iter()
+                .enumerate()
+                .map(|(i, (old, new))| {
+                    let (then, now) = (Self::day(old.said), Self::day(new.said));
+                    format!(
+                        "{i}. OLD: {}\n   NEW: {}\n   (OLD is from {then}, NEW from {now})",
+                        old.text, new.text
+                    )
+                })
+                .collect();
+            let Ok(v) = self.ask(tool.clone(), system, list.join("\n")).await else { break };
+            // One of them may be gone, and must not take the other along.
+            if self.db().forgets()? != forgets {
                 continue;
             }
-            // What a web page says never replaces what the owner said.
-            // Read again: the owner may have confirmed it a moment ago.
-            if from.source < self.db().source(old.id)? {
-                if v.verdict == "outdated" {
-                    report.kept.push((old.text.clone(), text.clone(), from.origin.clone()));
-                } else {
-                    gone.insert(*id);
-                    self.db().replace(*id, old.id)?;
-                    report.merged += 1;
+            let verdicts: HashMap<usize, String> = v["verdicts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| serde_json::from_value::<Verdict>(v.clone()).ok())
+                .map(|v| (v.pair, v.verdict))
+                .collect();
+            for (i, (old, new)) in pairs.iter().enumerate() {
+                asked.insert((old.id, new.id));
+                match verdicts.get(&i) {
+                    Some(v) => self.decide(agent, old, new, v, report)?,
+                    None => self.db().no_answer(old.id, new.id)?,
                 }
-                continue;
             }
-            gone.insert(old.id);
-            self.db().replace(old.id, *id)?;
-            self.db().raise_importance(*id, old.importance)?;
-            if v.verdict == "outdated" {
-                report.changed.push((old.text.clone(), text.clone()));
-            } else {
+        }
+        Ok(())
+    }
+
+    fn decide(
+        &self,
+        agent: &str,
+        old: &Fact,
+        new: &Fact,
+        verdict: &str,
+        report: &mut SleepReport,
+    ) -> anyhow::Result<()> {
+        let db = self.db();
+        // Read again: another pair may have replaced one, or the owner changed
+        // or confirmed it a moment ago. Then it is compared as it is now.
+        let now = |f: &Fact| anyhow::Ok(db.fact(agent, f.id)?.filter(|now| now.text == f.text));
+        let (Some(old), Some(new)) = (now(old)?, now(new)?) else { return Ok(()) };
+        db.compared(old.id, new.id)?;
+        match verdict {
+            // What a web page says never replaces what the owner said.
+            "outdated" if new.from.source < old.from.source => {
+                report.kept.push((old.text, new.text, new.from.origin));
+            }
+            "same" if new.from.source < old.from.source => {
+                db.merge(new.id, old.id)?;
                 report.merged += 1;
             }
+            "outdated" => {
+                db.raise_importance(new.id, old.importance)?;
+                db.supersede(old.id, new.id, new.said)?;
+                report.changed.push((old.text, new.text));
+            }
+            "same" => {
+                db.raise_importance(new.id, old.importance)?;
+                db.merge(old.id, new.id)?;
+                report.merged += 1;
+            }
+            _ => {}
         }
         Ok(())
     }

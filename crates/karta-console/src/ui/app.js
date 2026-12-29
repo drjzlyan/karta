@@ -296,7 +296,7 @@ const pages = {
       const r = await api('GET', `/memory?q=${seg(q.value)}`);
       box.replaceChildren(list(r.facts.map((f) => {
         const el = h('div', { class: 'split' }), who = f.agent || 'Everyone', when = new Date(f.created * 1000).toLocaleDateString();
-        const read = () => el.replaceChildren(h('div', null, f.text, h('small', null, `${who}, ${when}, used ${f.uses} times${f.faded ? ', faded' : ''}`), source(f)), h('button', { type: 'button', class: 'plain', onclick: edit }, 'Edit'));
+        const read = () => el.replaceChildren(h('div', null, f.text, h('small', null, `${who}, ${when}, used ${f.uses} times`), source(f)), h('button', { type: 'button', class: 'plain', onclick: edit }, 'Edit'));
         const edit = () => {
           const t = h('textarea', { class: 'short', value: f.text, 'aria-label': 'Memory' }), l = level(f.importance);
           const save = (label, share, kind) => action(label, async () => { await api('PUT', `/memory/${f.id}`, { text: t.value, importance: Number(l.value), share }); dirty = false; await load(); }, { kind, ok: 'Memory saved' });

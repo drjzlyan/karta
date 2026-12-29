@@ -562,8 +562,8 @@ mod tests {
         let (_d, mut s) = store();
         let ids: Vec<i64> =
             ["Lives in Leuven", "Lives in Ghent", "Lives in Bruges"].map(|t| fact(&mut s, "", t, "")).into();
-        s.replace(ids[0], ids[1]).unwrap();
-        s.replace(ids[1], ids[2]).unwrap();
+        s.supersede(ids[0], ids[1], 5).unwrap();
+        s.merge(ids[1], ids[2]).unwrap();
         for id in &ids {
             let found = s.traces(&[*id], &[]).unwrap();
             assert_eq!(found.facts.iter().map(|f| f.id).collect::<Vec<_>>(), ids);
@@ -683,7 +683,7 @@ mod tests {
         let chat: Vec<String> = s.recent("a", CHAT, 30, 0).unwrap().into_iter().map(|m| m.content).collect();
         assert_eq!(chat, ["Good morning to you", REMOVED, REMOVED, "Thanks, see you tomorrow"]);
         assert_eq!(s.outside("a", CHAT).unwrap().as_deref(), Some("a.com"));
-        assert!(!s.owner_said("a", CHAT, "The code there is 5093").unwrap());
+        assert!(s.owner_said("a", CHAT, "The code there is 5093").unwrap().is_none());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use karta_core::tool::Output;
 use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
 use serde_json::{Value, json};
 
-use crate::{MAX_PROFILE, Memory, Provenance, Source};
+use crate::{Fact, MAX_PROFILE, Memory, NewFact, Provenance, Source};
 
 struct Remember(Arc<Memory>);
 struct Recall(Arc<Memory>);
@@ -27,10 +27,11 @@ fn text<'a>(args: &'a Value, k: &str) -> anyhow::Result<&'a str> {
     args[k].as_str().map(str::trim).filter(|s| !s.is_empty()).with_context(|| format!("missing `{k}`"))
 }
 
-/// The owner's words the agent quotes, if they really typed them here.
-fn quoted(m: &Memory, ctx: &ToolCtx, args: &Value) -> anyhow::Result<Option<String>> {
+/// The owner's words the agent quotes, if they really typed them here, and in
+/// which message.
+fn quoted(m: &Memory, ctx: &ToolCtx, args: &Value) -> anyhow::Result<Option<(String, i64)>> {
     let (Some(quote), Some(origin)) = (args["quote"].as_str(), &ctx.origin) else { return Ok(None) };
-    Ok(m.db().owner_said(&ctx.agent, &origin.key(), quote)?.then(|| quote.trim().to_string()))
+    Ok(m.db().owner_said(&ctx.agent, &origin.key(), quote)?.map(|id| (quote.trim().to_string(), id)))
 }
 
 const QUOTE: &str = "Your owner's exact words this comes from, copied from their message";
@@ -50,6 +51,8 @@ impl Tool for Remember {
                     "importance": {"type": "integer", "minimum": 1, "maximum": 5},
                     "entities": {"type": "array", "items": {"type": "string"}, "description": "People, projects, services it is about"},
                     "shared": {"type": "boolean", "description": "true if the whole team should know (default true)"},
+                    "until": {"type": "string", "description": "The last day it is true, as YYYY-MM-DD, if it ends by itself"},
+                    "replaces": {"type": "array", "items": {"type": "integer"}, "description": "The # numbers of facts this one makes untrue"},
                     "quote": {"type": "string", "description": format!("{QUOTE}. Always give it if they said it; leave it out if they didn't")}
                 },
                 "required": ["fact"]
@@ -75,20 +78,62 @@ impl Tool for Remember {
             .collect();
         let importance = args["importance"].as_f64().unwrap_or(3.0);
         let shared = args["shared"].as_bool().unwrap_or(true);
-        let from = match (quoted(&self.0, ctx, &args)?, ctx.outside()) {
-            (Some(quote), _) => Provenance { source: Source::Owner, quote, ..Default::default() },
+        let quote = quoted(&self.0, ctx, &args)?;
+        let heard_in = quote.as_ref().map(|(_, id)| *id);
+        let from = match (quote, ctx.outside()) {
+            (Some((quote, _)), _) => Provenance { source: Source::Owner, quote, ..Default::default() },
             (None, None) => Provenance { source: Source::Owner, ..Default::default() },
             (None, Some(origin)) => Provenance { source: Source::Outside, origin, ..Default::default() },
         };
+        let until = match args["until"].as_str().filter(|d| !d.trim().is_empty()) {
+            Some(day) => Some(Memory::end_of(day).context("`until` must be a date like 2026-05-08")?),
+            None => None,
+        };
+        if until.is_some_and(|end| end <= self.0.db().now()) {
+            bail!("`until` is in the past");
+        }
         let source = from.source;
-        let id = self.0.remember(&ctx.agent, &fact, importance, entities, shared, from).await?;
-        Ok(if source == Source::Outside {
+        let replaces: Vec<i64> =
+            args["replaces"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        // All of them, before anything changes.
+        for id in &replaces {
+            let Some(old) = self.0.db().fact(&ctx.agent, *id)? else { bail!("no fact #{id}") };
+            if source < old.from.source {
+                bail!(
+                    "nothing saved: #{id} counts more than what you read outside. If your owner said that it changed, call this \
+                     again with their exact words in `quote`"
+                );
+            }
+        }
+        let agent = ctx.agent.clone();
+        let new =
+            NewFact { agent, text: fact, importance, entities, from, until, heard_in, ..Default::default() };
+        let id = self.0.save_new(new, shared).await?;
+        let mut out = if source == Source::Outside {
             format!(
                 "remembered (#{id}) for you only, as learned from outside text. If your owner said it, call this again with their exact words in `quote`."
             )
         } else {
             format!("remembered (#{id})")
-        })
+        };
+        let db = self.0.db();
+        for old in replaces.into_iter().filter(|old| *old != id) {
+            db.supersede(old, id, db.now())?;
+            db.compared(id, old)?;
+            out.push_str(&format!(", replaced #{old}"));
+        }
+        let similar = db.uncompared(&ctx.agent, id)?;
+        if !similar.is_empty() {
+            out.push_str("\nYou also have:\n");
+            for f in &similar {
+                if f.from.source == Source::Outside {
+                    ctx.expose(&f.from.origin);
+                }
+                out.push_str(&format!("#{} {}\n", f.id, Memory::line(f)));
+            }
+            out.push_str("If the new fact makes one of them untrue, call this again with the same `fact` and that number in `replaces`.");
+        }
+        Ok(out)
     }
 }
 
@@ -110,20 +155,34 @@ impl Tool for Recall {
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         let q = text(&args, "query")?;
-        let facts = self.0.recall(&ctx.agent, q, 12).await?;
+        let mut facts: Vec<Fact> =
+            self.0.recall(&ctx.agent, q, 12, true).await?.into_iter().map(|f| f.fact).collect();
         for f in facts.iter().take(5) {
-            self.0.db().strengthen(f.id, 0.2)?;
+            self.0.db().used(f.id)?;
         }
-        let mut out = String::new();
-        for f in &facts {
+        let expose = |f: &Fact| {
             if f.from.source == Source::Outside {
                 ctx.expose(&f.from.origin);
             }
-            out.push_str(&format!("#{} {}\n", f.id, Memory::line(f)));
-        }
+        };
         let chat = ctx.origin.as_ref().map(|o| o.key());
         let from = self.0.first_in_view(&ctx.agent, chat.as_deref().unwrap_or_default());
         let said = self.0.db().search_episodes(&ctx.agent, q, 6, chat.as_deref().map(|c| (c, from)))?;
+        // Messages may name someone whom only a newer fact knows more about.
+        let named: Vec<&str> = said.iter().map(|e| e.text.as_str()).collect();
+        let about = self.0.db().about(&ctx.agent, &named.join("\n"), 3)?;
+        let known: Vec<i64> = facts.iter().map(|f| f.id).collect();
+        facts.extend(about.into_iter().filter(|f| !known.contains(&f.id)));
+        let mut out = String::new();
+        for f in &facts {
+            expose(f);
+            out.push_str(&format!("#{} {}\n", f.id, Memory::line(f)));
+            let older = self.0.db().versions(&ctx.agent, f.id)?;
+            for old in older.iter().take(3) {
+                expose(old);
+                out.push_str(&Memory::before(old));
+            }
+        }
         if !said.is_empty() {
             out.push_str("\nFrom past conversations:\n");
             for e in said {
@@ -133,7 +192,25 @@ impl Tool for Recall {
                     None => ctx.expose("earlier messages"),
                 }
                 let t: String = e.text.chars().take(400).collect();
-                out.push_str(&format!("[{}] {}: {t}\n", Memory::day(e.ts), e.role));
+                let now = self.0.db().changed_since(&e)?;
+                let now = now.map(|f| {
+                    expose(&f);
+                    let text = f.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    format!(" (since changed: {text}, {})", Memory::day(f.said))
+                });
+                // What an agent wrote after reading a page may come from there.
+                let from = match e.outside.as_deref() {
+                    Some(from) if e.typed.is_none() && !from.is_empty() => {
+                        format!(" (after outside text: {from})")
+                    }
+                    _ => String::new(),
+                };
+                out.push_str(&format!(
+                    "[{}] {}{from}: {t}{}\n",
+                    Memory::day(e.ts),
+                    e.role,
+                    now.unwrap_or_default()
+                ));
             }
         }
         Ok(if out.is_empty() { "nothing found".into() } else { out })

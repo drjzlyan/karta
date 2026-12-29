@@ -254,15 +254,10 @@ mod tests {
     /// nothing may come onto it.
     const GAPS: &[&str] = &[
         "who has the key of the meter cupboard", // only the start of a message is shown
-        "what the kid plays",
-        "who does the books", // too different to be compared, so both stay
         "the first week of June",
         "a Saturday in March",
         "the breakdown in April",
         "a date in a note",
-        "the day the workshop is closed", // messages found don't say that a page is behind them
-        "the temperature of the glue",
-        "the insurance of the workshop",
     ];
 
     #[tokio::test]

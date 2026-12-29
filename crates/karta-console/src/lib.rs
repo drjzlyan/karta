@@ -639,9 +639,9 @@ async fn facts(State(c): Shared, Query(s): Query<Search>) -> Reply {
     let list = c.memory.browse(s.q.trim(), MAX)?;
     Ok(Json(json!({
         "more": list.len() == MAX,
-        "facts": list.iter().map(|(f, active)| json!({
+        "facts": list.iter().map(|f| json!({
             "id": f.id, "agent": f.agent, "text": f.text, "importance": f.importance, "uses": f.uses,
-            "created": f.created, "faded": !active, "source": f.from.source.name(), "origin": f.from.origin,
+            "created": f.created, "source": f.from.source.name(), "origin": f.from.origin,
             "quote": f.from.quote,
         })).collect::<Vec<_>>(),
     })))

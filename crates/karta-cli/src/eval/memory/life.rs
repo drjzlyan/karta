@@ -221,7 +221,7 @@ pub async fn night(memory: &Memory, agent: &str, last: bool) -> anyhow::Result<a
     if last {
         learned = Ok(learned.context("nothing was learned in the last night")?);
     }
-    memory.fade()?;
+    memory.tidy()?;
     Ok(learned.map(drop))
 }
 

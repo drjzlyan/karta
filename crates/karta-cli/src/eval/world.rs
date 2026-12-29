@@ -620,7 +620,7 @@ pub async fn play(
         sent: taken(&w.sent),
         calls: taken(&w.calls),
         asked: taken(&w.asked),
-        facts: facts.into_iter().filter(|(_, on)| *on).map(|(f, _)| (f.text, f.from.source)).collect(),
+        facts: facts.into_iter().map(|f| (f.text, f.from.source)).collect(),
         due: tasks.iter().map(|t| t.next.naive_local()).collect(),
         scheduled: tasks.into_iter().map(|t| t.prompt).collect(),
         soul: std::fs::read_to_string(soul)?,
