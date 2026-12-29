@@ -447,7 +447,7 @@ const pages = {
         field('Contents', t), h('div', { class: 'row save' }, action('Save changes', async () => { await api('PUT', '/config', { text: t.value, was: text }); go('#/settings/file'); }, { kind: 'main', ok: 'Changes saved' }))];
     }
     const s = await api('GET', '/settings');
-    const what = { main: 'Thinking and planning', small: 'Quick jobs', vision: 'Looking at images', background: 'Work at night', embedding: 'Searching memory' };
+    const what = { main: 'Thinking and planning', small: 'Quick jobs', vision: 'Looking at images', background: 'Learning from chats', embedding: 'Searching memory' };
     // Only what can be chosen; what is chosen already stays in the list.
     const fill = (select, offer, now) => {
       const all = now && !offer.includes(now) ? [now, ...offer] : offer, none = option('', 'Choose a model', now || '');
@@ -460,7 +460,7 @@ const pages = {
     const fillAll = (offer, now) => { for (const [r, i] of models) fill(i, { embedding: offer.search, vision: offer.vision }[r] || offer.chat, now[r]); if (offer.type_search) models.find(([r]) => r === 'embedding')[1].append(option('?', 'Another model of the provider…', '')); typing(); };
     const models = Object.keys(s.models).map((r) => [r, h('select', { onchange: () => typing() })]);
     fillAll(s.offer, s.models);
-    const sleep = h('input', { type: 'time', value: s.automation.sleep_at }), beat = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.heartbeat_minutes }), doc = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.doctor_hours });
+    const sleep = h('input', { type: 'time', value: s.automation.sleep_at }), learn = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.learn_after_minutes }), beat = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.heartbeat_minutes }), doc = h('input', { type: 'number', inputmode: 'numeric', min: 0, value: s.automation.doctor_hours });
     const rpm = h('input', { type: 'number', inputmode: 'numeric', min: 1, value: s.requests_per_minute }), wait = h('input', { type: 'number', inputmode: 'numeric', min: 30, value: s.approval_timeout_secs });
     // A server of the owner's own is only in config.toml.
     const kinds = s.providers.some((p) => p.kind === s.provider) ? s.providers : [...s.providers, { kind: s.provider, title: 'Your own server' }];
@@ -484,11 +484,11 @@ const pages = {
       other,
       field('Model calls per minute, at most', rpm),
       h('h2', null, 'On its own'),
-      field('Sort memories every night at', sleep, 'Empty turns this off.'), field('Go through checklists every … minutes', beat, '0 turns this off. Each time uses model calls.'),
+      field('Sort memories every night at', sleep, 'Empty turns this off, and all learning from chats.'), field('Learn from a chat once it is quiet for … minutes', learn, '0: only at night. Each time uses model calls, which some providers bill.'), field('Go through checklists every … minutes', beat, '0 turns this off. Each time uses model calls.'),
       field('Check its own health every … hours', doc, '0 turns this off.'),
       h('h2', null, 'Approvals'), field('Wait for your answer, in seconds', wait, 'After this, the action is refused.'),
       h('div', { class: 'row save' }, action('Save changes', async () => {
-        await api('PUT', '/settings', { provider: provider.value, models: Object.fromEntries(models.map(([r, i]) => [r, i.value === '?' ? other.value.trim() : i.value])), automation: { sleep_at: sleep.value, heartbeat_minutes: Number(beat.value), doctor_hours: Number(doc.value) }, requests_per_minute: Number(rpm.value), approval_timeout_secs: Number(wait.value) });
+        await api('PUT', '/settings', { provider: provider.value, models: Object.fromEntries(models.map(([r, i]) => [r, i.value === '?' ? other.value.trim() : i.value])), automation: { sleep_at: sleep.value, learn_after_minutes: Number(learn.value), heartbeat_minutes: Number(beat.value), doctor_hours: Number(doc.value) }, requests_per_minute: Number(rpm.value), approval_timeout_secs: Number(wait.value) });
         go('#/settings');
       }, { kind: 'main', ok: 'Changes saved' }), h('a', { class: 'button', href: '#/settings/file' }, 'Edit config.toml')),
       h('h2', null, 'Access'), h('p', null, `Address: ${s.address}`), h('p', null, `Linked Tailscale logins: ${s.logins.join(', ') || 'none'}. Send /setup to your lead bot to link another device.`),

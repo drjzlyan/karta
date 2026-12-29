@@ -16,6 +16,7 @@ use karta_core::notify::{Button, Notice, Notifier};
 use karta_core::secret::parse_handle;
 use karta_core::team::HandoffWatcher;
 use karta_core::{Agent, Incoming, Origin, SecretStore, Situation};
+use karta_memory::Changes;
 use karta_onboard::doctor::{self, Level};
 use karta_scheduler::{Fire, Task};
 use secrecy::ExposeSecret;
@@ -126,8 +127,31 @@ impl Daemon {
             while chrono::Local::now() < next {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
-            if let Some(note) = consolidate(&self.rt).await {
-                self.tell_owners(&note).await;
+            let night = consolidate(&self.rt).await;
+            if let Some(text) = night.note.clone()
+                && self.notify_owners(Notice { text, ..Default::default() }).await
+            {
+                night.told(&self.rt);
+            }
+        }
+    }
+
+    /// Learn from chats soon after they end, so that all agents know by midday
+    /// what was said in the morning.
+    async fn learn_by_day(self: Arc<Self>) {
+        let Some(pause) = self.rt.config.automation.learn_after() else { return };
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            for a in &self.rt.agents {
+                if self.rt.provider.saving() {
+                    break;
+                }
+                let name = &a.file.name;
+                match self.rt.memory.learn_quiet(name, pause).await {
+                    Ok(true) => info!(agent = %name, "learned from a chat"),
+                    Ok(false) => {}
+                    Err(e) => warn!(agent = %name, "could not learn from a chat, will try again: {e:#}"),
+                }
             }
         }
     }
@@ -209,9 +233,26 @@ impl Daemon {
     }
 }
 
-/// The nightly memory work for all agents. Returns a note for the owner if
-/// something should be checked. About new rules they hear separately.
-pub async fn consolidate(rt: &Runtime) -> Option<String> {
+/// What the owner should know in the morning.
+pub struct Night {
+    pub note: Option<String>,
+    changes: Option<Changes>,
+}
+
+impl Night {
+    /// The note has arrived. Until then, what changed is told again.
+    pub fn told(&self, rt: &Runtime) {
+        if let Some(c) = &self.changes
+            && let Err(e) = rt.memory.changes_told(c)
+        {
+            error!("could not note that the owner knows what changed: {e:#}");
+        }
+    }
+}
+
+/// The nightly memory work for all agents. The note is about what the owner
+/// should check, also from the day. About new rules they hear separately.
+pub async fn consolidate(rt: &Runtime) -> Night {
     let mut notes = Vec::new();
     let mut full = None;
     // Before anything is learned: new facts are compared by it.
@@ -227,11 +268,15 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
         match rt.memory.sleep(name).await {
             Ok(r) => {
                 info!(agent = %name, learned = r.learned.len(), merged = r.merged, changed = r.changed.len(), "memory consolidated");
-                notes.extend(r.note());
             }
-            Err(e) => error!(agent = %name, "memory consolidation failed, will continue tomorrow: {e:#}"),
+            Err(e) => error!(agent = %name, "memory consolidation failed, will continue later: {e:#}"),
         }
     }
+    let changes = rt.memory.changes_note().unwrap_or_else(|e| {
+        error!("could not read what changed: {e:#}");
+        None
+    });
+    notes.extend(changes.iter().map(|c| c.text.clone()));
     for a in &rt.agents {
         // Most rules are for all of them, so one question is enough.
         match rt.memory.rules_note(&a.file.name) {
@@ -247,7 +292,7 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
     if let Err(e) = rt.memory.tidy() {
         error!("tidying the memory's files failed: {e:#}");
     }
-    (!notes.is_empty()).then(|| notes.join("\n"))
+    Night { note: (!notes.is_empty()).then(|| notes.join("\n")), changes }
 }
 
 #[async_trait]
@@ -630,6 +675,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
         s.rt.scheduler.clone().run(s.clone()).await
     });
     tokio::spawn(d.clone().nightly());
+    tokio::spawn(d.clone().learn_by_day());
     tokio::spawn(d.clone().heartbeat());
     tokio::spawn(d.clone().checkups());
     tokio::spawn(d.clone().quota_watch());

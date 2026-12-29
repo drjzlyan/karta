@@ -223,9 +223,11 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
         Cmd::Mcp => mcp(paths).await,
         Cmd::Sleep => {
             let rt = Runtime::load(paths).await?;
-            if let Some(note) = daemon::consolidate(&rt).await {
+            let night = daemon::consolidate(&rt).await;
+            if let Some(note) = &night.note {
                 println!("{note}");
             }
+            night.told(&rt);
             let rules = rt.memory.untold_rules()?.len();
             if rules > 0 {
                 println!(

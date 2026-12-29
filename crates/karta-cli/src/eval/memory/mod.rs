@@ -1,5 +1,5 @@
 //! How well do agents remember? An invented owner's six months are replayed,
-//! night by night, and then there are questions about them.
+//! with every pause and every night, and then there are questions about them.
 //!
 //! [`search`] needs no model: a perfect learner takes its place, so only what
 //! memory keeps and finds is tested. How time passes, how learning happens and
@@ -29,9 +29,10 @@ use crate::runtime::open_memory;
 use life::{Life, TEXT, TODAY};
 use questions::{CHECKS, QUESTIONS, clauses, mentions};
 
-/// Background requests for one life, for the estimate: one for each day with
-/// chats, and one more if facts must be compared.
-pub const NIGHTS: usize = 160;
+/// Background requests for one life, for the estimate: a learner without mistakes
+/// needs about 100 for the chats and 45 to compare facts, and real ones find more
+/// to compare.
+pub const NIGHTS: usize = 250;
 
 /// What was learned from the six months, going by the ordinary questions. Models
 /// choose their own words, so this is a rough count; `facts` is there to be read.

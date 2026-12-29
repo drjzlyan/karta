@@ -264,8 +264,12 @@ fn default_approval_timeout() -> u64 {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AutomationConfig {
-    /// Local time (HH:MM) of the nightly memory consolidation; empty = off.
+    /// Local time (HH:MM) of the nightly memory consolidation; empty = nothing
+    /// is learned from chats, by day either.
     pub sleep_at: String,
+    /// Learn from a chat once it was quiet for this many minutes; 0 = only at
+    /// night (each time uses model calls).
+    pub learn_after_minutes: u64,
     /// Every this many minutes, agents with a `HEARTBEAT.md` go through it.
     /// 0 = off (each run uses model calls).
     pub heartbeat_minutes: u64,
@@ -275,7 +279,15 @@ pub struct AutomationConfig {
 
 impl Default for AutomationConfig {
     fn default() -> Self {
-        Self { sleep_at: "03:30".into(), heartbeat_minutes: 0, doctor_hours: 6 }
+        Self { sleep_at: "03:30".into(), learn_after_minutes: 15, heartbeat_minutes: 0, doctor_hours: 6 }
+    }
+}
+
+impl AutomationConfig {
+    /// How long a chat is quiet before Karta learns from it. `None`: not by day.
+    pub fn learn_after(&self) -> Option<std::time::Duration> {
+        let on = self.learn_after_minutes > 0 && !self.sleep_at.is_empty();
+        on.then(|| std::time::Duration::from_secs(self.learn_after_minutes.saturating_mul(60)))
     }
 }
 
@@ -469,6 +481,16 @@ mod tests {
             toml::from_str(&toml::to_string(&KartaConfig { models: own, ..Default::default() }).unwrap())
                 .unwrap();
         assert_eq!(all.models.list("main"), ["m", "b", "s"]);
+    }
+
+    #[test]
+    fn learning_by_day_can_be_turned_off() {
+        let of = |text: &str| toml::from_str::<KartaConfig>(text).unwrap().automation.learn_after();
+        let quarter = Some(std::time::Duration::from_secs(900));
+        assert_eq!(of(""), quarter);
+        assert_eq!(of("[automation]\nsleep_at = \"04:00\"\n"), quarter, "from before there was this");
+        assert_eq!(of("[automation]\nlearn_after_minutes = 0\n"), None);
+        assert_eq!(of("[automation]\nsleep_at = \"\"\n"), None, "the owner turned learning off");
     }
 
     #[test]
