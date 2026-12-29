@@ -12,7 +12,7 @@ use karta_channels::telegram::{
 };
 use karta_core::config::KartaPaths;
 use karta_core::guard::{ApprovalBroker, ApprovalGuard};
-use karta_core::notify::{Button, Notice};
+use karta_core::notify::{Button, Notice, Notifier};
 use karta_core::secret::parse_handle;
 use karta_core::team::HandoffWatcher;
 use karta_core::{Agent, Incoming, Origin, SecretStore, Situation};
@@ -48,10 +48,19 @@ pub struct Daemon {
 impl Daemon {
     /// Tell every owner something, through the lead's bot.
     async fn tell_owners(&self, text: &str) {
+        self.notify_owners(Notice { text: text.into(), ..Default::default() }).await;
+    }
+
+    async fn notify_owners(&self, n: Notice) {
         let Some(lead) = self.members.get(&self.lead) else { return };
         for o in self.owners.all().await {
             let origin = Origin::new("telegram", &self.lead, o.to_string());
-            if let Err(e) = lead.notifier.deliver(&origin, text).await {
+            let sent = match n.buttons.is_empty() {
+                // This may be long.
+                true => lead.notifier.deliver(&origin, &n.text).await,
+                false => lead.notifier.notify(&origin, n.clone()).await,
+            };
+            if let Err(e) = sent {
                 warn!("could not reach an owner: {e:#}");
             }
         }
@@ -94,8 +103,8 @@ impl Daemon {
             while chrono::Local::now() < next {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
-            if let Some(note) = consolidate(&self.rt).await {
-                self.tell_owners(&note).await;
+            for note in consolidate(&self.rt).await {
+                self.notify_owners(note).await;
             }
         }
     }
@@ -177,10 +186,12 @@ impl Daemon {
     }
 }
 
-/// The nightly memory work for all agents. Returns a note for the owner if
-/// something should be checked.
-pub async fn consolidate(rt: &Runtime) -> Option<String> {
+/// The nightly memory work for all agents. Returns notes for the owner: one if
+/// something should be checked, and new rules, which they can undo.
+pub async fn consolidate(rt: &Runtime) -> Vec<Notice> {
     let mut notes = Vec::new();
+    let mut rules = Vec::new();
+    let mut full = None;
     // Before anything is learned: new facts are compared by it.
     if let Some(search) = &rt.search {
         match search.choose(&rt.memory).await {
@@ -195,10 +206,20 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
             Ok(r) => {
                 info!(agent = %name, learned = r.learned.len(), merged = r.merged, changed = r.changed.len(), "memory consolidated");
                 notes.extend(r.note());
+                rules.extend(karta_memory::notices(&r.found, true));
+                rules.extend(karta_memory::notices(&r.rules, false));
             }
             Err(e) => error!(agent = %name, "memory consolidation failed, will continue tomorrow: {e:#}"),
         }
     }
+    for a in &rt.agents {
+        // Most rules are for all of them, so one question is enough.
+        match rt.memory.rules_note(&a.file.name) {
+            Ok(note) => full = full.or(note),
+            Err(e) => error!("could not read the rules: {e:#}"),
+        }
+    }
+    notes.extend(full);
     match rt.memory.learner_note() {
         Ok(note) => notes.extend(note),
         Err(e) => error!("could not see which model did the nightly work: {e:#}"),
@@ -206,7 +227,8 @@ pub async fn consolidate(rt: &Runtime) -> Option<String> {
     if let Err(e) = rt.memory.tidy() {
         error!("tidying the memory's files failed: {e:#}");
     }
-    (!notes.is_empty()).then(|| notes.join("\n"))
+    let text = (!notes.is_empty()).then(|| Notice { text: notes.join("\n"), ..Default::default() });
+    text.into_iter().chain(rules).collect()
 }
 
 #[async_trait]
@@ -433,6 +455,9 @@ impl CommandHandler for Commands {
     }
 
     async fn pressed(&self, data: &str) -> Option<String> {
+        if let Some(answer) = self.0.get()?.rt.memory.pressed(data) {
+            return Some(answer);
+        }
         let id = karta_scheduler::cancel_pressed(data)?;
         Some(match self.0.get()?.rt.scheduler.cancel_any(id) {
             Ok(true) => "Task cancelled ✅".into(),

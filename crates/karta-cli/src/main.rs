@@ -223,8 +223,8 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
         Cmd::Mcp => mcp(paths).await,
         Cmd::Sleep => {
             let rt = Runtime::load(paths).await?;
-            if let Some(note) = daemon::consolidate(&rt).await {
-                println!("{note}");
+            for note in daemon::consolidate(&rt).await {
+                println!("{}", note.text);
             }
             rt.chat.notes().iter().for_each(|n| println!("{n}"));
             Ok(())

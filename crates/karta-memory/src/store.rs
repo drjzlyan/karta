@@ -61,6 +61,8 @@ CREATE TABLE compare(new INTEGER NOT NULL, old INTEGER NOT NULL, tries INTEGER N
 -- nothing fades any more
 INSERT INTO compare(new, old) SELECT id, 0 FROM facts WHERE status='faded';
 UPDATE facts SET status='active', strength=max(strength, 1) WHERE status='faded';
+-- some of them are rules
+INSERT OR REPLACE INTO state SELECT 'find_rules', '1' WHERE EXISTS(SELECT 1 FROM facts);
 "];
 
 /// A chat is loaded again with messages of this many seconds, at most.
@@ -873,6 +875,56 @@ impl Store {
         Ok(())
     }
 
+    /// The owner's rules for this agent.
+    pub fn rules(&self, agent: &str) -> anyhow::Result<Vec<Fact>> {
+        Ok(self.facts(agent)?.into_iter().filter(|f| f.rule).collect())
+    }
+
+    /// What the owner said in their own words, of all agents, and isn't a rule.
+    pub fn maybe_rules(&self) -> anyhow::Result<Vec<Fact>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {FACT_COLS} FROM facts f WHERE f.status = 'active' AND f.rule = 0 AND f.source = 'owner' AND f.quote != ''
+             AND f.until IS NULL ORDER BY f.id"
+        ))?;
+        Ok(st.query_map([], row_to_fact)?.collect::<Result<_, _>>()?)
+    }
+
+    pub fn make_rule(&self, id: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET rule = 1 WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// The owner didn't mean it as a rule. What it replaced holds again. If it
+    /// was `found` among the facts, it goes on as one. `false`: there is no such
+    /// rule any more.
+    pub fn undo_rule(&mut self, id: i64, created: i64, found: bool) -> anyhow::Result<bool> {
+        let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // It stays as a hidden row, or the night would learn it again.
+        let status = if found { "active" } else { "undone" };
+        let n = tx.execute(
+            "UPDATE facts SET rule = 0, status = ?3 WHERE id = ?1 AND created = ?2 AND rule = 1 AND status = 'active'",
+            params![id, created, status],
+        )?;
+        if n > 0 && !found {
+            tx.execute(
+                "UPDATE facts SET status = 'active', ended = NULL, replaced_by = NULL WHERE replaced_by = ?",
+                [id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Did the owner undo a rule with this quote from this message?
+    pub fn undone(&self, episode: i64, quote: &str) -> anyhow::Result<bool> {
+        let mut st = self.db.prepare_cached(
+            "SELECT f.quote FROM facts f JOIN sources s ON s.fact = f.id WHERE s.episode = ? AND f.status = 'undone'",
+        )?;
+        let undone = st.query_map([episode], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        let quote = plain(quote);
+        Ok(undone.iter().map(|q| plain(q)).any(|q| q.contains(&quote) || quote.contains(&q)))
+    }
+
     /// The message a fact comes from.
     pub fn heard_in(&self, id: i64, episode: i64) -> anyhow::Result<()> {
         self.db.execute("INSERT OR IGNORE INTO sources VALUES(?, ?)", [id, episode])?;
@@ -997,6 +1049,11 @@ impl Store {
 
     pub fn get_state(&self, key: &str) -> anyhow::Result<Option<String>> {
         Ok(self.db.query_row("SELECT value FROM state WHERE key=?", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn drop_state(&self, key: &str) -> anyhow::Result<()> {
+        self.db.execute("DELETE FROM state WHERE key=?", [key])?;
+        Ok(())
     }
 
     pub fn set_state(&self, key: &str, value: &str) -> anyhow::Result<()> {
@@ -1218,6 +1275,9 @@ INSERT INTO state VALUES('consolidated:a', '1');
         // Nobody compared it with what was learned since.
         assert_eq!(count(&s, "SELECT count(*) FROM compare WHERE new = 2 AND old = 0"), 1);
         assert_eq!(count(&s, "SELECT count(*) FROM compare"), 1);
+        // The rules among them are found in the first night.
+        assert_eq!(s.get_state("find_rules").unwrap().as_deref(), Some("1"));
+        assert_eq!(store().1.get_state("find_rules").unwrap(), None, "not in a new database");
         assert!(d.path().join("memory.v1.db").exists());
     }
 

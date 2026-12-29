@@ -9,6 +9,7 @@ use karta_core::tool::Output;
 use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
 use serde_json::{Value, json};
 
+use crate::rules;
 use crate::{Fact, MAX_PROFILE, Memory, NewFact, Provenance, Source};
 
 struct Remember(Arc<Memory>);
@@ -42,7 +43,8 @@ impl Tool for Remember {
         ToolSpec {
             name: "remember".into(),
             description: "Save a lasting fact right away: a preference, decision, correction or how something is set up. Everyday \
-                          conversation is remembered on its own, so use this for what must not be lost."
+                          conversation is remembered on its own, so use this for what must not be lost. If your owner tells you how \
+                          to do your work from now on, save it with `rule`: every agent then sees it with every message."
                 .into(),
             parameters: json!({
                 "type": "object",
@@ -51,6 +53,7 @@ impl Tool for Remember {
                     "importance": {"type": "integer", "minimum": 1, "maximum": 5},
                     "entities": {"type": "array", "items": {"type": "string"}, "description": "People, projects, services it is about"},
                     "shared": {"type": "boolean", "description": "true if the whole team should know (default true)"},
+                    "rule": {"type": "boolean", "description": "true for a lasting instruction about how you do your work, like \"write mails in Dutch from now on\". Not for a wish for this once, and not for facts about people or things. Needs `quote`"},
                     "until": {"type": "string", "description": "The last day it is true, as YYYY-MM-DD, if it ends by itself"},
                     "replaces": {"type": "array", "items": {"type": "integer"}, "description": "The # numbers of facts this one makes untrue"},
                     "quote": {"type": "string", "description": format!("{QUOTE}. Always give it if they said it; leave it out if they didn't")}
@@ -92,6 +95,10 @@ impl Tool for Remember {
         if until.is_some_and(|end| end <= self.0.db().now()) {
             bail!("`until` is in the past");
         }
+        let rule = args["rule"].as_bool() == Some(true);
+        if rule && let Err(why) = rules::check(&fact, &from, ctx.outside().is_some()) {
+            bail!("nothing saved: {why}");
+        }
         let source = from.source;
         let replaces: Vec<i64> =
             args["replaces"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
@@ -104,11 +111,22 @@ impl Tool for Remember {
                      again with their exact words in `quote`"
                 );
             }
+            if old.rule && !rule {
+                bail!(
+                    "nothing saved: #{id} is your owner's rule. Only another `rule` in their exact words replaces it"
+                );
+            }
+            if old.rule && old.agent.is_empty() && !shared {
+                bail!(
+                    "nothing saved: #{id} is a rule for all agents. One only for you goes before it; leave out `replaces`"
+                );
+            }
         }
         let agent = ctx.agent.clone();
         let new =
             NewFact { agent, text: fact, importance, entities, from, until, heard_in, ..Default::default() };
-        let id = self.0.save_new(new, shared).await?;
+        let id =
+            if rule { self.0.save_rule(new, shared).await? } else { self.0.save_new(new, shared).await? };
         let mut out = if source == Source::Outside {
             format!(
                 "remembered (#{id}) for you only, as learned from outside text. If your owner said it, call this again with their exact words in `quote`."
@@ -116,12 +134,27 @@ impl Tool for Remember {
         } else {
             format!("remembered (#{id})")
         };
-        let db = self.0.db();
         for old in replaces.into_iter().filter(|old| *old != id) {
+            let db = self.0.db();
             db.supersede(old, id, db.now())?;
             db.compared(id, old)?;
             out.push_str(&format!(", replaced #{old}"));
         }
+        if rule {
+            let saved = self.0.db().fact(&ctx.agent, id)?.context("the rule is gone")?;
+            out.push_str(" as a rule. Your owner got a note about it");
+            for n in rules::notices(std::slice::from_ref(&saved), false) {
+                let origin = ctx.origin.as_ref().context("no chat")?;
+                if let Err(e) = ctx.notifier.notify(origin, n).await {
+                    self.0.db().undo_rule(id, saved.created, false)?;
+                    return Err(e.context("not saved, because I couldn't tell the owner about it"));
+                }
+            }
+            if !rules::fit(&self.0.db().rules(&ctx.agent)?) {
+                out.push_str(". The list of rules is full now: ask your owner which to merge or remove");
+            }
+        }
+        let db = self.0.db();
         let similar = db.uncompared(&ctx.agent, id)?;
         if !similar.is_empty() {
             out.push_str("\nYou also have:\n");
