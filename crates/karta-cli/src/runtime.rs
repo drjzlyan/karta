@@ -78,6 +78,7 @@ pub struct Parts {
 pub async fn connect(paths: &KartaPaths) -> anyhow::Result<(KartaConfig, Arc<FileVault>, Arc<Backend>)> {
     let config =
         KartaConfig::load(&paths.config_file()).context("no config found; run `karta onboard` first")?;
+    config.models.main()?;
     let (vault, _) = FileVault::open_in(&paths.home, false)?;
     let vault = Arc::new(vault);
 
@@ -372,7 +373,8 @@ mod tests {
 
     async fn runtime(dir: &std::path::Path, agent_toml: &str) -> Runtime {
         let paths = KartaPaths::at(dir.join("home"));
-        let cfg = KartaConfig { workspace: dir.join("ws").display().to_string(), ..Default::default() };
+        let mut cfg = KartaConfig { workspace: dir.join("ws").display().to_string(), ..Default::default() };
+        cfg.models.choose("main", &["m".into()]);
         cfg.save(&paths.config_file()).unwrap();
         let (vault, _) = FileVault::open_in(&paths.home, true).unwrap();
         vault

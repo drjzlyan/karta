@@ -71,12 +71,7 @@
 - Every step can be run again on its own (`karta onboard tailscale`, `karta onboard models`, …). Answers are saved in `~/.karta/` or `/etc/karta/config.toml`, and it can run without prompts for scripted installs (`--non-interactive --config file.toml`).
 - 1. System checks: Ubuntu version, the `karta` user, the systemd unit, `bubblewrap`, Chromium, free ports. It installs what's missing with your approval.
 - 2. Synthetic API key: typed into a hidden terminal prompt and saved straight to the vault as `secret://synthetic`. It is checked with a `/models` call and `/quotas`, which also show your plan (Standard) and rate limits.
-- 3. Choosing models: the wizard gets the live list from `/models` and lets you pick one model per role, with suggested defaults.
-  - main agent: `syn:large:text`
-  - cheap jobs: `syn:small:text`
-  - vision/screenshots: `syn:large:vision`
-  - background/sleep: `infinite:*`
-  - embeddings: `nomic-embed-text-v1.5`
+- 3. Choosing models: the wizard gets the live list from `/models` and lets you pick one list for all tasks, or one for each. Nothing is picked for you. Memory search has its own list.
   - It then runs a quick tool-calling test on each chosen model and shows pass/fail and how long it took, so you can switch before committing. You can change models later with `karta models` or the Telegram command `/model`.
 - 4. Workspace: creates `~/karta-workspace/` with `skills/`, `mcp.toml`, `memory/`, `projects/` and `agents/`. It asks: one agent, or a team?
   - One agent: `agents/main/` with `SOUL.md`, `agent.toml` (model, tools, skills, secret scopes).

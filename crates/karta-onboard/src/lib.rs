@@ -253,7 +253,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         return rerun_with_sudo(&only, dry_run);
     }
     let mut ob = Onboard::new(paths, dry_run)?;
-    let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
+    let mut steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
     println!(
         "Karta onboarding{}. You can stop at any time and re-run a single step later with `karta onboard <step>`.",
         if dry_run {
@@ -262,8 +262,9 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             ""
         }
     );
-    let total = steps.len();
-    for (i, step) in steps.into_iter().enumerate() {
+    let mut i = 0;
+    while let Some(&step) = steps.get(i) {
+        let total = steps.len();
         ui::heading(i + 1, total, step.title());
         let r = match step {
             Step::System => steps::system::run(&mut ob).await,
@@ -289,7 +290,14 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
                     step.name()
                 );
             }
+        } else if step == Step::Provider
+            && !steps[i..].contains(&Step::Models)
+            && !ob.cfg.models.missing().is_empty()
+        {
+            // Nothing works until the owner has chosen.
+            steps.insert(i + 1, Step::Models);
         }
+        i += 1;
     }
     println!("\nDone. Run `karta doctor` any time to re-check the setup.");
     Ok(())

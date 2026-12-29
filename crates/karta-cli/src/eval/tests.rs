@@ -89,7 +89,14 @@ impl Provider for Script {
 
 pub fn setup() -> Setup {
     let mut config = KartaConfig::default();
-    config.models.roles.insert("embedding".into(), NO_EMBEDDING.into());
+    let models = [
+        ("main", "syn:large:text"),
+        ("small", "syn:small:text"),
+        ("vision", "syn:large:vision"),
+        ("background", "infinite:small:vision"),
+        ("embedding", NO_EMBEDDING),
+    ];
+    config.models.roles = models.map(|(r, m)| (r.into(), m.into())).into();
     // Nobody listens there: a request that isn't scripted fails.
     config.provider.base_url = "http://127.0.0.1:9/v1".into();
     let provider = Arc::new(Backend::from_config(&config, "unused".to_string().into()).unwrap());

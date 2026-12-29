@@ -113,6 +113,12 @@ pub fn select(prompt: &str, items: &[String], default: usize) -> anyhow::Result<
     })
 }
 
+/// Like [`select`], but nothing is marked: Enter alone chooses nothing.
+pub fn pick(prompt: &str, items: &[String]) -> anyhow::Result<usize> {
+    need_person(prompt)?;
+    ask(|| Select::with_theme(&theme()).with_prompt(prompt).items(items).interact())
+}
+
 /// Wait for Enter (used while the user does something in a browser/app).
 pub fn pause(prompt: &str) -> anyhow::Result<()> {
     need_person(prompt)?;

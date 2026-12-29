@@ -11,17 +11,15 @@ use anyhow::{Context, bail};
 use karta_channels::Owners;
 use karta_channels::telegram::make_bot;
 use karta_core::SecretStore;
-use karta_core::config::{BUILT_IN_EMBEDDING, KartaPaths, expand_tilde, load_agents};
+use karta_core::config::{CHAT_ROLES, KartaPaths, MODEL_ROLES, ModelsConfig, expand_tilde, load_agents};
 use karta_core::secret::parse_handle;
-use karta_providers::{Backend, Kind, choice, switch_to};
+use karta_providers::{Backend, Kind, choice, forget_models, switch_to};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use teloxide::prelude::Requester;
 
 use crate::team::{self, MemberSpec, TeamSpec};
 use crate::{Onboard, Step, hand_back, steps, ui};
-
-const ROLES: [&str; 5] = ["main", "small", "vision", "background", "embedding"];
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields, default)]
@@ -52,6 +50,21 @@ struct ModelAnswers {
     backup: BTreeMap<String, Vec<String>>,
     #[serde(flatten)]
     roles: BTreeMap<String, String>,
+}
+
+impl ModelAnswers {
+    /// `all` stands for every role that isn't named, except memory search.
+    fn spread(&mut self) {
+        let (one, others) = (self.roles.remove("all"), self.backup.remove("all"));
+        for r in CHAT_ROLES {
+            if let Some(m) = &one {
+                self.roles.entry(r.into()).or_insert_with(|| m.clone());
+            }
+            if let Some(l) = &others {
+                self.backup.entry(r.into()).or_insert_with(|| l.clone());
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -221,7 +234,8 @@ fn moves(ob: &Onboard, kind: &str, base_url: Option<&String>) -> bool {
 }
 
 /// Everything wrong or missing, without changing anything.
-async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec<String>> {
+async fn check(ob: &mut Onboard, mut a: Answers, steps: &[Step]) -> Result<Plan, Vec<String>> {
+    a.models.spread();
     let doing = |s: Step| steps.contains(&s);
     let mut bad: Vec<String> = Vec::new();
     let read = |what: &str, s: &Option<Secret>, bad: &mut Vec<String>| {
@@ -245,13 +259,8 @@ async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec
         if a.provider.base_url.is_some() && choice(&kind).is_some() {
             bad.push("provider.base_url: only for kind = \"openai-compatible\"".into());
         }
-        if kind != now && choice(&kind).is_none() {
-            if a.provider.base_url.is_none() {
-                bad.push("provider.base_url: the address of your server".into());
-            }
-            if !a.models.roles.contains_key("main") {
-                bad.push("models.main: the model to use on your server".into());
-            }
+        if kind != now && choice(&kind).is_none() && a.provider.base_url.is_none() {
+            bad.push("provider.base_url: the address of your server".into());
         }
         provider_key = read("provider.key", &a.provider.key, &mut bad);
         let moving = moves(ob, &kind, a.provider.base_url.as_ref());
@@ -264,8 +273,28 @@ async fn check(ob: &mut Onboard, a: Answers, steps: &[Step]) -> Result<Plan, Vec
             bad.push("provider.key: where the provider's API key is".into());
         }
     }
-    for role in a.models.roles.keys().chain(a.models.backup.keys()).filter(|r| !ROLES.contains(&r.as_str())) {
-        bad.push(format!("models.{role}: roles are {}", ROLES.join(", ")));
+    let named = a.models.roles.keys().chain(a.models.backup.keys());
+    for role in named.filter(|r| !MODEL_ROLES.contains(&r.as_str())) {
+        bad.push(format!("models.{role}: roles are {}, or `all`", MODEL_ROLES.join(", ")));
+    }
+    let switching =
+        doing(Step::Provider) && a.provider.kind.as_ref().is_some_and(|k| *k != ob.cfg.provider.kind);
+    if doing(Step::Models) {
+        // Those of another provider don't count.
+        let mut then = if switching { ModelsConfig::default() } else { ob.cfg.models.clone() };
+        then.roles.extend(a.models.roles.clone());
+        for role in then.missing() {
+            bad.push(match role {
+                "embedding" => {
+                    "models.embedding: the model for memory search, `built-in` (runs on this machine, \
+                                knows English) or `none` (words only)"
+                        .into()
+                }
+                _ => format!("models.{role}: which model to use, or models.all for one for everything"),
+            });
+        }
+    } else if switching {
+        bad.push("another provider needs other models; run the steps `provider models`".into());
     }
 
     // Agents. Those that exist stay as they are.
@@ -394,13 +423,6 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
             if moving {
                 next.provider.api_key = karta_core::secret::handle(OWN_KEY);
             }
-            if switching && let Some(main) = p.answers.models.roles.get("main") {
-                next.models.backup.clear();
-                for r in ROLES {
-                    next.models.roles.insert(r.into(), main.clone());
-                }
-                next.models.roles.insert("embedding".into(), BUILT_IN_EMBEDDING.into());
-            }
         }
     }
     // The key is proven before anything is saved.
@@ -411,9 +433,12 @@ async fn provider(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
         ob.vault()?.put(name, key.clone(), vec!["provider".into()]).await?;
         ui::ok(&format!("key works and is saved as secret://{name}"));
     }
-    if let Some(c) = choice(&kind).filter(|_| switching) {
+    if switching {
         let agents = next.agents_dir();
-        let changed = switch_to(&mut next, c, &agents)?;
+        let changed = match choice(&kind) {
+            Some(c) => switch_to(&mut next, c, &agents),
+            None => forget_models(&mut next, &agents),
+        }?;
         if !changed.is_empty() {
             ui::info(&format!("{} now use `main` of the new provider", changed.join(", ")));
         }
@@ -455,7 +480,7 @@ async fn team(ob: &Onboard, p: &Plan) -> anyhow::Result<()> {
             Some(description) => {
                 println!("  Designing your team…");
                 let text = steps::team::brief(ob, description);
-                let model = ob.cfg.models.resolve("main");
+                let model = ob.cfg.models.main()?;
                 let (roles, tools) = (team_roles(), tool_names());
                 let b = ob.provider().await?;
                 let s = team::generate(&b, &model, &text, None, None, &roles, &tools).await?;

@@ -180,7 +180,7 @@ impl Env {
         let w = Shared::default();
         let app = Router::new()
             .route("/v1/chat/completions", post(llm))
-            .route("/v1/models", get(async || Json(json!({"data": [{"id": "hf:a/b"}]}))))
+            .route("/v1/models", get(async || Json(json!({"data": [{"id": "hf:a/b"}, {"id": "hf:c/d"}]}))))
             .route("/v1/embeddings", post(async || axum::http::StatusCode::BAD_REQUEST))
             .route(
                 "/v2/quotas",
@@ -221,7 +221,9 @@ impl Env {
         {
             e.cli(&["secret", "add", name], value).await;
         }
-        e.write_config("allowed_logins = [\"me@example.com\"]\n[automation]\ndoctor_hours = 0\n");
+        e.write_config(&format!(
+            "allowed_logins = [\"me@example.com\"]\n[automation]\ndoctor_hours = 0\n{MODELS}"
+        ));
         let agents = ws.join("agents");
         let first = std::fs::read_to_string(agents.join("main/agent.toml")).unwrap();
         assert!(first.contains("max_steps = 40") && first.contains("lead = true"), "{first}");
@@ -644,6 +646,9 @@ fn plain(s: &str) -> String {
     out
 }
 
+const MODELS: &str = "[models]\nmain = \"syn:large:text\"\nsmall = \"syn:small:text\"\n\
+     vision = \"syn:large:vision\"\nbackground = \"syn:small:vision\"\nembedding = \"none\"\n";
+
 /// The question the wizard is waiting on, if any.
 fn open_question(screen: &str) -> Option<String> {
     let last = screen.lines().map(str::trim).rfind(|l| l.starts_with("? ") || l.starts_with('✔'))?;
@@ -687,7 +692,10 @@ async fn onboarding_from_nothing_to_a_working_team() {
     // Question → keys. Everything else gets Enter, the default.
     let answers = [
         ("API key (hidden)", "sk-model"),
-        ("If infinite:small:vision doesn't answer", "\x1b[B\x1b[B"),
+        // Only a question with a marked answer takes Enter.
+        ("Model for all tasks", DOWN),
+        ("If hf:a/b doesn't answer", DOWN),
+        ("Model for embedding", DOWN),
         ("What should your agents call you", "Kim"),
         ("How should they talk to you", "short, in English"),
         ("One agent, or a team?", DOWN),
@@ -775,7 +783,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
     let screen = plain(&all);
     for want in [
         "key works",
-        "main = syn:large:text: tool call ✓",
+        "all tasks = hf:a/b: tool call ✓",
         "wrote 2 agent(s)",
         "connected as box.tail1234.ts.net",
         "your phone is on your tailnet",
@@ -801,7 +809,9 @@ async fn onboarding_from_nothing_to_a_working_team() {
 
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
     assert!(cfg.contains("group = -1005"), "{cfg}");
-    for want in ["[models.backup]", "background = [\"hf:a/b\"]", "main = []"] {
+    for want in
+        ["[models.backup]", "background = [\"hf:c/d\"]", "main = \"hf:a/b\"", "embedding = \"built-in\""]
+    {
         assert!(cfg.contains(want), "{want}: {cfg}");
     }
 
@@ -1039,9 +1049,7 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     for broken in ["nonsense [".to_string(), text.replace("127.0.0.1", "0.0.0.0")] {
         assert_eq!(me("PUT", "/config", json!({"text": broken, "was": text})).await.0, 400);
     }
-    let new = format!(
-        "{text}\n[models]\nmain = \"syn:changed\"\nsmall = \"s\"\nvision = \"v\"\nbackground = \"b\"\nembedding = \"e\"\n"
-    );
+    let new = text.replace("syn:large:text", "syn:changed");
     ok("PUT", "/config", json!({"text": new, "was": text})).await;
     assert_eq!(ok("GET", "/overview", NONE).await["restart_needed"], true);
     let pid = karta.id();
@@ -1162,7 +1170,14 @@ async fn onboarding_without_questions() {
     // Everything missing at once, and nothing touched.
     let (ok, out) = run("system_changes = true\n[provider]\nkey = { env = \"T_KEY\" }\n", false).await;
     assert!(!ok, "{out}");
-    for want in ["nothing was changed", "T_KEY is not set", "[[agents]] with a name", "tailscale.auth_key"] {
+    for want in [
+        "nothing was changed",
+        "T_KEY is not set",
+        "models.main: which",
+        "models.embedding: ",
+        "[[agents]] with a name",
+        "tailscale.auth_key",
+    ] {
         assert!(out.contains(want), "no {want:?} in {out}");
     }
     assert_eq!(std::fs::read_to_string(e.home().join("config.toml")).unwrap(), start);
@@ -1171,7 +1186,7 @@ async fn onboarding_without_questions() {
     let answers = format!(
         "workspace = \"{}\"\nsystem_changes = true\n\
          [provider]\nkind = \"openai-compatible\"\nbase_url = \"{}/v1\"\nkey = {{ env = \"T_KEY\" }}\n\
-         [models]\nmain = \"hf:a/b\"\n[models.backup]\nmain = [\"hf:c/d\"]\n[profile]\nname = \"Kim\"\n\
+         [models]\nall = \"hf:a/b\"\nembedding = \"built-in\"\n[models.backup]\nmain = [\"hf:c/d\"]\n[profile]\nname = \"Kim\"\n\
          [[agents]]\nname = \"vega\"\nrole = \"leads\"\nlead = true\n\
          [[agents]]\nname = \"scout\"\nrole = \"looks around\"\n\
          [telegram]\nowners = [{OWNER}]\n[telegram.bots]\nvega = {{ env = \"T_LEAD\" }}\n\
@@ -1181,9 +1196,14 @@ async fn onboarding_without_questions() {
     );
     let (ok, out) = run(&answers, true).await;
     assert!(ok, "{out}");
-    for want in
-        ["key works", "main = hf:a/b: tool call ✓", "vega → @k_bot", "Left for you", "scout have no bot"]
-    {
+    for want in [
+        "key works",
+        "main = hf:a/b: tool call ✓",
+        "small = hf:a/b: tool call ✓",
+        "vega → @k_bot",
+        "Left for you",
+        "scout have no bot",
+    ] {
         assert!(out.contains(want), "no {want:?} in {out}");
     }
     assert!(!out.contains("karta pair") && !out.contains("onboard link"), "{out}");
@@ -1335,6 +1355,58 @@ async fn openai(headers: axum::http::HeaderMap, Json(req): Json<Value>) -> axum:
     events(&[json!({"type": "response.completed", "response": {"status": "completed", "output": [item]}})])
 }
 
+/// Changing only the provider asks for models too: none is left from before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_for_each_task_and_a_typed_search_model() {
+    let e = Env::new().await;
+    let file = e.home().join("config.toml");
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    let start = cfg.split("[models]").next().unwrap().to_string();
+    std::fs::write(&file, &start).unwrap();
+
+    // Nothing runs, and nothing is chosen, before the owner has.
+    let out = e.karta().args(["sleep"]).output().await.unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(!out.status.success() && said.contains("karta onboard models"), "{said}");
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.args(["onboard", "provider"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");
+    let mut p = rexpect::session::spawn_command(cmd, Some(20_000)).unwrap();
+    let mut answer = |question: &str, keys: &str| {
+        p.exp_string(question).unwrap();
+        // It listens once all of it is on the screen.
+        std::thread::sleep(Duration::from_millis(300));
+        p.send(keys).unwrap();
+        p.flush().unwrap();
+    };
+    const DOWN: &str = "\x1b[B";
+    answer("Which AI provider", "\r");
+    answer("already in the vault", "n");
+    answer("How do you want to choose", &format!("{DOWN}\r"));
+    // Enter alone chooses nothing.
+    answer("Model for main", &format!("\r{DOWN}{DOWN}\r"));
+    answer("If hf:c/d doesn't answer", "\r");
+    for role in ["small", "vision", "background"] {
+        answer(&format!("Model for {role}"), &format!("{DOWN}\r"));
+        answer("If hf:a/b doesn't answer", "\r");
+    }
+    answer("Model for embedding", &format!("{DOWN}{DOWN}{DOWN}\r"));
+    answer("Model id", "my-embedder\r");
+    answer("If my-embedder doesn't answer", &format!("{DOWN}\r"));
+    answer("If built-in doesn't answer", "\r");
+    p.exp_string("my-embedder doesn't answer (").unwrap();
+    p.exp_string("Done.").unwrap();
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    for want in [
+        "main = \"hf:c/d\"",
+        "vision = \"hf:a/b\"",
+        "embedding = \"my-embedder\"",
+        "embedding = [\"built-in\"]",
+    ] {
+        assert!(cfg.contains(want), "no {want} in {cfg}");
+    }
+}
+
 /// The owner moves from one provider to the next in the console.
 #[tokio::test]
 async fn openai_and_claude_work_too() {
@@ -1361,15 +1433,25 @@ async fn openai_and_claude_work_too() {
         };
         let (_, mut s) = call("GET", "/settings", json!({})).await;
         s["provider"] = json!(kind);
+        let kept = s["models"].clone();
         let (status, v) = call("PUT", "/settings", s.clone()).await;
         assert!(status == 400 && v.to_string().contains("first save your"), "{v}");
+        let offer = format!("/settings/models?provider={kind}");
+        assert!(call("GET", &offer, json!({})).await.1.to_string().contains("first save your"));
         e.cli(&["secret", "add", kind], "sk-other").await;
+        // Another provider needs a choice for every task.
+        s["models"]["vision"] = json!("");
+        let (status, v) = call("PUT", "/settings", s.clone()).await;
+        assert!(status == 400 && v.to_string().contains("choose a model for `vision`"), "{v}");
+        s["models"] = kept;
+        s["models"]["main"] = json!("their-model");
         assert_eq!(call("PUT", "/settings", s).await.0, 200);
         stop(karta).await;
 
         let cfg = std::fs::read_to_string(&file).unwrap();
         let real = if kind == "openai" { "https://api.openai.com" } else { "https://api.anthropic.com" };
         assert!(cfg.contains(&format!("secret://{kind}")) && cfg.contains(real), "{cfg}");
+        assert!(cfg.contains("main = \"their-model\""), "what the owner chose: {cfg}");
         std::fs::write(&file, cfg.replace(real, &e.api)).unwrap();
         let _ = std::fs::remove_file(&hello);
         let karta = e.start();

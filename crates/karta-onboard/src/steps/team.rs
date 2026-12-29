@@ -93,7 +93,7 @@ pub fn brief(ob: &Onboard, wish: &str) -> String {
 
 pub async fn design(ob: &Onboard) -> anyhow::Result<TeamSpec> {
     let p = ob.provider().await?;
-    let model = ob.cfg.models.resolve("main");
+    let model = ob.cfg.models.main()?;
     let roles: Vec<String> = ["main", "small", "vision"].iter().map(|s| s.to_string()).collect();
     let tools: Vec<String> = TOOL_NAMES.iter().map(|s| s.to_string()).collect();
     let description = brief(ob, &ui::input("What will this team do for you?", "")?);

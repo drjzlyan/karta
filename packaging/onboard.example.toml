@@ -22,17 +22,21 @@ seal_vault_key = false
 # team = "Runs my online shop: orders, customer mail, a newsletter"
 
 [provider]
-kind = "synthetic" # or openai, anthropic, openai-compatible (needs base_url and models.main)
+kind = "synthetic" # or openai, anthropic, openai-compatible (needs base_url)
 key = { env = "KARTA_PROVIDER_KEY" }
 
-# Only where you don't want the provider's usual models:
-# main, small, vision, background, embedding (memory search; "built-in" runs on this machine)
+# Karta chooses no model by itself. One for all tasks, or one for each: main,
+# small, vision, background. `all` is for those you don't name.
 [models]
-# main = "syn:large:text"
+all = "syn:large:vision"
+# background = "infinite:small:vision"
+# Memory search always needs its own: a model of the provider, "built-in" (runs
+# on this machine, knows English) or "none" (words only).
+embedding = "built-in"
 
 # Who steps in if a role's model doesn't answer, in this order:
 [models.backup]
-# main = ["syn:small:text"]
+# all = ["syn:small:vision"]
 # background = ["syn:small:vision"]
 # embedding = ["built-in"]
 
