@@ -44,6 +44,23 @@ ALTER TABLE episodes ADD COLUMN outside TEXT;
 ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown';
 ALTER TABLE facts ADD COLUMN origin TEXT NOT NULL DEFAULT '';
 ALTER TABLE facts ADD COLUMN quote TEXT NOT NULL DEFAULT '';
+", "
+-- an instruction of the owner for everything the agents do
+ALTER TABLE facts ADD COLUMN rule INTEGER NOT NULL DEFAULT 0;
+-- when it was said, if that isn't when it was saved
+ALTER TABLE facts ADD COLUMN said INTEGER;
+-- since when a newer one holds; NULL = still true, or replaced before Karta kept track
+ALTER TABLE facts ADD COLUMN ended INTEGER;
+-- it holds until then by itself
+ALTER TABLE facts ADD COLUMN until INTEGER;
+-- the message with the quote
+CREATE TABLE sources(fact INTEGER NOT NULL, episode INTEGER NOT NULL, PRIMARY KEY(fact, episode));
+CREATE INDEX sources_episode ON sources(episode);
+-- facts still to be compared; old = 0: with whatever is similar
+CREATE TABLE compare(new INTEGER NOT NULL, old INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(new, old));
+-- nothing fades any more
+INSERT INTO compare(new, old) SELECT id, 0 FROM facts WHERE status='faded';
+UPDATE facts SET status='active', strength=max(strength, 1) WHERE status='faded';
 "];
 
 const DAY: f64 = 86_400.0;
@@ -104,6 +121,14 @@ pub struct Fact {
     pub created: i64,
     pub last_used: i64,
     pub from: Provenance,
+    /// An instruction for everything the agents do.
+    pub rule: bool,
+    /// When the owner said it, or it was learned.
+    pub said: i64,
+    /// Since when a newer one holds.
+    pub ended: Option<i64>,
+    /// It holds until then by itself.
+    pub until: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -116,6 +141,12 @@ pub struct NewFact {
     pub entities: Vec<String>,
     pub embedding: Option<Vec<f32>>,
     pub from: Provenance,
+    pub rule: bool,
+    /// `None` = now.
+    pub said: Option<i64>,
+    pub until: Option<i64>,
+    /// The message with the quote.
+    pub heard_in: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,12 +220,16 @@ pub(crate) fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
             origin: r.get(9)?,
             quote: r.get(10)?,
         },
+        rule: r.get(11)?,
+        said: r.get(12)?,
+        ended: r.get(13)?,
+        until: r.get(14)?,
     })
 }
 
-pub(crate) const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote";
+pub(crate) const FACT_COLS: &str = "f.id, f.agent, f.text, f.importance, f.strength, f.uses, f.created, f.last_used, f.source, f.origin, f.quote, f.rule, COALESCE(f.said, f.created), f.ended, f.until";
 /// The first column after [`FACT_COLS`].
-pub(crate) const NEXT_COL: usize = 11;
+pub(crate) const NEXT_COL: usize = 15;
 
 pub(crate) const EPISODE_COLS: &str =
     "e.id, e.ts, e.conversation, e.role, e.text, e.typed, e.outside, e.agent";
@@ -273,6 +308,11 @@ pub(crate) fn forget_links(db: &Connection, id: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
     db.execute("DELETE FROM entities WHERE fact=?", [id])?;
     db.execute("UPDATE facts SET replaced_by=NULL WHERE replaced_by=?", [id])?;
+    // A copy may be older than these.
+    if db.table_exists(None, "sources")? {
+        db.execute("DELETE FROM sources WHERE fact=?", [id])?;
+        db.execute("DELETE FROM compare WHERE new=?1 OR old=?1", [id])?;
+    }
     Ok(())
 }
 
@@ -428,8 +468,8 @@ impl Store {
         let t = self.now();
         let tx = self.db.transaction()?;
         tx.execute(
-            "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote)
-             VALUES(?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote, rule, said, until)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 f.agent,
                 f.text,
@@ -439,11 +479,17 @@ impl Store {
                 f.embedding.as_deref().map(to_blob),
                 f.from.source.name(),
                 f.from.origin,
-                f.from.quote
+                f.from.quote,
+                f.rule,
+                f.said.unwrap_or(t),
+                f.until
             ],
         )?;
         let id = tx.last_insert_rowid();
         tx.execute("INSERT INTO facts_fts(rowid, text) VALUES(?, ?)", params![id, f.text])?;
+        if let Some(episode) = f.heard_in {
+            tx.execute("INSERT OR IGNORE INTO sources VALUES(?, ?)", [id, episode])?;
+        }
         for e in &f.entities {
             let e = e.trim().to_lowercase();
             if !e.is_empty() {
@@ -740,7 +786,7 @@ mod tests {
             importance: 3.0,
             entities: entities.iter().map(|s| s.to_string()).collect(),
             embedding: v,
-            from: Provenance::default(),
+            ..Default::default()
         }
     }
 
@@ -879,6 +925,83 @@ INSERT INTO state VALUES('consolidated:a', '1');
         assert!(!copy.exists() && path.exists());
     }
 
+    /// What v0.1.0-rc.8 created, with a faded fact and one that was replaced.
+    fn rc8(path: &Path) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(RC7).unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute_batch(
+            "INSERT INTO facts(agent, text, importance, strength, created, last_used, status, replaced_by, source, quote) VALUES
+             ('', 'The ferry leaves at nine', 2, 0.1, 50, 60, 'faded', NULL, 'owner', 'the ferry leaves at nine'),
+             ('a', 'Kim likes coffee', 3, 1, 1, 1, 'replaced', 1, 'unknown', '');
+             INSERT INTO facts_fts(rowid, text) VALUES(2, 'The ferry leaves at nine'), (3, 'Kim likes coffee');",
+        )
+        .unwrap();
+    }
+
+    fn count(s: &Store, sql: &str) -> i64 {
+        s.db.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn an_upgrade_brings_faded_facts_back() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("memory.db");
+        rc8(&path);
+        let s = Store::open(&path).unwrap();
+        let facts = s.facts("a").unwrap();
+        let ferry = facts.iter().find(|f| f.id == 2).expect("it is back");
+        assert_eq!((ferry.said, ferry.ended, ferry.until, ferry.rule), (50, None, None, false));
+        // Nobody compared it with what was learned since.
+        assert_eq!(count(&s, "SELECT count(*) FROM compare WHERE new = 2 AND old = 0"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM compare"), 1);
+        assert!(d.path().join("memory.v1.db").exists());
+    }
+
+    #[test]
+    fn an_upgrade_keeps_everything_else() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("memory.db");
+        rc8(&path);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.facts("a").unwrap().len(), 2, "the replaced one stays replaced");
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM facts WHERE status='replaced' AND replaced_by=1 AND ended IS NULL"
+            ),
+            1
+        );
+        assert_eq!(
+            s.facts("a").unwrap().iter().find(|f| f.id == 2).unwrap().from.quote,
+            "the ferry leaves at nine"
+        );
+        assert_eq!(count(&s, "SELECT count(*) FROM episodes"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM entities"), 1);
+    }
+
+    #[test]
+    fn a_fact_keeps_when_and_where_it_was_said() {
+        let (_d, mut s) = store();
+        s.clock = Clock::fixed(5_000);
+        let new = NewFact {
+            said: Some(1_000),
+            until: Some(9_000),
+            rule: true,
+            heard_in: Some(7),
+            ..fact("", "x", &[], None)
+        };
+        let id = s.add_fact(&new).unwrap();
+        let f = s.facts("a").unwrap().remove(0);
+        assert_eq!((f.said, f.created, f.until, f.rule), (1_000, 5_000, Some(9_000), true));
+        assert_eq!(count(&s, "SELECT episode FROM sources"), 7);
+        // Nothing points to it once it is deleted.
+        s.db.execute("INSERT INTO compare(new, old) VALUES(?1, 0), (99, ?1)", [id]).unwrap();
+        s.delete("a", id).unwrap();
+        assert_eq!(count(&s, "SELECT (SELECT count(*) FROM sources) + (SELECT count(*) FROM compare)"), 0);
+    }
+
     #[test]
     fn the_owner_confirms_and_shares_by_hand() {
         let (_d, mut s) = store();
@@ -901,13 +1024,19 @@ INSERT INTO state VALUES('consolidated:a', '1');
     #[test]
     fn two_programs_can_upgrade_at_once() {
         // Several times, as it depends on who comes first.
-        for _ in 0..20 {
+        for i in 0..20 {
             let d = tempfile::tempdir().unwrap();
             let path = d.path().join("m.db");
-            Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
+            let facts = if i % 2 == 0 {
+                Connection::open(&path).unwrap().execute_batch(RC7).unwrap();
+                1
+            } else {
+                rc8(&path);
+                2
+            };
             std::thread::scope(|t| {
                 for h in [0, 1].map(|_| t.spawn(|| Store::open(&path).map(|s| s.facts("a").unwrap().len()))) {
-                    assert_eq!(h.join().unwrap().unwrap(), 1);
+                    assert_eq!(h.join().unwrap().unwrap(), facts);
                 }
             });
         }

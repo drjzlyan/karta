@@ -183,7 +183,8 @@ impl Memory {
     ) -> anyhow::Result<i64> {
         let embedding = self.embed_docs(&[text.to_string()]).await.and_then(|mut v| v.pop());
         let agent = agent.to_string();
-        let fact = NewFact { agent, text: text.into(), importance, entities, embedding, from };
+        let fact =
+            NewFact { agent, text: text.into(), importance, entities, embedding, from, ..Default::default() };
         Ok(self.save(fact, shared)?.0)
     }
 

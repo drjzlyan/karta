@@ -305,6 +305,7 @@ impl Memory {
                 entities: f.entities,
                 embedding: vector,
                 from: from.clone(),
+                ..Default::default()
             };
             let (id, is_new) = self.save(new, f.about_owner_or_team)?;
             if !is_new {
