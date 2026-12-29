@@ -51,8 +51,10 @@ impl Daemon {
         self.notify_owners(Notice { text: text.into(), ..Default::default() }).await;
     }
 
-    async fn notify_owners(&self, n: Notice) {
-        let Some(lead) = self.members.get(&self.lead) else { return };
+    /// Whether it arrived.
+    async fn notify_owners(&self, n: Notice) -> bool {
+        let Some(lead) = self.members.get(&self.lead) else { return false };
+        let mut arrived = false;
         for o in self.owners.all().await {
             let origin = Origin::new("telegram", &self.lead, o.to_string());
             let sent = match n.buttons.is_empty() {
@@ -60,9 +62,30 @@ impl Daemon {
                 true => lead.notifier.deliver(&origin, &n.text).await,
                 false => lead.notifier.notify(&origin, n.clone()).await,
             };
-            if let Err(e) = sent {
-                warn!("could not reach an owner: {e:#}");
+            match sent {
+                Ok(()) => arrived = true,
+                Err(e) => warn!("could not reach an owner: {e:#}"),
             }
+        }
+        arrived
+    }
+
+    /// Notes about new rules, until each has arrived.
+    async fn rule_notes(self: Arc<Self>) {
+        loop {
+            match self.rt.memory.untold_rules() {
+                Ok(notes) => {
+                    for (note, rules) in notes {
+                        if self.notify_owners(note).await
+                            && let Err(e) = self.rt.memory.told(&rules)
+                        {
+                            error!("could not note that the owner knows a rule: {e:#}");
+                        }
+                    }
+                }
+                Err(e) => error!("could not read the rules: {e:#}"),
+            }
+            tokio::time::sleep(Duration::from_secs(5 * 60)).await;
         }
     }
 
@@ -103,8 +126,8 @@ impl Daemon {
             while chrono::Local::now() < next {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
-            for note in consolidate(&self.rt).await {
-                self.notify_owners(note).await;
+            if let Some(note) = consolidate(&self.rt).await {
+                self.tell_owners(&note).await;
             }
         }
     }
@@ -186,11 +209,10 @@ impl Daemon {
     }
 }
 
-/// The nightly memory work for all agents. Returns notes for the owner: one if
-/// something should be checked, and new rules, which they can undo.
-pub async fn consolidate(rt: &Runtime) -> Vec<Notice> {
+/// The nightly memory work for all agents. Returns a note for the owner if
+/// something should be checked. About new rules they hear separately.
+pub async fn consolidate(rt: &Runtime) -> Option<String> {
     let mut notes = Vec::new();
-    let mut rules = Vec::new();
     let mut full = None;
     // Before anything is learned: new facts are compared by it.
     if let Some(search) = &rt.search {
@@ -206,8 +228,6 @@ pub async fn consolidate(rt: &Runtime) -> Vec<Notice> {
             Ok(r) => {
                 info!(agent = %name, learned = r.learned.len(), merged = r.merged, changed = r.changed.len(), "memory consolidated");
                 notes.extend(r.note());
-                rules.extend(karta_memory::notices(&r.found, true));
-                rules.extend(karta_memory::notices(&r.rules, false));
             }
             Err(e) => error!(agent = %name, "memory consolidation failed, will continue tomorrow: {e:#}"),
         }
@@ -227,8 +247,7 @@ pub async fn consolidate(rt: &Runtime) -> Vec<Notice> {
     if let Err(e) = rt.memory.tidy() {
         error!("tidying the memory's files failed: {e:#}");
     }
-    let text = (!notes.is_empty()).then(|| Notice { text: notes.join("\n"), ..Default::default() });
-    text.into_iter().chain(rules).collect()
+    (!notes.is_empty()).then(|| notes.join("\n"))
 }
 
 #[async_trait]
@@ -615,6 +634,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     tokio::spawn(d.clone().checkups());
     tokio::spawn(d.clone().quota_watch());
     tokio::spawn(d.clone().model_notes());
+    tokio::spawn(d.clone().rule_notes());
     let mcp = d.rt.mcp.clone();
     tokio::spawn(async move { mcp.warm_up().await });
 

@@ -8,8 +8,8 @@ use karta_core::llm::{ChatRequest, Message, ToolSpec};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::rules::{self, RULE};
-use crate::store::{Episode, Fact, NewFact, Provenance, Source, find_quote, plain};
+use crate::rules::{self, PASTED, RULE, one_line};
+use crate::store::{Episode, Fact, NewFact, Provenance, Source, Tell, find_quote, plain};
 use crate::{Learner, Memory, REMOVED};
 
 const CHUNK: usize = 24_000;
@@ -23,6 +23,8 @@ pub struct SleepReport {
     pub changed: Vec<(String, String)>,
     /// (what the owner said, what outside text says, where from)
     pub kept: Vec<(String, String, String)>,
+    /// (a rule, a fact that may change it)
+    pub unsure: Vec<(String, String)>,
     /// New rules of the owner.
     pub rules: Vec<Fact>,
     /// Rules that were ordinary facts before an upgrade.
@@ -43,6 +45,14 @@ impl SleepReport {
             );
             for (old, new) in self.changed.iter().take(10) {
                 s.push_str(&format!("\n• was: {old}\n  now: {new}\n"));
+            }
+        }
+        if !self.unsure.is_empty() {
+            s.push_str(
+                "\n🌙 This may change one of your rules. The rule stays until you tell me that it changed:\n",
+            );
+            for (rule, new) in self.unsure.iter().take(10) {
+                s.push_str(&format!("\n• rule: {rule}\n  I heard: {new}\n"));
             }
         }
         if !self.kept.is_empty() {
@@ -115,9 +125,23 @@ fn yes() -> bool {
     true
 }
 
-/// A longer message is something pasted. Letters and contracts are full of
-/// "always" and "never", but they don't speak to the agents.
-const PASTED: usize = 2_000;
+impl Instruction {
+    fn all(v: &Value) -> Vec<Self> {
+        let all = v["rules"].as_array().into_iter().flatten();
+        all.filter_map(|r| serde_json::from_value(r.clone()).ok())
+            .filter(|r: &Self| !r.text.trim().is_empty())
+            .collect()
+    }
+}
+
+/// Can `a` stand for `b` too, if both say the same?
+fn covers(a: &Fact, b: &Fact) -> bool {
+    (a.agent.is_empty() || a.agent == b.agent)
+        && (a.rule || !b.rule)
+        && (a.until.is_none() || b.until.is_some())
+        // What a web page says never replaces what the owner said.
+        && a.from.source >= b.from.source
+}
 
 #[derive(Deserialize)]
 struct Verdict {
@@ -211,7 +235,9 @@ impl Memory {
         self.settle(agent, &mut report).await?;
         // Some may have been replaced or forgotten since.
         let rules = self.db().rules(agent)?;
-        report.rules.retain(|r| rules.iter().any(|now| now.id == r.id));
+        for told in [&mut report.rules, &mut report.found] {
+            told.retain(|r| rules.iter().any(|now| now.id == r.id));
+        }
         Ok(report)
     }
 
@@ -229,7 +255,13 @@ impl Memory {
         };
         let system =
             format!("These are remembered facts, each with what the owner said. Which are rules? {RULE}");
-        let facts = self.db().maybe_rules()?;
+        let pasted: Vec<String> = self.db().pasted(PASTED)?.iter().map(|t| plain(t)).collect();
+        let mut facts = self.db().maybe_rules()?;
+        // A short "yes" doesn't say what it was about.
+        facts.retain(|f| {
+            let quote = plain(&f.from.quote);
+            quote.chars().count() >= 10 && !pasted.iter().any(|p| p.contains(&quote))
+        });
         let mut picked = vec![];
         for part in facts.chunks(100) {
             let line = |(i, f): (usize, &Fact)| format!("{i}. {}\n   Owner: {}", f.text, f.from.quote);
@@ -243,8 +275,9 @@ impl Memory {
         // The owner may have changed or forgotten some meanwhile.
         for now in db.maybe_rules()? {
             let is = picked.iter().any(|f| (f.id, &f.text) == (now.id, &now.text));
-            if is && rules::check(&now.text, &now.from, false).is_ok() {
+            if is && rules::check(&now.text, &now.from, 0).is_ok() {
                 db.make_rule(now.id)?;
+                db.tell(now.id, Some(Tell::Found))?;
                 report.found.push(Fact { rule: true, ..now });
             }
         }
@@ -338,7 +371,7 @@ impl Memory {
              `rules`, also those said in passing. {RULE} List a wish for once there as well, as `once`, so that it isn't saved \
              as a fact. Don't repeat a rule among the facts."
         );
-        let v = self.ask(tool, &system, heard.transcript.clone()).await?;
+        let v = self.ask(tool.clone(), &system, heard.transcript.clone()).await?;
         let facts: Vec<Extracted> = v["facts"]
             .as_array()
             .into_iter()
@@ -346,13 +379,17 @@ impl Memory {
             .filter_map(|f| serde_json::from_value(f.clone()).ok())
             .filter(|f: &Extracted| !f.text.trim().is_empty())
             .collect();
-        let told: Vec<Instruction> = v["rules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| serde_json::from_value(r.clone()).ok())
-            .filter(|r: &Instruction| !r.text.trim().is_empty())
-            .collect();
+        let mut told = Instruction::all(&v);
+        if heard.from.source == Source::Outside {
+            // A page could have had a say in these. Whoever looks for rules now
+            // sees only what the owner typed.
+            told.retain(|r| r.lasting == "once");
+            let typed = heard.typed.iter().filter(|(_, _, t)| t.chars().count() <= PASTED);
+            let typed: String = typed.map(|(_, _, t)| format!("owner: {t}\n")).collect();
+            if !typed.is_empty() {
+                told.extend(Instruction::all(&self.ask(tool, &system, typed).await?));
+            }
+        }
         let (once, always): (Vec<_>, Vec<_>) = told.into_iter().partition(|r| r.lasting == "once");
         let once: Vec<String> = once.iter().map(|r| plain(&r.quote)).filter(|q| !q.is_empty()).collect();
         let for_once = |quote: &str| {
@@ -383,18 +420,12 @@ impl Memory {
                 f.importance.as_f64().or_else(|| f.importance.as_str()?.parse().ok()).unwrap_or(2.0);
             // They may have said it twice; the last time counts.
             let said = heard.typed.iter().rev().find(|(_, _, t)| find_quote(&f.quote, [t.as_str()]));
-            if let Some((message, ..)) = said
-                && self.db().undone(*message, &f.quote)?
-            {
-                continue;
-            }
             let from = match said {
                 Some(_) => Provenance { source: Source::Owner, origin: String::new(), quote: f.quote },
                 None => heard.from.clone(),
             };
-            let typed = said.is_some_and(|(_, _, t)| t.chars().count() <= PASTED);
-            let outside = heard.from.source == Source::Outside;
-            let rule = f.rule && typed && rules::check(&f.text, &from, outside).is_ok();
+            let length = said.map_or(0, |(_, _, t)| t.chars().count());
+            let rule = f.rule && rules::check(&f.text, &from, length).is_ok();
             let new = NewFact {
                 rule,
                 agent: agent.into(),
@@ -407,13 +438,18 @@ impl Memory {
                 until: f.until.as_deref().and_then(Self::end_of),
                 heard_in: said.map(|(id, ..)| *id),
             };
-            let known = rule && self.db().rules(agent)?.iter().any(|r| r.text.eq_ignore_ascii_case(&f.text));
-            let (id, is_new) = self.save(new, f.about_owner_or_team)?;
-            if rule && !known {
-                report.rules.extend(self.db().fact(agent, id)?);
+            if let Some((message, ..)) = said
+                && self.db().undone(*message, &new)?
+            {
                 continue;
             }
-            if !is_new {
+            let saved = self.save(new, f.about_owner_or_team)?;
+            if saved.ruled {
+                self.db().tell(saved.id, Some(if saved.new { Tell::New } else { Tell::Known }))?;
+                report.rules.extend(self.db().fact(agent, saved.id)?);
+                continue;
+            }
+            if !saved.new {
                 report.merged += 1;
                 continue;
             }
@@ -452,6 +488,11 @@ impl Memory {
             let forgets = self.db().forgets()?;
             let mut pairs = self.db().pairs(agent)?;
             pairs.retain(|(old, new)| !asked.contains(&(old.id, new.id)));
+            // A text from outside could try to talk the model into something
+            // about the others.
+            let outside = |(a, b): &(Fact, Fact)| [a, b].iter().any(|f| f.from.source == Source::Outside);
+            let first = pairs.first().is_some_and(outside);
+            pairs.retain(|p| outside(p) == first);
             pairs.truncate(PAIRS);
             if pairs.is_empty() {
                 break;
@@ -463,7 +504,8 @@ impl Memory {
                     let (then, now) = (Self::day(old.said), Self::day(new.said));
                     format!(
                         "{i}. OLD: {}\n   NEW: {}\n   (OLD is from {then}, NEW from {now})",
-                        old.text, new.text
+                        one_line(&old.text),
+                        one_line(&new.text)
                     )
                 })
                 .collect();
@@ -504,40 +546,33 @@ impl Memory {
         let now = |f: &Fact| anyhow::Ok(db.fact(agent, f.id)?.filter(|now| now.text == f.text));
         let (Some(old), Some(new)) = (now(old)?, now(new)?) else { return Ok(()) };
         db.compared(old.id, new.id)?;
-        // One agent's own rule goes before the team's, which stays.
-        if old.rule && old.agent.is_empty() && !new.agent.is_empty() && verdict == "outdated" {
-            return Ok(());
-        }
-        // In the owner's words, the new version of a rule is one as well.
-        let gives_way = !old.rule || new.rule || !new.from.quote.is_empty();
         match verdict {
-            "outdated" if !gives_way && new.from.source == Source::Owner => {
-                report.kept.push((old.text, new.text, "not in your own words".into()));
-            }
-            "same" if old.rule && !new.rule => {
-                db.merge(new.id, old.id)?;
-                report.merged += 1;
-            }
-            // What a web page says never replaces what the owner said.
             "outdated" if new.from.source < old.from.source => {
                 report.kept.push((old.text, new.text, new.from.origin));
             }
-            "same" if new.from.source < old.from.source => {
-                db.merge(new.id, old.id)?;
-                report.merged += 1;
-            }
+            // It may hold again after that day.
+            "outdated" if new.until.is_some() && old.until.is_none() => {}
+            // One agent's own rule goes before the team's, which stays.
+            "outdated" if old.rule && old.agent.is_empty() && !new.agent.is_empty() => {}
+            // Only a rule replaces a rule.
+            "outdated" if old.rule && !new.rule => report.unsure.push((old.text, new.text)),
             "outdated" => {
                 db.raise_importance(new.id, old.importance)?;
                 db.supersede(old.id, new.id, new.said)?;
-                if old.rule && !new.rule {
-                    db.make_rule(new.id)?;
-                    report.rules.extend(db.fact(agent, new.id)?);
-                }
                 report.changed.push((old.text, new.text));
             }
             "same" => {
-                db.raise_importance(new.id, old.importance)?;
-                db.merge(old.id, new.id)?;
+                let (gone, stays) = match (covers(&new, &old), covers(&old, &new)) {
+                    (true, _) => (old, new),
+                    (_, true) => (new, old),
+                    // Such as a rule for one agent and a fact of the team.
+                    _ => return Ok(()),
+                };
+                db.raise_importance(stays.id, gone.importance)?;
+                if gone.from.source >= stays.from.source {
+                    db.said_again(stays.id, gone.said)?;
+                }
+                db.merge(gone.id, stays.id)?;
                 report.merged += 1;
             }
             _ => {}

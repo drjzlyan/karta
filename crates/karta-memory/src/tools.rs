@@ -10,6 +10,7 @@ use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::rules;
+use crate::store::Tell;
 use crate::{Fact, MAX_PROFILE, Memory, NewFact, Provenance, Source};
 
 struct Remember(Arc<Memory>);
@@ -29,10 +30,10 @@ fn text<'a>(args: &'a Value, k: &str) -> anyhow::Result<&'a str> {
 }
 
 /// The owner's words the agent quotes, if they really typed them here, and in
-/// which message.
-fn quoted(m: &Memory, ctx: &ToolCtx, args: &Value) -> anyhow::Result<Option<(String, i64)>> {
+/// which message, with its length.
+fn quoted(m: &Memory, ctx: &ToolCtx, args: &Value) -> anyhow::Result<Option<(String, (i64, usize))>> {
     let (Some(quote), Some(origin)) = (args["quote"].as_str(), &ctx.origin) else { return Ok(None) };
-    Ok(m.db().owner_said(&ctx.agent, &origin.key(), quote)?.map(|id| (quote.trim().to_string(), id)))
+    Ok(m.db().owner_said(&ctx.agent, &origin.key(), quote)?.map(|m| (quote.trim().to_string(), m)))
 }
 
 const QUOTE: &str = "Your owner's exact words this comes from, copied from their message";
@@ -82,7 +83,7 @@ impl Tool for Remember {
         let importance = args["importance"].as_f64().unwrap_or(3.0);
         let shared = args["shared"].as_bool().unwrap_or(true);
         let quote = quoted(&self.0, ctx, &args)?;
-        let heard_in = quote.as_ref().map(|(_, id)| *id);
+        let (heard_in, length) = quote.as_ref().map(|(_, m)| *m).unzip();
         let from = match (quote, ctx.outside()) {
             (Some((quote, _)), _) => Provenance { source: Source::Owner, quote, ..Default::default() },
             (None, None) => Provenance { source: Source::Owner, ..Default::default() },
@@ -96,7 +97,7 @@ impl Tool for Remember {
             bail!("`until` is in the past");
         }
         let rule = args["rule"].as_bool() == Some(true);
-        if rule && let Err(why) = rules::check(&fact, &from, ctx.outside().is_some()) {
+        if rule && let Err(why) = rules::check(&fact, &from, length.unwrap_or(0)) {
             bail!("nothing saved: {why}");
         }
         let source = from.source;
@@ -111,6 +112,11 @@ impl Tool for Remember {
                      again with their exact words in `quote`"
                 );
             }
+            if until.is_some() && old.until.is_none() {
+                bail!(
+                    "nothing saved: #{id} may hold again after that day. Leave out `replaces`; both are kept until then"
+                );
+            }
             if old.rule && !rule {
                 bail!(
                     "nothing saved: #{id} is your owner's rule. Only another `rule` in their exact words replaces it"
@@ -122,11 +128,22 @@ impl Tool for Remember {
                 );
             }
         }
+        // What was read may have put this into the agent's head.
+        let asked = rule && ctx.outside().is_some();
+        if asked {
+            let whose = if shared { "all agents" } else { "this agent" };
+            let question = format!(
+                "make this a rule for {whose}, for every message:\n\n{fact}\n\nYou said: “{}”",
+                from.quote
+            );
+            ctx.authorize("remember", question, Risk::High).await?;
+        }
         let agent = ctx.agent.clone();
         let new =
             NewFact { agent, text: fact, importance, entities, from, until, heard_in, ..Default::default() };
-        let id =
+        let saved =
             if rule { self.0.save_rule(new, shared).await? } else { self.0.save_new(new, shared).await? };
+        let id = saved.id;
         let mut out = if source == Source::Outside {
             format!(
                 "remembered (#{id}) for you only, as learned from outside text. If your owner said it, call this again with their exact words in `quote`."
@@ -141,13 +158,20 @@ impl Tool for Remember {
             out.push_str(&format!(", replaced #{old}"));
         }
         if rule {
-            let saved = self.0.db().fact(&ctx.agent, id)?.context("the rule is gone")?;
-            out.push_str(" as a rule. Your owner got a note about it");
-            for n in rules::notices(std::slice::from_ref(&saved), false) {
+            out.push_str(" as a rule");
+            if saved.ruled && !asked {
+                self.0.db().tell(id, Some(if saved.new { Tell::New } else { Tell::Known }))?;
+                let now = self.0.db().fact(&ctx.agent, id)?.context("the rule is gone")?;
                 let origin = ctx.origin.as_ref().context("no chat")?;
-                if let Err(e) = ctx.notifier.notify(origin, n).await {
-                    self.0.db().undo_rule(id, saved.created, false)?;
-                    return Err(e.context("not saved, because I couldn't tell the owner about it"));
+                match ctx.notifier.notify(origin, rules::notice(&now, !saved.new)).await {
+                    Ok(()) => {
+                        self.0.told(&[id])?;
+                        out.push_str(". Your owner got a note about it");
+                    }
+                    Err(e) => {
+                        tracing::warn!("could not tell the owner about a new rule yet: {e:#}");
+                        out.push_str(". Your owner gets a note about it later");
+                    }
                 }
             }
             if !rules::fit(&self.0.db().rules(&ctx.agent)?) {
@@ -206,12 +230,13 @@ impl Tool for Recall {
         let about = self.0.db().about(&ctx.agent, &named.join("\n"), 3)?;
         let known: Vec<i64> = facts.iter().map(|f| f.id).collect();
         facts.extend(about.into_iter().filter(|f| !known.contains(&f.id)));
+        let history = self.0.db().history(Some(&ctx.agent))?;
         let mut out = String::new();
         for f in &facts {
             expose(f);
-            out.push_str(&format!("#{} {}\n", f.id, Memory::line(f)));
-            let older = self.0.db().versions(&ctx.agent, f.id)?;
-            for old in older.iter().take(3) {
+            let rule = if f.rule { " [your owner's rule]" } else { "" };
+            out.push_str(&format!("#{} {}{rule}\n", f.id, Memory::line(f)));
+            for old in history.get(&f.id).into_iter().flatten().take(3) {
                 expose(old);
                 out.push_str(&Memory::before(old));
             }

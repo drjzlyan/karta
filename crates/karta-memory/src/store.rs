@@ -45,7 +45,7 @@ ALTER TABLE facts ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown';
 ALTER TABLE facts ADD COLUMN origin TEXT NOT NULL DEFAULT '';
 ALTER TABLE facts ADD COLUMN quote TEXT NOT NULL DEFAULT '';
 ", "
--- an instruction of the owner for everything the agents do
+-- an instruction of the owner for everything the agents do; -1: they said it isn't one
 ALTER TABLE facts ADD COLUMN rule INTEGER NOT NULL DEFAULT 0;
 -- when it was said, if that isn't when it was saved
 ALTER TABLE facts ADD COLUMN said INTEGER;
@@ -53,11 +53,15 @@ ALTER TABLE facts ADD COLUMN said INTEGER;
 ALTER TABLE facts ADD COLUMN ended INTEGER;
 -- it holds until then by itself
 ALTER TABLE facts ADD COLUMN until INTEGER;
+-- a rule the owner still has to hear about: see `Tell`
+ALTER TABLE facts ADD COLUMN tell INTEGER NOT NULL DEFAULT 0;
+-- what replaced this one was a rule; undoing that brings it back
+ALTER TABLE facts ADD COLUMN by_rule INTEGER NOT NULL DEFAULT 0;
 -- the message with the quote
 CREATE TABLE sources(fact INTEGER NOT NULL, episode INTEGER NOT NULL, PRIMARY KEY(fact, episode));
 CREATE INDEX sources_episode ON sources(episode);
 -- facts still to be compared; old = 0: with whatever is similar
-CREATE TABLE compare(new INTEGER NOT NULL, old INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(new, old));
+CREATE TABLE compare(new INTEGER NOT NULL, old INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, tried INTEGER, PRIMARY KEY(new, old));
 -- nothing fades any more
 INSERT INTO compare(new, old) SELECT id, 0 FROM facts WHERE status='faded';
 UPDATE facts SET status='active', strength=max(strength, 1) WHERE status='faded';
@@ -161,6 +165,16 @@ pub struct Episode {
     pub typed: Option<String>,
     /// `Some("")` = no outside text, `None` = not known.
     pub outside: Option<String>,
+}
+
+/// How a rule came about, for the note to the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tell {
+    New = 1,
+    /// It was a fact until they said it as a rule.
+    Known = 2,
+    /// Found among the facts after an upgrade.
+    Found = 3,
 }
 
 /// A fact that holds, unless the search was for history.
@@ -267,7 +281,7 @@ pub(crate) fn row_to_fact(r: &rusqlite::Row) -> rusqlite::Result<Fact> {
             origin: r.get(9)?,
             quote: r.get(10)?,
         },
-        rule: r.get(11)?,
+        rule: r.get::<_, i64>(11)? == 1,
         said: r.get(12)?,
         ended: r.get(13)?,
         until: r.get(14)?,
@@ -451,15 +465,18 @@ impl Store {
     }
 
     /// The message in which the owner typed this, if it is one of their last
-    /// in a conversation.
-    pub fn owner_said(&self, agent: &str, conv: &str, quote: &str) -> anyhow::Result<Option<i64>> {
+    /// in a conversation, and its length.
+    pub fn owner_said(&self, agent: &str, conv: &str, quote: &str) -> anyhow::Result<Option<(i64, usize)>> {
         let mut st = self.db.prepare_cached(
             "SELECT id, typed FROM episodes WHERE agent=? AND conversation=? AND typed IS NOT NULL
              ORDER BY id DESC LIMIT 500",
         )?;
         let typed: Vec<(i64, String)> =
             st.query_map([agent, conv], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-        Ok(typed.into_iter().find(|(_, t)| find_quote(quote, [t.as_str()])).map(|(id, _)| id))
+        Ok(typed
+            .into_iter()
+            .find(|(_, t)| find_quote(quote, [t.as_str()]))
+            .map(|(id, t)| (id, t.chars().count())))
     }
 
     pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<()> {
@@ -688,14 +705,10 @@ impl Store {
             .collect())
     }
 
-    /// The older versions of a fact that this agent may see, the last one first.
-    pub fn versions(&self, agent: &str, id: i64) -> anyhow::Result<Vec<Fact>> {
-        Ok(older(self.all(agent)?).remove(&id).unwrap_or_default())
-    }
-
-    /// The older versions of every fact of all agents, by the current one.
-    pub fn history(&self) -> anyhow::Result<HashMap<i64, Vec<Fact>>> {
-        Ok(older(self.rows(None)?))
+    /// The older versions of every fact that this agent may see, the last one
+    /// first, by the current one. Of all agents, without one.
+    pub fn history(&self, agent: Option<&str>) -> anyhow::Result<HashMap<i64, Vec<Fact>>> {
+        Ok(older(self.rows(agent)?))
     }
 
     /// What holds now instead of a fact that came from this message, or that an
@@ -717,12 +730,26 @@ impl Store {
         let mut st = self.db.prepare_cached("SELECT fact FROM sources WHERE episode=?")?;
         let linked: HashSet<i64> = st.query_map([said.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
         let all: HashMap<i64, Row> = self.all(&m.agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
-        let changed = |r: &&Row| {
-            // A quote could also be in a message from after the change.
+        // A quote could also be in a message from after the change.
+        let from_here = |r: &&Row| {
             let quoted = || r.fact.from.quote.len() >= 10 && find_quote(&r.fact.from.quote, [typed]);
-            r.fact.ended.is_some_and(|end| end >= said.ts) && (linked.contains(&r.fact.id) || quoted())
+            linked.contains(&r.fact.id) || quoted()
         };
-        let now = all.values().filter(changed).filter_map(|r| all.get(&newest(&all, r.fact.id)?));
+        // It, or what it was merged into, was replaced since.
+        let changed = |r: &&Row| {
+            let (mut r, mut left) = (*r, 100);
+            loop {
+                if r.fact.ended.is_some_and(|end| end >= said.ts) {
+                    return true;
+                }
+                match r.by.filter(|_| !r.active && left > 0).and_then(|by| all.get(&by)) {
+                    Some(next) => (r, left) = (next, left - 1),
+                    None => return false,
+                }
+            }
+        };
+        let old = all.values().filter(from_here).filter(changed);
+        let now = old.filter_map(|r| all.get(&newest(&all, r.fact.id)?));
         Ok(now.filter(|r| r.holds).map(|r| r.fact.clone()).max_by_key(|f| (f.said, f.id)))
     }
 
@@ -885,14 +912,38 @@ impl Store {
         Ok(())
     }
 
-    /// The model said nothing about this pair. It is asked three times.
+    /// The model said nothing about this pair. It is asked on three days, by
+    /// however many agents.
     pub fn no_answer(&self, a: i64, b: i64) -> anyhow::Result<()> {
         self.db.execute(
-            "UPDATE compare SET tries = tries + 1 WHERE (new=?1 AND old=?2) OR (new=?2 AND old=?1)",
-            [a, b],
+            "UPDATE compare SET tries = tries + 1, tried = ?3
+             WHERE ((new=?1 AND old=?2) OR (new=?2 AND old=?1)) AND tried IS NOT ?3",
+            [a, b, self.now() / 86_400],
         )?;
         self.db.execute("DELETE FROM compare WHERE tries >= 3", [])?;
         Ok(())
+    }
+
+    pub fn tell(&self, id: i64, how: Option<Tell>) -> anyhow::Result<()> {
+        self.db
+            .execute("UPDATE facts SET tell = ? WHERE id = ?", params![how.map_or(0, |h| h as i64), id])?;
+        Ok(())
+    }
+
+    /// Rules of all agents that the owner hasn't heard about.
+    pub fn untold(&self) -> anyhow::Result<Vec<(Fact, Tell)>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {FACT_COLS}, f.tell FROM facts f WHERE f.tell > 0 AND f.rule = 1 AND f.status = 'active' ORDER BY f.id"
+        ))?;
+        let rows = st.query_map([], |r| {
+            let how = match r.get(NEXT_COL)? {
+                1i64 => Tell::New,
+                2 => Tell::Known,
+                _ => Tell::Found,
+            };
+            Ok((row_to_fact(r)?, how))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// The owner's rules for this agent.
@@ -914,39 +965,77 @@ impl Store {
     }
 
     pub fn set_rule(&self, id: i64, rule: bool) -> anyhow::Result<()> {
-        self.db.execute("UPDATE facts SET rule = ? WHERE id = ?", params![rule, id])?;
+        self.db.execute("UPDATE facts SET rule = ? WHERE id = ?", params![if rule { 1 } else { -1 }, id])?;
         Ok(())
     }
 
-    /// The owner didn't mean it as a rule. What it replaced holds again. If it
-    /// was `found` among the facts, it goes on as one. `false`: there is no such
-    /// rule any more.
-    pub fn undo_rule(&mut self, id: i64, created: i64, found: bool) -> anyhow::Result<bool> {
+    /// The owner didn't mean it as a rule. What it replaced holds again, as does a fact that became part of it. If it
+    /// was `known` as a fact before, it goes on as one. Returns its text, or
+    /// `None` if there is no such rule any more.
+    pub fn undo_rule(&mut self, id: i64, created: i64, known: bool) -> anyhow::Result<Option<String>> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // It stays as a hidden row, or the night would learn it again.
-        let status = if found { "active" } else { "undone" };
-        let n = tx.execute(
-            "UPDATE facts SET rule = 0, status = ?3 WHERE id = ?1 AND created = ?2 AND rule = 1 AND status = 'active'",
-            params![id, created, status],
+        // The night may have merged it with its own version of the same rule.
+        let now: Option<i64> = tx
+            .query_row(
+                "WITH RECURSIVE v(id) AS (SELECT id FROM facts WHERE id = ?1 AND created = ?2 UNION
+                   SELECT f.replaced_by FROM facts f JOIN v ON f.id = v.id WHERE f.status = 'merged')
+                 SELECT f.id FROM facts f JOIN v ON f.id = v.id WHERE f.status = 'active' AND f.rule = 1",
+                [id, created],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(now) = now else { return Ok(None) };
+        tx.execute(
+            "WITH RECURSIVE v(id) AS (SELECT ?1 UNION
+               SELECT f.id FROM facts f JOIN v ON f.replaced_by = v.id WHERE f.status = 'merged')
+             UPDATE facts SET status = 'active', ended = NULL, replaced_by = NULL, by_rule = 0
+             WHERE replaced_by IN (SELECT id FROM v) AND (status = 'replaced' AND by_rule = 1
+               OR status = 'merged' AND rule != 1
+                 AND (SELECT rule FROM facts r WHERE r.id = facts.replaced_by) = 1)",
+            [now],
         )?;
-        if n > 0 && !found {
-            tx.execute(
-                "UPDATE facts SET status = 'active', ended = NULL, replaced_by = NULL WHERE replaced_by = ?",
-                [id],
-            )?;
-        }
+        // Else it stays as a hidden row, or the night would learn it again.
+        let status = if known { "active" } else { "undone" };
+        tx.execute("UPDATE facts SET rule = -1, tell = 0, status = ?2 WHERE id = ?1", params![now, status])?;
+        let text = tx.query_row("SELECT text FROM facts WHERE id = ?", [now], |r| r.get(0))?;
         tx.commit()?;
-        Ok(n > 0)
+        Ok(Some(text))
     }
 
-    /// Did the owner undo a rule with this quote from this message?
-    pub fn undone(&self, episode: i64, quote: &str) -> anyhow::Result<bool> {
+    /// Did the owner undo or delete this rule, which comes from this message?
+    /// Other facts in the message are fine.
+    pub fn undone(&self, episode: i64, f: &NewFact) -> anyhow::Result<bool> {
         let mut st = self.db.prepare_cached(
-            "SELECT f.quote FROM facts f JOIN sources s ON s.fact = f.id WHERE s.episode = ? AND f.status = 'undone'",
+            "SELECT f.quote, f.text FROM facts f JOIN sources s ON s.fact = f.id
+             WHERE s.episode = ? AND (f.status = 'undone' OR f.rule = -1 AND f.status = 'active')",
         )?;
-        let undone = st.query_map([episode], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
-        let quote = plain(quote);
-        Ok(undone.iter().map(|q| plain(q)).any(|q| q.contains(&quote) || quote.contains(&q)))
+        let undone = st
+            .query_map([episode], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<(String, String)>, _>>()?;
+        let quote = plain(&f.from.quote);
+        Ok(undone.iter().any(|(q, text)| {
+            let q = plain(q);
+            let same = !q.is_empty() && !quote.is_empty() && (q.contains(&quote) || quote.contains(&q));
+            text.eq_ignore_ascii_case(&f.text) || f.rule && same
+        }))
+    }
+
+    /// The same fact, if a newer one has replaced it since `said`.
+    pub fn replaced_since(&self, agent: &str, text: &str, said: i64) -> anyhow::Result<Option<i64>> {
+        let sql = "SELECT id FROM facts WHERE status = 'replaced' AND ended > ? AND agent IN ('', ?)
+                   AND lower(text) = lower(?) ORDER BY id DESC LIMIT 1";
+        Ok(self.db.query_row(sql, params![said, agent, text], |r| r.get(0)).optional()?)
+    }
+
+    pub fn share(&self, id: i64) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET agent = '' WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// Everything long the owner typed or pasted.
+    pub fn pasted(&self, longer_than: usize) -> anyhow::Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT typed FROM episodes WHERE length(typed) > ?")?;
+        Ok(st.query_map([longer_than as i64], |r| r.get(0))?.collect::<Result<_, _>>()?)
     }
 
     /// The message a fact comes from.
@@ -988,7 +1077,8 @@ impl Store {
     /// `new` holds since `at`; `old` becomes history.
     pub fn supersede(&self, old: i64, new: i64, at: i64) -> anyhow::Result<()> {
         self.db.execute(
-            "UPDATE facts SET status='replaced', replaced_by=?, ended=? WHERE id=?",
+            "UPDATE facts SET status='replaced', replaced_by=?1, ended=?2,
+             by_rule = COALESCE((SELECT rule = 1 FROM facts WHERE id=?1), 0) WHERE id=?3",
             params![new, at, old],
         )?;
         Ok(())
@@ -1041,6 +1131,13 @@ impl Store {
     /// Forget on request: the text is really deleted.
     pub fn delete(&mut self, agent: &str, id: i64) -> anyhow::Result<bool> {
         let tx = self.db.transaction()?;
+        // The night would learn a rule again from the message.
+        let rule = "UPDATE facts SET status='undone', rule=-1, tell=0 WHERE id=? AND agent IN ('', ?) AND rule=1 AND status='active'
+                    AND EXISTS (SELECT 1 FROM sources WHERE fact = facts.id)";
+        if tx.execute(rule, params![id, agent])? > 0 {
+            tx.commit()?;
+            return Ok(true);
+        }
         let n = tx.execute("DELETE FROM facts WHERE id=? AND agent IN ('', ?)", params![id, agent])?;
         if n > 0 {
             forget_links(&tx, id)?;
@@ -1345,6 +1442,7 @@ INSERT INTO state VALUES('consolidated:a', '1');
         assert_eq!(count(&s, "SELECT episode FROM sources"), 7);
         // Nothing points to it once it is deleted.
         s.db.execute("INSERT INTO compare(new, old) VALUES(?1, 0), (99, ?1)", [id]).unwrap();
+        s.set_rule(id, false).unwrap();
         s.delete("a", id).unwrap();
         assert_eq!(count(&s, "SELECT (SELECT count(*) FROM sources) + (SELECT count(*) FROM compare)"), 0);
     }
