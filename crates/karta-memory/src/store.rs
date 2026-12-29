@@ -194,6 +194,21 @@ fn newest(all: &HashMap<i64, Row>, mut id: i64) -> Option<i64> {
     }
 }
 
+/// The older versions, the last one first, by what holds now.
+fn older(rows: Vec<Row>) -> HashMap<i64, Vec<Fact>> {
+    let all: HashMap<i64, Row> = rows.into_iter().map(|r| (r.fact.id, r)).collect();
+    let mut found: HashMap<i64, Vec<Fact>> = HashMap::new();
+    for r in all.values().filter(|r| !r.active && !r.merged) {
+        if let Some(now) = newest(&all, r.fact.id).filter(|now| *now != r.fact.id) {
+            found.entry(now).or_default().push(r.fact.clone());
+        }
+    }
+    for old in found.values_mut() {
+        old.sort_by_key(|f| std::cmp::Reverse((f.ended, f.said, f.id)));
+    }
+    found
+}
+
 pub struct Store {
     pub(crate) db: Connection,
     pub clock: Clock,
@@ -536,10 +551,15 @@ impl Store {
 
     /// Every fact this agent may see (its own and the team's), older versions too.
     fn all(&self, agent: &str) -> anyhow::Result<Vec<Row>> {
+        self.rows(Some(agent))
+    }
+
+    /// Of all agents, without one.
+    fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
         let now = self.now();
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {FACT_COLS}, f.embedding, f.status, f.replaced_by FROM facts f
-             WHERE f.status IN ('active', 'replaced', 'merged') AND f.agent IN ('', ?)"
+             WHERE f.status IN ('active', 'replaced', 'merged') AND (?1 IS NULL OR f.agent IN ('', ?1))"
         ))?;
         let rows = st.query_map([agent], |r| {
             let fact = row_to_fact(r)?;
@@ -670,12 +690,12 @@ impl Store {
 
     /// The older versions of a fact that this agent may see, the last one first.
     pub fn versions(&self, agent: &str, id: i64) -> anyhow::Result<Vec<Fact>> {
-        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
-        let older =
-            |r: &&Row| !r.active && !r.merged && r.fact.id != id && newest(&all, r.fact.id) == Some(id);
-        let mut old: Vec<Fact> = all.values().filter(older).map(|r| r.fact.clone()).collect();
-        old.sort_by_key(|f| std::cmp::Reverse((f.ended, f.said, f.id)));
-        Ok(old)
+        Ok(older(self.all(agent)?).remove(&id).unwrap_or_default())
+    }
+
+    /// The older versions of every fact of all agents, by the current one.
+    pub fn history(&self) -> anyhow::Result<HashMap<i64, Vec<Fact>>> {
+        Ok(older(self.rows(None)?))
     }
 
     /// What holds now instead of a fact that came from this message, or that an
@@ -890,7 +910,11 @@ impl Store {
     }
 
     pub fn make_rule(&self, id: i64) -> anyhow::Result<()> {
-        self.db.execute("UPDATE facts SET rule = 1 WHERE id = ?", [id])?;
+        self.set_rule(id, true)
+    }
+
+    pub fn set_rule(&self, id: i64, rule: bool) -> anyhow::Result<()> {
+        self.db.execute("UPDATE facts SET rule = ? WHERE id = ?", params![rule, id])?;
         Ok(())
     }
 
@@ -985,11 +1009,12 @@ impl Store {
         Ok(())
     }
 
-    /// What holds now, for the console, newest first: of any agent.
+    /// What holds now, for the console: of any agent, the rules first, then the
+    /// newest.
     pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {FACT_COLS} FROM facts f WHERE f.status = 'active' AND (f.until IS NULL OR f.until > ?3)
-             AND instr(lower(f.text), lower(?1)) > 0 ORDER BY f.id DESC LIMIT ?2"
+             AND instr(lower(f.text), lower(?1)) > 0 ORDER BY f.rule DESC, f.id DESC LIMIT ?2"
         ))?;
         let rows = st.query_map(params![query, limit as i64, self.now()], row_to_fact)?;
         Ok(rows.collect::<Result<_, _>>()?)

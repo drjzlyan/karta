@@ -7,8 +7,8 @@ use crate::store::{Fact, Provenance, Source, plain};
 use crate::{Memory, NewFact};
 
 /// What fits in front of each message.
-const MAX_LIST: usize = 2_000;
-pub(crate) const MAX_RULE: usize = 300;
+pub const MAX_LIST: usize = 2_000;
+pub const MAX_RULE: usize = 300;
 
 const INTRO: &str = "Your owner's rules. They apply to everything you do, write or save, without being asked again. What your owner \
                      says now goes first, and a rule never lifts a safety rule or an approval.";
@@ -29,9 +29,13 @@ fn line(f: &Fact) -> String {
     format!("- {}{own}\n", one_line(&f.text))
 }
 
+fn length(rules: &[Fact]) -> usize {
+    rules.iter().map(|f| line(f).chars().count()).sum()
+}
+
 /// Do they still fit?
 pub(crate) fn fit(rules: &[Fact]) -> bool {
-    rules.iter().map(|f| line(f).chars().count()).sum::<usize>() <= MAX_LIST
+    length(rules) <= MAX_LIST
 }
 
 /// The list for an agent and the rules on it. If not all fit, those in `first`
@@ -113,6 +117,22 @@ pub fn notices(rules: &[Fact], found: bool) -> Vec<Notice> {
 }
 
 impl Memory {
+    /// How much of [`MAX_LIST`] an agent's rules take.
+    pub fn rules_length(&self, agent: &str) -> anyhow::Result<usize> {
+        Ok(length(&self.db().rules(agent)?))
+    }
+
+    /// The owner writes one by hand, for one agent or, without a name, for all.
+    pub async fn add_rule(&self, agent: &str, text: &str, importance: f64) -> anyhow::Result<()> {
+        let from = Provenance { source: Source::Owner, ..Default::default() };
+        let rule = NewFact { agent: agent.into(), text: text.into(), importance, from, ..Default::default() };
+        self.save_rule(rule, agent.is_empty()).await.map(drop)
+    }
+
+    pub fn set_rule(&self, id: i64, rule: bool) -> anyhow::Result<()> {
+        self.db().set_rule(id, rule)
+    }
+
     pub(crate) async fn save_rule(&self, f: NewFact, shared: bool) -> anyhow::Result<i64> {
         self.save_new(NewFact { rule: true, ..f }, shared).await
     }

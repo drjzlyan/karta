@@ -904,6 +904,36 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
     assert_eq!(ok("GET", "/memory?q=tea", NONE).await["facts"], json!([]));
 
     // Forgetting for good: first the list, then exactly what was on it.
+    // Rules, on top, and what they replaced.
+    let rules = async || {
+        let r = ok("GET", "/memory", NONE).await;
+        let facts = r["facts"].as_array().unwrap().clone();
+        (facts.into_iter().filter(|f| f["rule"] == true).collect::<Vec<_>>(), r["rules"].clone())
+    };
+    ok("POST", "/memory", json!({"text": "Prices with VAT", "importance": 4, "rule": true})).await;
+    ok("POST", "/memory", json!({"text": "Likes oolong", "importance": 3})).await;
+    let (list, room) = rules().await;
+    assert_eq!(
+        (list.len(), &list[0]["text"], &list[0]["before"]),
+        (1, &json!("Prices with VAT"), &json!([]))
+    );
+    assert!(room["used"].as_u64().unwrap() > 15 && room["max"] == 2000, "{room}");
+    let all = ok("GET", "/memory", NONE).await["facts"].clone();
+    assert_eq!(all[0]["rule"], true, "first, although it is older");
+    let long = json!({"text": "x".repeat(301), "importance": 4, "rule": true});
+    assert!(me("POST", "/memory", long).await.1.to_string().contains("300"));
+    let tea =
+        all.as_array().unwrap().iter().find(|f| f["text"] == "Likes oolong").unwrap()["id"].as_i64().unwrap();
+    ok("PUT", &format!("/memory/{tea}"), json!({"text": "Serve oolong", "importance": 3, "rule": true}))
+        .await;
+    assert_eq!(rules().await.0.len(), 2);
+    ok("PUT", &format!("/memory/{tea}"), json!({"text": "Serve oolong", "importance": 3})).await;
+    assert_eq!(rules().await.0.len(), 2, "a change of the text leaves it a rule");
+    ok("PUT", &format!("/memory/{tea}"), json!({"text": "Serve oolong", "importance": 3, "rule": false}))
+        .await;
+    assert_eq!(rules().await.0.len(), 1);
+    ok("DELETE", &format!("/memory/{tea}"), NONE).await;
+
     ok("POST", "/memory", json!({"text": "A telescope is hidden", "importance": 3})).await;
     let id = ok("GET", "/memory?q=telescope", NONE).await["facts"][0]["id"].as_i64().unwrap();
     let traces = async || ok("POST", &format!("/memory/{id}/traces"), json!({"words": ["telescope"]})).await;

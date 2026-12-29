@@ -31,7 +31,7 @@ use karta_core::llm::{Closeness, Embedder, Message, Provider, Role};
 
 pub use built_in::BuiltIn;
 pub use forget::{REMOVED, Traces};
-pub use rules::notices;
+pub use rules::{MAX_LIST, MAX_RULE, notices};
 pub use sleep::SleepReport;
 pub use store::{Fact, Found, NewFact, Provenance, Source, Store, find_quote};
 pub use tools::register;
@@ -262,6 +262,10 @@ impl Memory {
 
     pub fn browse(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Fact>> {
         self.db().browse(query, limit)
+    }
+
+    pub fn history(&self) -> anyhow::Result<HashMap<i64, Vec<Fact>>> {
+        self.db().history()
     }
 
     pub async fn edit(&self, id: i64, text: &str, importance: f64, share: bool) -> anyhow::Result<bool> {
@@ -1840,5 +1844,17 @@ mod tests {
         assert!(
             told.iter().all(|n| n.text.chars().count() < 4_000 && n.buttons.iter().all(|r| r.len() <= 4))
         );
+    }
+
+    #[tokio::test]
+    async fn the_console_shows_history_for_all_agents() {
+        let (_d, m) = scripted(vec![]);
+        let (old, new) = bookkeepers(&m).await;
+        let own = m.remember("b", "b's own old note", 3.0, vec![], false, owners()).await.unwrap();
+        let newer = m.remember("b", "b's own new note", 3.0, vec![], false, owners()).await.unwrap();
+        m.db().supersede(own, newer, 5).unwrap();
+        let before = m.history().unwrap();
+        assert_eq!(before.len(), 2);
+        assert_eq!((before[&new][0].id, before[&newer][0].id), (old, own));
     }
 }

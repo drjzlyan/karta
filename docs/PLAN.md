@@ -115,8 +115,8 @@
 - Semantic: facts and entities pulled from episodes into a graph plus vector search (`sqlite-vec`), using Synthetic's `/embeddings` endpoint (`hf:nomic-ai/nomic-embed-text-v1.5`, which is included in the plan and not rate-limited), with local `fastembed` as an offline fallback.
 - Procedural: skills, which are learned habits.
 - Self/identity: `SOUL.md` and `USER.md`, kept up to date by the agent.
-- A nightly "sleep" job: replay the day, merge duplicates, strengthen what gets recalled, let unused items fade, and flag contradictions.
-- Recall: search by keyword, vector and graph neighbours, ranked by recency, importance and how often an item is used.
+- A nightly "sleep" job: replay the day, merge duplicates, settle contradictions (the older version becomes history), and learn the owner's rules. Nothing fades.
+- Recall: search by keyword, vector and graph neighbours, ranked by relevance and importance; age only decides between equals.
 
 ## Phases
 1. Workspace, core loop, Telegram, Synthetic provider, file and shell tools, vault (the first secret, `secret://synthetic`, is added with the CLI).
