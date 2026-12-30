@@ -265,6 +265,9 @@ fn older(rows: Vec<Row>) -> HashMap<i64, Vec<Fact>> {
     found
 }
 
+/// A text, its vector with the lowest score that counts, and its weight.
+pub type Weighted<'a> = (&'a str, Option<(&'a [f32], f32)>, f64);
+
 pub struct Store {
     pub(crate) db: Connection,
     pub clock: Clock,
@@ -748,12 +751,7 @@ impl Store {
 
     /// What an agent is shown without asking: facts that hold and fit one of
     /// `texts` by themselves, not only through others. Each text has its weight.
-    pub fn fitting(
-        &self,
-        agent: &str,
-        texts: &[(&str, Option<(&[f32], f32)>, f64)],
-        limit: usize,
-    ) -> anyhow::Result<Vec<Found>> {
+    pub fn fitting(&self, agent: &str, texts: &[Weighted<'_>], limit: usize) -> anyhow::Result<Vec<Found>> {
         let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
         let mut best: Vec<(f64, Found)> = vec![];
         for (text, vector, weight) in texts {

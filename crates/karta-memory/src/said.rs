@@ -34,7 +34,7 @@ pub struct Scope {
 /// The one condition for every way of searching.
 fn allowed() -> String {
     format!(
-        "e.agent = :agent AND e.text != :removed AND (:from IS NULL OR e.ts >= :from) AND (:to IS NULL OR e.ts < :to)
+        "e.agent = :agent AND (:from IS NULL OR e.ts >= :from) AND (:to IS NULL OR e.ts < :to)
          AND e.id NOT IN (
            SELECT id FROM (
              SELECT id, ts FROM episodes WHERE agent = :agent AND conversation = :open AND id >= :first
@@ -64,7 +64,7 @@ impl Store {
         let (from, to) = scope.days.as_ref().map(|d| (d.start, d.end)).unzip();
         let mut rows = st.query(named_params! {
             ":agent": scope.agent, ":open": open, ":first": first.unwrap_or(0), ":from": from, ":to": to,
-            ":loaded": self.now() - LOADED, ":removed": REMOVED, ":query": query,
+            ":loaded": self.now() - LOADED, ":query": query,
         })?;
         let mut found = vec![];
         while let Some(r) = rows.next()? {
@@ -93,13 +93,13 @@ impl Store {
         scope: &Scope,
     ) -> anyhow::Result<Vec<(i64, Range<usize>)>> {
         let vector = to_bytes(vector);
-        let sql = format!(
-            "SELECT p.episode, p.start, p.stop, p.embedding FROM passages p JOIN episodes e ON e.id = p.episode
-             WHERE p.model = :query AND {}",
-            allowed()
-        );
         let mut best: HashMap<i64, (f32, Range<usize>)> = HashMap::new();
-        self.in_scope(&sql, scope, &self.embeddings_are_of()?, |r| {
+        // Nearly all of them are read, so an index would only slow it down.
+        let mut st = self.db.prepare_cached(
+            "SELECT episode, start, stop, embedding FROM passages NOT INDEXED WHERE model = ?",
+        )?;
+        let mut rows = st.query([self.embeddings_are_of()?])?;
+        while let Some(r) = rows.next()? {
             let c = closeness(&vector, r.get_ref(3)?.as_blob()?);
             if c > lowest {
                 let id = r.get(0)?;
@@ -107,11 +107,27 @@ impl Store {
                     best.insert(id, (c, r.get::<_, i64>(1)? as usize..r.get::<_, i64>(2)? as usize));
                 }
             }
-            Ok(())
-        })?;
+        }
         let mut best: Vec<_> = best.into_iter().collect();
         best.sort_by(|(a, (x, _)), (b, (y, _))| y.total_cmp(x).then(b.cmp(a)));
-        Ok(best.into_iter().take(CANDIDATES).map(|(id, (_, place))| (id, place)).collect())
+        // Whose they are comes last: looking at every message takes much longer.
+        let sql = format!(
+            "SELECT e.id FROM episodes e WHERE e.id IN (SELECT value FROM json_each(:query)) AND {}",
+            allowed()
+        );
+        let mut found = vec![];
+        for part in best.chunks(500) {
+            let ids: Vec<i64> = part.iter().map(|(id, _)| *id).collect();
+            let ids = serde_json::to_string(&ids)?;
+            let allowed: HashSet<i64> = self.in_scope(&sql, scope, &ids, |r| r.get(0))?.into_iter().collect();
+            let part = part.iter().filter(|(id, _)| allowed.contains(id));
+            found.extend(part.map(|(id, (_, place))| (*id, place.clone())));
+            if found.len() >= CANDIDATES {
+                break;
+            }
+        }
+        found.truncate(CANDIDATES);
+        Ok(found)
     }
 
     /// Words and meaning, combined by rank as in [`Store::recall`].
@@ -139,11 +155,18 @@ impl Store {
         best.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(b.cmp(a)));
         let words = search_words(query);
         let mut found = vec![];
-        for (id, _) in best.into_iter().take(limit) {
+        for (id, _) in best {
+            if found.len() == limit {
+                break;
+            }
             let e = match known.remove(&id) {
                 Some(e) => e,
                 None => self.message(id)?,
             };
+            // An older Karta may have removed it, which knows nothing of passages.
+            if e.text == REMOVED {
+                continue;
+            }
             let passage = best_part(&e.text, &words, near.remove(&id));
             found.push(Heard { episode: e, passage });
         }
@@ -159,10 +182,10 @@ impl Store {
         limit: usize,
     ) -> anyhow::Result<(Vec<Heard>, usize)> {
         let sql = format!(
-            "SELECT e.id FROM episodes e WHERE {} AND e.conversation NOT LIKE :query ORDER BY e.id",
+            "SELECT e.id FROM episodes e WHERE {} AND e.text != :query AND e.conversation NOT LIKE 'heartbeat:%' ORDER BY e.id",
             allowed()
         );
-        let mut ids: Vec<i64> = self.in_scope(&sql, scope, "heartbeat:%", |r| r.get(0))?;
+        let mut ids: Vec<i64> = self.in_scope(&sql, scope, REMOVED, |r| r.get(0))?;
         ids.retain(|id| !known.contains(id));
         let more = ids.len().saturating_sub(limit);
         let heard = |id: &i64| {

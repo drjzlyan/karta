@@ -14,8 +14,6 @@ const OVERLAP: usize = 150;
 
 /// Vectors of the last model are kept for so many seconds.
 const KEEP_VECTORS: i64 = 2 * 86_400;
-/// `?1` is the model in use, `?2` whether all others are done for.
-const DUE: &str = "(model IS NULL OR ?2 AND (model < ?1 OR model > ?1)) AND stop > start";
 
 /// The passages of a message, as places in its bytes. None if there is nothing
 /// to find in it.
@@ -83,15 +81,20 @@ pub(crate) fn forget(db: &Connection, episode: i64) -> rusqlite::Result<()> {
 }
 
 impl Store {
-    /// Messages without passages, the newest first. The heartbeat talks to
+    /// Messages after `after` without passages, the newest first. The heartbeat talks to
     /// itself, so words are enough for that.
-    pub fn uncut(&self, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
+    pub fn uncut(&self, after: i64, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
         let mut st = self.db.prepare_cached(
-            "SELECT id, text FROM episodes e WHERE NOT EXISTS (SELECT 1 FROM passages WHERE episode = e.id)
+            "SELECT id, text FROM episodes e WHERE id > ?3 AND NOT EXISTS (SELECT 1 FROM passages WHERE episode = e.id)
              AND conversation NOT LIKE 'heartbeat:%' AND text != ?1 ORDER BY id DESC LIMIT ?2",
         )?;
-        let rows = st.query_map(params![REMOVED, limit as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = st.query_map(params![REMOVED, limit as i64, after], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The number of the last message of all.
+    pub fn last_message(&self) -> anyhow::Result<i64> {
+        Ok(self.db.query_row("SELECT COALESCE(MAX(id), 0) FROM episodes", [], |r| r.get(0))?)
     }
 
     /// `false` if the message no longer has this text.
@@ -101,8 +104,8 @@ impl Store {
         let cut: Option<bool> = tx.query_row(same, params![episode, text], |r| r.get(0)).optional()?;
         if cut == Some(false) {
             // An empty one says that there is nothing to find.
-            let parts = if parts.is_empty() { &[0..0] } else { parts };
-            for p in parts {
+            let nothing = std::iter::once(0..0).filter(|_| parts.is_empty());
+            for p in nothing.chain(parts.iter().cloned()) {
                 tx.execute(
                     "INSERT INTO passages(episode, start, stop) VALUES(?, ?, ?)",
                     [episode, p.start as i64, p.end as i64],
@@ -113,22 +116,27 @@ impl Store {
         Ok(cut.is_some())
     }
 
-    /// Which passages need a vector of the model in use. Those of another one
-    /// keep theirs for a while: it may be back soon.
-    fn due(&self) -> anyhow::Result<(String, bool)> {
+    /// The model in use, and which passages need a vector of it (`?1`). Those of
+    /// another one keep theirs for a while: it may be back soon.
+    fn due(&self) -> anyhow::Result<(String, &'static str)> {
         let since = self.get_state("embedding_since")?.and_then(|s| s.parse().ok()).unwrap_or(0);
-        Ok((self.embeddings_are_of()?, self.now() - since > KEEP_VECTORS))
+        // Written so that the index is used.
+        let which = match self.now() - since > KEEP_VECTORS {
+            true => "(model IS NULL OR model < ?1 OR model > ?1) AND stop > start",
+            false => "model IS NULL AND ?1 IS NOT NULL AND stop > start",
+        };
+        Ok((self.embeddings_are_of()?, which))
     }
 
     /// Passages without a vector, those of the newest messages first.
     pub fn unprepared(&self, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
-        let (model, all) = self.due()?;
+        let (model, due) = self.due()?;
         let mut st = self.db.prepare_cached(&format!(
             "SELECT p.id, p.start, p.stop, e.text FROM passages p JOIN episodes e ON e.id = p.episode
-             WHERE p.id IN (SELECT id FROM passages WHERE {DUE} ORDER BY episode DESC, id LIMIT ?3)
+             WHERE p.id IN (SELECT id FROM passages WHERE {due} ORDER BY episode DESC, id LIMIT ?2)
              ORDER BY p.episode DESC, p.id"
         ))?;
-        let rows = st.query_map(params![model, all, limit as i64], |r| {
+        let rows = st.query_map(params![model, limit as i64], |r| {
             let place = r.get::<_, i64>(1)? as usize..r.get::<_, i64>(2)? as usize;
             Ok((r.get(0)?, r.get::<_, String>(3)?.get(place).unwrap_or_default().to_string()))
         })?;
@@ -137,9 +145,9 @@ impl Store {
 
     /// How many passages wait for a vector.
     pub fn waiting(&self) -> anyhow::Result<usize> {
-        let (model, all) = self.due()?;
-        let sql = format!("SELECT count(*) FROM passages WHERE {DUE}");
-        Ok(self.db.query_row(&sql, params![model, all], |r| r.get::<_, i64>(0))? as usize)
+        let (model, due) = self.due()?;
+        let sql = format!("SELECT count(*) FROM passages WHERE {due}");
+        Ok(self.db.query_row(&sql, [model], |r| r.get::<_, i64>(0))? as usize)
     }
 
     /// `false` if the passage is gone or `model` is no longer in use.
@@ -173,7 +181,7 @@ mod tests {
     }
 
     fn cut_all(s: &mut Store) {
-        for (id, text) in s.uncut(1_000).unwrap() {
+        for (id, text) in s.uncut(0, 1_000).unwrap() {
             assert!(s.add_passages(id, &text, &cut(&text)).unwrap());
         }
     }
@@ -189,7 +197,7 @@ mod tests {
     #[test]
     fn a_short_message_is_one_passage() {
         for text in ["ok", "Two lines.\n\nAnd a second paragraph.", &"é".repeat(MAX)] {
-            assert_eq!(cut(text), [0..text.len()]);
+            assert_eq!((cut(text).len(), cut(text)[0].clone()), (1, 0..text.len()));
         }
         assert!(cut(" \n ").is_empty(), "nothing to find");
     }
@@ -236,9 +244,9 @@ mod tests {
         let first = say(&mut s, "telegram:1", "The hall is green");
         let blank = say(&mut s, "telegram:1", " ");
         say(&mut s, "heartbeat:1", "HEARTBEAT_OK");
-        assert_eq!(s.uncut(9).unwrap().iter().map(|u| u.0).collect::<Vec<_>>(), [blank, first]);
+        assert_eq!(s.uncut(0, 9).unwrap().iter().map(|u| u.0).collect::<Vec<_>>(), [blank, first]);
         cut_all(&mut s);
-        assert!(s.uncut(9).unwrap().is_empty());
+        assert!(s.uncut(0, 9).unwrap().is_empty());
         // Another program was faster.
         assert!(s.add_passages(first, "The hall is green", &cut("The hall is green")).unwrap());
         assert_eq!(count(&s.db, &format!("SELECT count(*) FROM passages WHERE episode = {first}")), 1);
@@ -269,7 +277,7 @@ mod tests {
         let old = Connection::open(&old).unwrap();
         assert_eq!(count(&old, "SELECT count(*) FROM episodes WHERE text LIKE '[removed%'"), 1);
         // And it isn't cut again.
-        assert!(s.uncut(9).unwrap().is_empty());
+        assert!(s.uncut(0, 9).unwrap().is_empty());
     }
 
     #[test]
@@ -315,7 +323,7 @@ mod tests {
         s.db.execute_batch("DROP TABLE passages; PRAGMA user_version = 2").unwrap();
         drop(s);
         let s = Store::open(Path::new(&path)).unwrap();
-        assert_eq!(s.uncut(9).unwrap().len(), 2);
+        assert_eq!(s.uncut(0, 9).unwrap().len(), 2);
         assert_eq!(s.search_episodes("a", "hall", 9, None).unwrap().len(), 1);
         assert!(d.path().join("memory.v2.db").exists());
     }

@@ -37,6 +37,8 @@ pub(crate) struct Preparing {
     wait_until: i64,
     /// Passages it doesn't read, and until when they are left alone.
     refused: HashMap<i64, i64>,
+    /// All messages up to this one have passages.
+    cut_upto: i64,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -856,7 +858,7 @@ impl Memory {
         }
         // Else someone is at it already.
         if let Ok(mut state) = self.preparing.try_lock() {
-            self.cut_messages().await?;
+            self.cut_messages(&mut state.cut_upto).await?;
             loop {
                 let now = self.db().now();
                 if now < state.wait_until || !self.prepare_some(&mut state).await? {
@@ -867,10 +869,12 @@ impl Memory {
         self.db().waiting()
     }
 
-    async fn cut_messages(&self) -> anyhow::Result<()> {
+    async fn cut_messages(&self, upto: &mut i64) -> anyhow::Result<()> {
+        let last = self.db().last_message()?;
         loop {
-            let messages = self.db().uncut(100)?;
+            let messages = self.db().uncut(*upto, 100)?;
             if messages.is_empty() {
+                *upto = last;
                 return Ok(());
             }
             for (id, text) in messages {

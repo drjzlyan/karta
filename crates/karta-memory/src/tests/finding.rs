@@ -630,3 +630,65 @@ async fn it_works_without_a_search_model() {
     m.remember("a", "The plumber is called Adaeze", 3.0, vec![], true, owners()).await.unwrap();
     assert!(shown(&m, "Is the plumber here?").await.contains("Adaeze"));
 }
+
+/// By hand, as it takes a while without optimization:
+/// `cargo test --release -p karta-memory a_large_memory -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "measures time"]
+async fn a_large_memory_is_searched_fast() {
+    const PASSAGES: i64 = 100_000;
+    let (_d, m, clock, _) = memory();
+    let mut x = 1u32;
+    let mut random = move || {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (x >> 24) as u8
+    };
+    // As in real texts, a few words are everywhere and most are rare: "word0" is
+    // in nearly every message.
+    let mut digits = random;
+    let mut word = move || {
+        let x = (digits() as f64 * 256.0 + digits() as f64 + 1.0) / 65_536.0;
+        format!("word{}", (5_000f64.powf(x) - 1.0) as u32)
+    };
+    {
+        let mut db = m.db();
+        let tx = db.db.transaction().unwrap();
+        for i in 0..PASSAGES {
+            let text: Vec<String> = (0..40).map(|_| word()).collect();
+            let (text, agent) = (text.join(" "), if i % 10 == 0 { "b" } else { "a" });
+            let sql = "INSERT INTO episodes(ts, agent, conversation, role, text) VALUES(?, ?, 'telegram:1', 'user', ?)";
+            tx.prepare_cached(sql).unwrap().execute((i * 60, agent, &text)).unwrap();
+            let sql = "INSERT INTO episodes_fts(rowid, text) VALUES(?, ?)";
+            tx.prepare_cached(sql).unwrap().execute((i + 1, &text)).unwrap();
+            let v: Vec<u8> = (0..768).map(|_| random()).collect();
+            let sql = "INSERT INTO passages(episode, start, stop, model, embedding) VALUES(?, 0, ?, 'm', ?)";
+            tx.prepare_cached(sql).unwrap().execute((i + 1, text.len() as i64, v)).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    clock.set(PASSAGES * 60);
+    let vector: Vec<f32> = (0..768).map(|_| random() as i8 as f32).collect();
+    let half = Some(0..PASSAGES * 30);
+    let searches = [
+        ("word700 word90 word2000", None, 0.1),
+        ("nowhere", None, 0.1),
+        ("word90", half, 0.1),
+        // Only words that are everywhere: the index has to rank all messages.
+        ("word0 word1 word2", None, 0.2),
+    ];
+    for (query, days, limit) in searches {
+        let mut took = 0.0f32;
+        for _ in 0..5 {
+            let scope = Scope { agent: "a".into(), open: Some(("telegram:1".into(), 0)), days: days.clone() };
+            let started = std::time::Instant::now();
+            m.search_said(query, Some(vector.clone()), scope, 8).await.unwrap();
+            took = took.max(started.elapsed().as_secs_f32());
+        }
+        println!("{query}, days {}: up to {took:.3} s", days.is_some());
+        assert!(took < limit, "{query}: {took} s");
+    }
+    m.prepare().await.unwrap();
+    let started = std::time::Instant::now();
+    m.prepare().await.unwrap();
+    println!("looking for something to prepare: {:.3} s", started.elapsed().as_secs_f32());
+}
