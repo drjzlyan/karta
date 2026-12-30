@@ -133,6 +133,23 @@ pub(crate) fn notice(f: &Fact, known: bool) -> Notice {
     Notice { text, buttons: vec![vec![Button::Callback { label: "Undo".into(), data }]], photo: None }
 }
 
+/// Ask the owner whether something they said later changed a rule.
+pub(crate) fn question(rule: &Fact, new: &Fact) -> Notice {
+    let heard: String = one_line(&new.text).chars().take(MAX_RULE).collect();
+    let text = format!(
+        "📌 Does this rule still hold?\n\n{}{}\n\nOn {} I heard: “{heard}”\n\nUntil you answer I go by what I heard \
+         where the two differ. If the rule only changed, tell me the new one.",
+        one_line(&rule.text),
+        whose(rule),
+        Memory::day(new.said)
+    );
+    let button = |label: &str, kind: &str| Button::Callback {
+        label: label.into(),
+        data: format!("{kind}:{}:{}:{}", rule.id, rule.created, new.id),
+    };
+    Notice { text, buttons: vec![vec![button("Drop the rule", "rd"), button("Keep it", "rk")]], photo: None }
+}
+
 /// The rules that were ordinary facts before an upgrade.
 fn found(rules: &[Fact]) -> Notice {
     let list: String = rules.iter().map(|f| format!("• {}{}\n", one_line(&f.text), whose(f))).collect();
@@ -189,6 +206,8 @@ impl Memory {
         let (known, rest) = match data.split_once(':')? {
             ("ru", rest) => (false, rest),
             ("rf", rest) => (true, rest),
+            ("rd", rest) => return self.answered(rest, true),
+            ("rk", rest) => return self.answered(rest, false),
             _ => return None,
         };
         let (id, created) = rest.split_once(':')?;
@@ -196,6 +215,18 @@ impl Memory {
             Ok(Some(text)) => format!("Undone ✅ No longer a rule: {}", one_line(&text)),
             Ok(None) => "This rule has already been undone or changed.".into(),
             Err(e) => format!("I couldn't undo it: {e:#}"),
+        })
+    }
+
+    /// The owner said whether a rule still holds.
+    fn answered(&self, data: &str, drop: bool) -> Option<String> {
+        let mut numbers = data.split(':').map(|n| n.parse::<i64>().ok());
+        let (id, created, fact) = (numbers.next()??, numbers.next()??, numbers.next()??);
+        Some(match self.db().settle_rule(id, created, fact, drop) {
+            Ok(Some(text)) if drop => format!("Dropped ✅ No longer a rule: {}", one_line(&text)),
+            Ok(Some(text)) => format!("Kept ✅ This rule still holds: {}", one_line(&text)),
+            Ok(None) => "This has already been settled, or changed since.".into(),
+            Err(e) => format!("I couldn't change it: {e:#}"),
         })
     }
 

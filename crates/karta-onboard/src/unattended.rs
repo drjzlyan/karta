@@ -339,6 +339,16 @@ async fn check(ob: &mut Onboard, mut a: Answers, steps: &[Step]) -> Result<Plan,
     // Bots. The names of a team that isn't designed yet are unknown.
     let mut bots = BTreeMap::new();
     if doing(Step::Telegram) {
+        let now = Owners::load(ob.paths.state_dir(), &ob.cfg.telegram.owners).all().await;
+        match a.telegram.owners[..] {
+            [] => {}
+            [id] if now.iter().any(|o| *o != id) => bad.push(
+                "telegram.owners: Karta already has another owner; `karta pair` says how to change that"
+                    .into(),
+            ),
+            [_] => {}
+            _ => bad.push("telegram.owners: Karta has one owner, so give one id".into()),
+        }
         let old = existing.iter().map(|e| (e.file.name.as_str(), e.file.lead));
         let team: Vec<(&str, bool)> = old.chain(fresh.iter().map(|m| (m.name.as_str(), m.lead))).collect();
         for (name, s) in &a.telegram.bots {

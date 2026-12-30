@@ -1793,7 +1793,7 @@ mod tests {
         m.db().drop_state("learned:a:telegram:1").unwrap();
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.rules.len(), r.unsure.len()), (0, 1), "{r:?}");
-        assert!(m.changes_note().unwrap().unwrap().text.contains("one of your rules"));
+        assert_eq!(m.rule_questions().unwrap().len(), 1);
         let shown = m.context("a", "web:9", "ok").await.text;
         assert!(shown.contains("friday (") && shown.contains("mondays”"), "{shown}");
     }

@@ -1160,6 +1160,52 @@ impl Store {
         Ok(())
     }
 
+    /// A rule that holds, and the latest version of what may have changed it
+    /// since the owner last said it.
+    pub fn doubted(&self, rule: i64) -> anyhow::Result<Option<(Fact, Fact)>> {
+        let doubt: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT doubt FROM facts WHERE id = ? AND rule = 1 AND status = 'active'",
+                [rule],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(fact) = doubt else { return Ok(None) };
+        let all: HashMap<i64, Row> = self.rows(None)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        let now = newest(&all, fact).and_then(|id| all.get(&id)).filter(|r| r.holds);
+        let pair = all.get(&rule).zip(now).filter(|(rule, now)| now.fact.said >= rule.fact.said);
+        Ok(pair.map(|(rule, now)| (rule.fact.clone(), now.fact.clone())))
+    }
+
+    /// The owner was asked whether `fact` changed this rule. `None` if that is
+    /// settled, or if by now something else is the reason to ask.
+    pub fn settle_rule(
+        &mut self,
+        rule: i64,
+        created: i64,
+        fact: i64,
+        drop: bool,
+    ) -> anyhow::Result<Option<String>> {
+        self.at_once(|db| {
+            let Some((rule, now)) = db.doubted(rule)?.filter(|(rule, _)| rule.created == created) else {
+                return Ok(None);
+            };
+            let all: HashMap<i64, Row> = db.rows(None)?.into_iter().map(|r| (r.fact.id, r)).collect();
+            if newest(&all, fact) != Some(now.id) {
+                return Ok(None);
+            }
+            if drop {
+                db.raise_importance(now.id, rule.importance)?;
+                db.supersede(rule.id, now.id, now.said)?;
+            } else {
+                db.db.execute("UPDATE facts SET doubt = NULL WHERE id = ?", [rule.id])?;
+            }
+            Ok(Some(rule.text))
+        })
+    }
+
     /// By rule: what may have changed it since the owner last said it.
     pub fn doubts(&self, agent: &str) -> anyhow::Result<HashMap<i64, Fact>> {
         let mut st = self.db.prepare_cached(

@@ -644,11 +644,111 @@ async fn a_doubt_that_was_settled_by_day_is_not_told() {
     new_rule(&m, &phone, VAT_SAID, json!({"fact": VAT})).await.unwrap();
     let rule = m.db().rules("a").unwrap()[0].id;
     let fact = save(&m, "The customers want prices without VAT", &[]).await;
+    m.db().doubt(rule, fact).unwrap();
     m.db().note("unsure", rule, fact).unwrap();
-    assert!(m.changes_note().unwrap().unwrap().text.contains("one of your rules"));
+    assert_eq!(m.rule_questions().unwrap().len(), 1);
     clock.set(at("2026-03-04"));
     new_rule(&m, &phone, VAT_SAID, json!({"fact": VAT})).await.unwrap();
-    assert!(m.changes_note().unwrap().is_none());
+    assert!(m.rule_questions().unwrap().is_empty());
+}
+
+/// What the buttons of a question send back: drop the rule, keep it.
+fn choices(n: &karta_core::Notice) -> [String; 2] {
+    let data = |b: &karta_core::Button| match b {
+        karta_core::Button::Callback { data, .. } => data.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(n.buttons[0].iter().all(|b| data(b).len() <= 64), "Telegram takes 64 bytes");
+    [data(&n.buttons[0][0]), data(&n.buttons[0][1])]
+}
+
+const SHELLAC: &str = "When the owner is out of shellac, order from Declercq";
+
+/// A rule from January, and in March the shop it names is replaced.
+async fn old_supplier() -> (tempfile::TempDir, Arc<Memory>, Clock, i64, i64) {
+    let (d, m) = scripted(vec![verdict("outdated")]);
+    let clock = Clock::fixed(at("2026-01-22"));
+    m.use_clock(clock.clone());
+    let said = "When I say I'm out of shellac, always order from Declercq";
+    new_rule(&m, &Arc::new(Phone::default()), said, json!({"fact": SHELLAC})).await.unwrap();
+    let rule = m.db().rules("a").unwrap()[0].id;
+    clock.set(at("2026-03-25"));
+    let fact = save(&m, "The shop orders shellac from Van Hool, not Declercq", &[]).await;
+    let r = sleep_on(&m, "a").await;
+    assert_eq!(r.unsure.len(), 1);
+    (d, m, clock, rule, fact)
+}
+
+#[tokio::test]
+async fn the_owner_drops_an_outdated_rule_with_a_button() {
+    let (_d, m, _, _, fact) = old_supplier().await;
+    assert!(m.changes_note().unwrap().is_none(), "it is asked by itself");
+    let (note, told) = m.rule_questions().unwrap().remove(0);
+    assert!(note.text.contains(SHELLAC) && note.text.contains("Van Hool"), "{}", note.text);
+    m.changes_told(&told).unwrap();
+    assert!(m.rule_questions().unwrap().is_empty(), "asked once");
+    let [drop, keep] = choices(&note);
+    let answer = m.pressed(&drop).unwrap();
+    assert!(answer.contains(SHELLAC), "it says which: {answer}");
+    assert!(m.db().rules("a").unwrap().is_empty());
+    // It is history now, like any older version.
+    let older = m.db().history(Some("a")).unwrap();
+    assert_eq!(older[&fact].iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), [SHELLAC]);
+    for again in [drop, keep] {
+        assert!(m.pressed(&again).unwrap().contains("already"), "only once");
+    }
+}
+
+#[tokio::test]
+async fn the_owner_keeps_a_rule_that_still_holds() {
+    let (_d, m, _, rule, _) = old_supplier().await;
+    let (note, _) = m.rule_questions().unwrap().remove(0);
+    let [drop, keep] = choices(&note);
+    assert!(m.pressed(&keep).unwrap().contains(SHELLAC));
+    assert_eq!(m.db().rules("a").unwrap()[0].id, rule);
+    assert!(m.db().doubts("a").unwrap().is_empty(), "agents see it without a remark");
+    assert!(m.rule_questions().unwrap().is_empty());
+    assert!(m.pressed(&drop).unwrap().contains("already"));
+    assert_eq!(m.db().rules("a").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_old_question_about_a_rule_changes_nothing() {
+    // The owner said the rule again.
+    let (_d, m, clock, _, _) = old_supplier().await;
+    let [drop, _] = choices(&m.rule_questions().unwrap().remove(0).0);
+    clock.set(at("2026-04-01"));
+    let said = "out of shellac means: always order from Declercq";
+    new_rule(&m, &Arc::new(Phone::default()), said, json!({"fact": SHELLAC})).await.unwrap();
+    assert!(m.pressed(&drop).unwrap().contains("already"));
+    assert_eq!(m.db().rules("a").unwrap().len(), 1);
+    // Something else casts doubt on it by now, which they haven't seen here.
+    let (_d, m, clock, rule, _) = old_supplier().await;
+    let [drop, _] = choices(&m.rule_questions().unwrap().remove(0).0);
+    clock.set(at("2026-04-01"));
+    let other = save(&m, "Kim takes care of all orders", &[]).await;
+    m.db().doubt(rule, other).unwrap();
+    assert!(m.pressed(&drop).unwrap().contains("already"));
+    assert_eq!(m.db().rules("a").unwrap().len(), 1);
+    // Another rule has its number.
+    let made_up = drop.replacen(&format!(":{rule}:"), ":99999:", 1);
+    assert!(m.pressed(&made_up).unwrap().contains("already"));
+}
+
+#[tokio::test]
+async fn a_question_about_a_rule_names_the_latest_version() {
+    let (_d, m, clock, _, fact) = old_supplier().await;
+    let [old, _] = choices(&m.rule_questions().unwrap().remove(0).0);
+    clock.set(at("2026-05-28"));
+    let new = save(&m, "The shop orders shellac from Lakmeester", &[]).await;
+    m.db().supersede(fact, new, at("2026-05-28")).unwrap();
+    let questions = m.rule_questions().unwrap();
+    assert_eq!(questions.len(), 1);
+    let text = &questions[0].0.text;
+    assert!(text.contains("Lakmeester") && !text.contains("Van Hool"), "{text}");
+    // The rule is just as outdated, so the first question still works.
+    assert!(m.pressed(&old).unwrap().contains(SHELLAC));
+    assert!(m.db().rules("a").unwrap().is_empty());
 }
 
 // ---- found in the review ----

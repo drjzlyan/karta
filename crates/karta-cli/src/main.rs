@@ -60,7 +60,11 @@ enum Cmd {
         cmd: SecretCmd,
     },
     /// Print a one-time code; send `/start <code>` to a bot to become its owner.
-    Pair,
+    Pair {
+        /// Pair with another Telegram account than now, which then can't use Karta any more.
+        #[arg(long)]
+        replace: bool,
+    },
     /// Check the setup without changing anything.
     Doctor,
     /// Choose the model for each role (same as `onboard models`).
@@ -234,6 +238,11 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
                     "There are new rules. Karta tells you about them on Telegram, and the console lists them."
                 );
             }
+            if !rt.memory.rule_questions()?.is_empty() {
+                println!(
+                    "Something may have changed one of your rules. Karta asks you about it on Telegram."
+                );
+            }
             rt.chat.notes().iter().for_each(|n| println!("{n}"));
             Ok(())
         }
@@ -252,8 +261,24 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
         }
         Cmd::Chat { agent } => chat(paths, agent).await,
         Cmd::Secret { cmd } => secret(&paths, cmd).await,
-        Cmd::Pair => {
-            let code = Owners::new_pairing_code(&paths.state_dir())?;
+        Cmd::Pair { replace } => {
+            let fixed = match KartaConfig::load(&paths.config_file()) {
+                Ok(cfg) => cfg.telegram.owners,
+                Err(_) => vec![],
+            };
+            if !fixed.is_empty() {
+                bail!(
+                    "the owner is set in {}: change the id in `owners` under [telegram] and restart Karta",
+                    paths.config_file().display()
+                );
+            }
+            if !replace && let Some(id) = Owners::load(paths.state_dir(), &[]).all().await.first() {
+                bail!(
+                    "Karta is already paired with the Telegram account {id}, and it has one owner. To use another \
+                     account instead, run `karta pair --replace`"
+                );
+            }
+            let code = Owners::new_pairing_code(&paths.state_dir(), replace)?;
             println!(
                 "Pairing code: {}\nSend `/start {}` to any of your Karta bots within 15 minutes.",
                 code.code, code.code
