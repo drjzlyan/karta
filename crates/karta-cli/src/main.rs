@@ -238,6 +238,11 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
                     "There are new rules. Karta tells you about them on Telegram, and the console lists them."
                 );
             }
+            if !rt.memory.rule_questions()?.is_empty() {
+                println!(
+                    "Something may have changed one of your rules. Karta asks you about it on Telegram."
+                );
+            }
             rt.chat.notes().iter().for_each(|n| println!("{n}"));
             Ok(())
         }

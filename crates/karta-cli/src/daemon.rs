@@ -71,7 +71,7 @@ impl Daemon {
         arrived
     }
 
-    /// Notes about new rules, until each has arrived.
+    /// Notes about new rules and questions about old ones, until each has arrived.
     async fn rule_notes(self: Arc<Self>) {
         loop {
             match self.rt.memory.untold_rules() {
@@ -85,6 +85,18 @@ impl Daemon {
                     }
                 }
                 Err(e) => error!("could not read the rules: {e:#}"),
+            }
+            match self.rt.memory.rule_questions() {
+                Ok(questions) => {
+                    for (question, about) in questions {
+                        if self.notify_owners(question).await
+                            && let Err(e) = self.rt.memory.changes_told(&about)
+                        {
+                            error!("could not note that the owner was asked about a rule: {e:#}");
+                        }
+                    }
+                }
+                Err(e) => error!("could not read which rules may have changed: {e:#}"),
             }
             tokio::time::sleep(Duration::from_secs(5 * 60)).await;
         }
