@@ -8,6 +8,7 @@ use anyhow::{Context, bail};
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::Memory;
+use crate::passages;
 use crate::store::{
     EPISODE_COLS, Episode, FACT_COLS, Fact, NEXT_COL, Store, episode, forget_links, plain, row_to_fact,
 };
@@ -340,6 +341,7 @@ impl Store {
             }
             tx.execute("DELETE FROM episodes_fts WHERE rowid=?", [m.id])?;
             tx.execute("DELETE FROM sources WHERE episode=?", [m.id])?;
+            passages::forget(&tx, m.id)?;
         }
         tx.execute(
             "INSERT INTO state VALUES('forgets', '1') ON CONFLICT(key) DO UPDATE SET value = value + 1",
@@ -445,6 +447,7 @@ fn remove_from_copy(path: &Path, t: &Traces) -> anyhow::Result<()> {
     for (id, ts) in messages {
         if tx.execute("UPDATE episodes SET text=? WHERE id=? AND ts=?", params![REMOVED, id, ts])? > 0 {
             tx.execute("DELETE FROM episodes_fts WHERE rowid=?", [id])?;
+            passages::forget(&tx, id)?;
             if typed {
                 tx.execute("UPDATE episodes SET typed=NULL WHERE id=?", [id])?;
             }

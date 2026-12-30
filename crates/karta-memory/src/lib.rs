@@ -15,6 +15,7 @@
 mod built_in;
 mod changes;
 mod forget;
+mod passages;
 mod rules;
 mod sleep;
 mod store;

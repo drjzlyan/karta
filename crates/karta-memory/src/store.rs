@@ -69,6 +69,13 @@ INSERT INTO compare(new, old) SELECT id, 0 FROM facts WHERE status='faded';
 UPDATE facts SET status='active', strength=max(strength, 1) WHERE status='faded';
 -- some of them are rules
 INSERT OR REPLACE INTO state SELECT 'find_rules', '1' WHERE EXISTS(SELECT 1 FROM facts);
+", "
+-- parts of messages, in bytes; numbers are never used again, as a vector may come late
+CREATE TABLE passages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, episode INTEGER NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
+  model TEXT, embedding BLOB);
+CREATE INDEX passages_episode ON passages(episode);
+CREATE INDEX passages_model ON passages(model);
 "];
 
 /// A chat is loaded again with messages of this many seconds, at most.
