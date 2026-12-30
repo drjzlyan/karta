@@ -12,6 +12,11 @@ use crate::store::Store;
 const MAX: usize = 800;
 const OVERLAP: usize = 150;
 
+/// Vectors of the last model are kept for so many seconds.
+const KEEP_VECTORS: i64 = 2 * 86_400;
+/// `?1` is the model in use, `?2` whether all others are done for.
+const DUE: &str = "(model IS NULL OR ?2 AND (model < ?1 OR model > ?1)) AND stop > start";
+
 /// The passages of a message, as places in its bytes. None if there is nothing
 /// to find in it.
 pub fn cut(text: &str) -> Vec<Range<usize>> {
@@ -106,6 +111,35 @@ impl Store {
         }
         tx.commit()?;
         Ok(cut.is_some())
+    }
+
+    /// Which passages need a vector of the model in use. Those of another one
+    /// keep theirs for a while: it may be back soon.
+    fn due(&self) -> anyhow::Result<(String, bool)> {
+        let since = self.get_state("embedding_since")?.and_then(|s| s.parse().ok()).unwrap_or(0);
+        Ok((self.embeddings_are_of()?, self.now() - since > KEEP_VECTORS))
+    }
+
+    /// Passages without a vector, those of the newest messages first.
+    pub fn unprepared(&self, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
+        let (model, all) = self.due()?;
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT p.id, p.start, p.stop, e.text FROM passages p JOIN episodes e ON e.id = p.episode
+             WHERE p.id IN (SELECT id FROM passages WHERE {DUE} ORDER BY episode DESC, id LIMIT ?3)
+             ORDER BY p.episode DESC, p.id"
+        ))?;
+        let rows = st.query_map(params![model, all, limit as i64], |r| {
+            let place = r.get::<_, i64>(1)? as usize..r.get::<_, i64>(2)? as usize;
+            Ok((r.get(0)?, r.get::<_, String>(3)?.get(place).unwrap_or_default().to_string()))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// How many passages wait for a vector.
+    pub fn waiting(&self) -> anyhow::Result<usize> {
+        let (model, all) = self.due()?;
+        let sql = format!("SELECT count(*) FROM passages WHERE {DUE}");
+        Ok(self.db.query_row(&sql, params![model, all], |r| r.get::<_, i64>(0))? as usize)
     }
 
     /// `false` if the passage is gone or `model` is no longer in use.

@@ -129,6 +129,7 @@ pub async fn learn(
     let clock = life::today();
     memory.use_clock(clock.clone());
     life.replay(&memory, &clock, AGENT, lived).await?;
+    memory.prepare().await?;
     let facts = memory.browse("", 100_000)?.into_iter();
     let facts = facts.map(|f| (f.text, f.from.source == Source::Outside)).collect();
     let missed_embeddings = memory.missed_embeddings();

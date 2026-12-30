@@ -74,6 +74,8 @@ pub struct Memory {
     asleep: AtomicU32,
     /// Held meanwhile, so that nothing is read twice.
     learning: tokio::sync::Mutex<()>,
+    /// Held while vectors are made for the chats.
+    preparing: tokio::sync::Mutex<sleep::Preparing>,
     /// Chats (agent, conversation) that a model failed to read, and until when
     /// they wait.
     waits: Mutex<HashMap<(String, String), i64>>,
@@ -120,6 +122,7 @@ impl Memory {
             learner: Mutex::default(),
             asleep: AtomicU32::new(0),
             learning: Default::default(),
+            preparing: Default::default(),
             waits: Mutex::default(),
             forgotten: Mutex::default(),
             turns: Mutex::default(),
@@ -141,6 +144,7 @@ impl Memory {
 
     /// Vectors of different models can't be compared. After a change, the old
     /// ones are dropped, and made again by [`Memory::fill_in`] or at night.
+    /// Those of the chats are kept for two days, as there are many.
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
         self.db().uses_embeddings_of(model)
     }
@@ -537,6 +541,7 @@ impl MemoryHook for Memory {
 
 #[cfg(test)]
 mod tests {
+    mod finding;
     mod learning;
 
     use super::*;

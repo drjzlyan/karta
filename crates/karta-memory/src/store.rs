@@ -1321,6 +1321,7 @@ impl Store {
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
         if self.embeddings_are_of()? != model {
             self.db.execute("UPDATE facts SET embedding = NULL", [])?;
+            self.set_state("embedding_since", &self.now().to_string())?;
         }
         self.set_state("embedding_model", model)
     }
