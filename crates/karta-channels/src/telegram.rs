@@ -24,6 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info, warn};
 
 use crate::Owners;
+use crate::paste::{self, Next, Pastes};
 use crate::updates::{Listener, NewBot};
 
 type HandlerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -63,6 +64,7 @@ pub struct BotCtx {
     /// The lead answers group messages that are for nobody in particular.
     pub lead: bool,
     turns: Turns,
+    pastes: Pastes,
 }
 
 /// Running turns per chat, so `/stop` can cancel them.
@@ -77,12 +79,22 @@ impl BotCtx {
         inbox: std::path::PathBuf,
         lead: bool,
     ) -> Self {
-        Self { agent, owners, broker, commands, inbox, lead, turns: Turns::default() }
+        Self {
+            agent,
+            owners,
+            broker,
+            commands,
+            inbox,
+            lead,
+            turns: Turns::default(),
+            pastes: Pastes::default(),
+        }
     }
 
     fn stop_turns(&self, chat: ChatId) -> usize {
         let mut turns = self.turns.lock().expect("lock");
-        let mut n = 0;
+        // One that was about to start.
+        let mut n = usize::from(self.pastes.take(chat).is_some());
         turns.retain(|(c, h)| {
             if *c == chat && !h.is_finished() {
                 h.abort();
@@ -408,9 +420,11 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
     if !text.is_empty() {
         text = whose(&text);
     }
+    let mut has_file = false;
     match save_attachment(&bot, &msg, &ctx.inbox).await {
         Ok(None) => {}
         Ok(Some(name)) => {
+            has_file = true;
             let caption = msg.caption().map_or("(no caption)".into(), whose);
             text = format!("[The owner sent a file, saved in the workspace as inbox/{name}]\n{caption}");
         }
@@ -468,8 +482,33 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
             return Ok(());
         }
     }
-    spawn_turn(bot, ctx, origin, Incoming { text, typed, outside, ..Default::default() });
+    let chat = msg.chat.id;
+    // In a group, only the first piece would say which bot it is for.
+    if in_group || has_file || outside.is_some() {
+        if let Some(before) = ctx.pastes.take(chat) {
+            spawn_typed(bot.clone(), ctx.clone(), origin.clone(), before);
+        }
+        spawn_turn(bot, ctx, origin, Incoming { text, typed, outside, ..Default::default() });
+        return Ok(());
+    }
+    match ctx.pastes.add(chat, &text) {
+        Next::Done(text) => spawn_typed(bot, ctx, origin, text),
+        // Not here: this chat's next message is only read after this returns.
+        Next::More(number) => drop(tokio::spawn(async move {
+            tokio::time::sleep(paste::WAIT).await;
+            if let Some(text) = ctx.pastes.end(chat, number) {
+                spawn_typed(bot, ctx, origin, text);
+            }
+        })),
+    }
     Ok(())
+}
+
+/// The owner typed or pasted all of this.
+fn spawn_typed(bot: Bot, ctx: BotCtx, origin: Origin, text: String) {
+    // An address may have been cut in two.
+    ctx.agent.owner_typed(&origin, &text);
+    spawn_turn(bot, ctx, origin, Incoming::typed(text));
 }
 
 /// Save a photo or document into the inbox; returns its file name.

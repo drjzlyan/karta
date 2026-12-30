@@ -2,6 +2,7 @@
 //! own bot, so you can DM any agent directly.
 
 pub mod owners;
+mod paste;
 pub mod telegram;
 pub mod updates;
 
