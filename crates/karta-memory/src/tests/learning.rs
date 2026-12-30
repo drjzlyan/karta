@@ -461,6 +461,32 @@ async fn a_failure_waits_an_hour_and_asks_no_second_model() {
 }
 
 #[tokio::test]
+async fn a_chat_that_keeps_failing_is_asked_about_less_often() {
+    let p = Reader::new(|r| (!r.contains("bad") || r.contains("fixed")).then(nothing));
+    let (_d, m, clock) = memory(&p);
+    let start = time("2026-03-03 09:00");
+    clock.set(start);
+    m.record("a", "telegram:1", owner("a bad one")).await;
+    m.record("a", "telegram:1", karta("oh")).await;
+    let mut tried = vec![];
+    for quarter in 1..=4 * 48 {
+        clock.set(start + quarter * 15 * 60);
+        if m.learn_quiet("a", PAUSE).await.is_err() {
+            tried.push(quarter / 4);
+        }
+    }
+    // In hours: after 1, 2, 4, 8 and 16. Then once a day.
+    assert_eq!(tried, [0, 1, 3, 7, 15, 31]);
+    // The night could read it, so the next failure counts as the first.
+    m.record("a", "telegram:1", owner("fixed")).await;
+    m.sleep("a").await.unwrap();
+    m.record("a", "telegram:1", owner("nothing new")).await;
+    m.record("a", "telegram:1", karta("ok")).await;
+    clock.set(start + 49 * 3600);
+    assert!(m.learn_quiet("a", PAUSE).await.unwrap());
+}
+
+#[tokio::test]
 async fn the_rule_note_comes_after_the_comparison() {
     struct Looks(std::sync::OnceLock<Arc<Memory>>, Mutex<Vec<usize>>);
     #[async_trait]
