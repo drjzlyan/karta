@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use karta_core::Clock;
@@ -38,15 +38,18 @@ pub use built_in::BuiltIn;
 pub use changes::Changes;
 pub use forget::{REMOVED, Traces};
 pub use rules::{MAX_LIST, MAX_RULE};
-pub use said::{Heard, Scope};
+pub use said::{Heard, Scope, Sought};
 pub use sleep::SleepReport;
 pub use store::{Fact, Found, NewFact, Provenance, Source, Store, find_quote};
 pub use tools::register;
 
 const MAX_PROFILE: usize = 6_000;
+/// How long the owner waits for the meaning of a message.
+const PATIENCE: Duration = Duration::from_secs(4);
 /// So many messages before a new one say what it is about, and so much of each.
 const LATELY: usize = 4;
 const MAX_LATELY: usize = 1_000;
+const ALL_LATELY: usize = 1_500;
 /// Seconds after which a new message is about something else.
 const SAME_TALK: i64 = 86_400;
 
@@ -166,20 +169,30 @@ impl Memory {
         self.embedder.as_ref().map(|e| e.closeness()).unwrap_or_default()
     }
 
+    /// The model that makes the vectors here. Another program may have chosen
+    /// another one since, which is then recorded in the database.
+    fn search_model(&self) -> anyhow::Result<String> {
+        match self.embedder.as_ref().and_then(|e| e.model()) {
+            Some(model) => Ok(model),
+            None => self.db().embeddings_are_of(),
+        }
+    }
+
     async fn embed_docs(&self, texts: &[String]) -> Option<Vec<Vec<f32>>> {
         let [before, _] = self.closeness().prefixes;
         self.embed(texts.iter().map(|t| format!("{before}{t}")).collect(), Duration::from_secs(60)).await
     }
 
     async fn embed_query(&self, text: &str) -> Option<Vec<f32>> {
-        self.embed_queries(&[text]).await?.pop()
+        self.embed_queries(&[text], PATIENCE).await?.pop()
     }
 
-    async fn embed_queries(&self, texts: &[&str]) -> Option<Vec<Vec<f32>>> {
+    async fn embed_queries(&self, texts: &[&str], limit: Duration) -> Option<Vec<Vec<f32>>> {
         let [_, before] = self.closeness().prefixes;
-        let cut = |t: &&str| format!("{before}{}", t.chars().take(LATELY * MAX_LATELY).collect::<String>());
+        let cut = |t: &&str| format!("{before}{}", t.chars().take(2_000).collect::<String>());
+        let texts: Vec<String> = texts.iter().map(cut).collect();
         // The owner is waiting: use words only if this is slow.
-        self.embed(texts.iter().map(cut).collect(), Duration::from_secs(4)).await
+        self.embed(texts, limit).await
     }
 
     /// The facts that fit a new message, and with half the weight those that fit
@@ -196,15 +209,23 @@ impl Memory {
         before.retain(|m| m.text != REMOVED && m.ts > since);
         // The last one first, as only so much of it counts.
         let before: Vec<String> = before.iter().map(|m| m.text.chars().take(MAX_LATELY).collect()).collect();
-        let before = before.join("\n");
+        // Some models read no more than 512 tokens.
+        let before: String = before.join("\n").chars().take(ALL_LATELY).collect();
         let mut texts = vec![(text, 1.0), (before.as_str(), 0.5)];
         texts.retain(|(t, _)| t.trim().chars().count() > 3);
         if texts.is_empty() {
             return Ok(vec![]);
         }
-        let vectors = self.embed_queries(&texts.iter().map(|(t, _)| *t).collect::<Vec<_>>()).await;
+        let started = Instant::now();
+        let both: Vec<&str> = texts.iter().map(|(t, _)| *t).collect();
+        let mut vectors = self.embed_queries(&both, PATIENCE).await;
+        // The earlier ones may be more than it can read.
+        let left = PATIENCE.saturating_sub(started.elapsed());
+        if vectors.is_none() && self.embedder.is_some() && texts.len() > 1 && !left.is_zero() {
+            vectors = self.embed_queries(&both[..1], left).await;
+        }
         let lowest = self.closeness().found;
-        let vector = |i: usize| vectors.as_ref().map(|v| (v[i].as_slice(), lowest));
+        let vector = |i: usize| Some((vectors.as_ref()?.get(i)?.as_slice(), lowest));
         let texts: Vec<_> = texts.into_iter().enumerate().map(|(i, (t, w))| (t, vector(i), w)).collect();
         self.db().fitting(agent, &texts, limit)
     }
@@ -1253,7 +1274,7 @@ mod tests {
         let (reg, ctx) = tools(&m);
         let found = reg.get("recall").unwrap().call(&ctx, json!({"query": "ferry"})).await.unwrap();
         assert!(
-            found.contains("[m1, Mon 2026-01-05 12:00] user: the ferry leaves")
+            found.contains("[m1, Mon 2026-01-05 12:00] owner: the ferry leaves")
                 && found.contains("saw a ferry"),
             "{found}"
         );

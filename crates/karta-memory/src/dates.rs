@@ -86,7 +86,15 @@ fn in_month(words: &[&str], i: usize, today: NaiveDate) -> Option<Range> {
             _ => Some((first, last)),
         }
     };
-    if named.is_none() && !["in", "of", "last", "since"].contains(&before(1)) {
+    // Somebody may have this name: "the number of Jan".
+    let name = ["jan", "april", "may", "june", "august"].contains(&words[i]);
+    let time = ["month", "week", "beginning", "start", "middle", "end"].contains(&before(2));
+    let clear = match before(1) {
+        "in" | "last" | "since" => true,
+        "of" => !name || time,
+        _ => false,
+    };
+    if named.is_none() && !clear {
         return None;
     }
     Some(since(last_time(named, today, part)?, before(1)))
@@ -135,6 +143,9 @@ mod tests {
             ("October 2025", "2025-10-01..2025-10-31"),
             ("what did we buy in October", "2026-10-01..2026-10-31"),
             ("trip in October 2025", "2025-10-01..2025-10-31"),
+            ("the month of October", "2026-10-01..2026-10-31"),
+            ("the month of May", "2026-05-01..2026-05-31"),
+            ("the end of May", "2026-05-21..2026-05-31"),
             ("last October", "2026-10-01..2026-10-31"),
             ("since October", "2026-10-01..2027-02-10"),
             ("since 14 August", "2026-08-14..2027-02-10"),
@@ -178,6 +189,8 @@ mod tests {
             "a week of rest",
             "in marching order",
             "room 12",
+            "the phone number of Jan",
+            "the birthday of June",
             "",
         ] {
             assert_eq!(read(query, "2027-02-10"), "-", "{query}");

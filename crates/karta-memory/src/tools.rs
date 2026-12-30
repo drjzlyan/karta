@@ -11,8 +11,8 @@ use karta_core::{Risk, Tool, ToolCtx, ToolRegistry, ToolSpec};
 use serde_json::{Value, json};
 
 use crate::store::Tell;
-use crate::{Fact, Heard, MAX_PROFILE, Memory, NewFact, Provenance, Scope, Source};
-use crate::{dates, rules, said};
+use crate::{Fact, Heard, MAX_PROFILE, Memory, NewFact, Provenance, Scope, Sought, Source};
+use crate::{dates, rules, said, sleep};
 
 struct Remember(Arc<Memory>);
 struct Recall(Arc<Memory>);
@@ -198,6 +198,8 @@ impl Tool for Remember {
 /// So many messages are shown, and so many if there are days to look at.
 const SHOWN: usize = 8;
 const SHOWN_OF_DAYS: usize = 20;
+/// Bytes of an answer. Karta cuts off what a tool says after 16,000.
+const FULL: usize = 14_500;
 
 /// "m123", as `recall` shows it. `None` if there is nothing.
 fn message_id(v: &Value) -> anyhow::Result<Option<i64>> {
@@ -217,6 +219,8 @@ struct Asked {
     first: String,
     last: String,
     range: std::ops::Range<i64>,
+    /// Read from the query, which may mean something else.
+    guessed: bool,
 }
 
 impl Memory {
@@ -229,7 +233,9 @@ impl Memory {
             None => Ok(None),
         };
         let today: NaiveDate = Self::day(self.db().now()).parse()?;
-        let (first, last) = match (day("from")?, day("to")?) {
+        let (from, to) = (day("from")?, day("to")?);
+        let guessed = from.is_none() && to.is_none();
+        let (first, last) = match (from, to) {
             (None, None) => match dates::days(args["query"].as_str().unwrap_or_default(), today) {
                 Some(days) => days,
                 None => return Ok(None),
@@ -243,39 +249,52 @@ impl Memory {
         }
         let start = Self::start_of(first).context("no such day")?;
         let end = last.succ_opt().and_then(Self::start_of).context("no such day")?;
-        Ok(Some(Asked { first: first.to_string(), last: last.to_string(), range: start..end }))
+        Ok(Some(Asked { first: first.to_string(), last: last.to_string(), range: start..end, guessed }))
     }
 
-    /// A found message on one line, so it can't look like several. Whoever reads
-    /// it has read outside text, if there was any.
-    fn quote(&self, ctx: &ToolCtx, h: &Heard) -> anyhow::Result<String> {
-        let e = &h.episode;
-        match e.outside.as_deref() {
-            Some("") => {}
-            Some(from) => ctx.expose(from),
-            None => ctx.expose("earlier messages"),
-        }
-        let now = self.db().changed_since(e)?;
-        let now = now.map(|f| {
-            if f.from.source == Source::Outside {
+    /// Found messages, each on one line, so that none can look like several, as
+    /// long as `out` stays below `most` bytes. Whoever reads one has read outside
+    /// text, if there was any. Returns how many there was no room for.
+    fn quote(&self, ctx: &ToolCtx, heard: &[Heard], out: &mut String, most: usize) -> anyhow::Result<usize> {
+        let known = self.db().known(&ctx.agent)?;
+        for (i, h) in heard.iter().enumerate() {
+            let e = &h.episode;
+            let now = self.db().changed_since(e, &known)?;
+            let since = now.as_ref().map(|f| {
+                let text = f.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                format!(" (since changed: {text}, {})", Self::day(f.said))
+            });
+            // What an agent wrote after reading a page may come from there, and so
+            // may what the owner forwarded with a word of their own.
+            let part = e.text[h.passage.clone()].trim();
+            let own = e.typed.as_ref().is_some_and(|t| t.contains(part));
+            let who = if e.typed.is_some() && !own { "owner, with other text" } else { sleep::who(e) };
+            let from = match e.outside.as_deref() {
+                Some(from) if !own && !from.is_empty() => format!(" (after outside text: {from})"),
+                None => " (source not known)".into(),
+                _ => String::new(),
+            };
+            let line = format!(
+                "[m{}, {}] {who}{from}: {}{}\n",
+                e.id,
+                Self::minute(e.ts),
+                said::excerpt(&e.text, &h.passage),
+                since.unwrap_or_default()
+            );
+            if i > 0 && out.len() + line.len() > most {
+                return Ok(heard.len() - i);
+            }
+            out.push_str(&line);
+            match e.outside.as_deref() {
+                Some("") => {}
+                Some(from) => ctx.expose(from),
+                None => ctx.expose("earlier messages"),
+            }
+            if let Some(f) = now.filter(|f| f.from.source == Source::Outside) {
                 ctx.expose(&f.from.origin);
             }
-            let text = f.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!(" (since changed: {text}, {})", Self::day(f.said))
-        });
-        // What an agent wrote after reading a page may come from there.
-        let from = match e.outside.as_deref() {
-            Some(from) if e.typed.is_none() && !from.is_empty() => format!(" (after outside text: {from})"),
-            _ => String::new(),
-        };
-        Ok(format!(
-            "[m{}, {}] {}{from}: {}{}\n",
-            e.id,
-            Self::minute(e.ts),
-            e.role,
-            said::excerpt(&e.text, &h.passage),
-            now.unwrap_or_default()
-        ))
+        }
+        Ok(0)
     }
 }
 
@@ -306,9 +325,12 @@ impl Tool for Recall {
         if let Some(id) = message_id(&args["around"])? {
             let q = args["query"].as_str().unwrap_or_default().trim();
             let vector = if q.is_empty() { None } else { self.0.embed_query(q).await };
-            let all = self.0.db().around(&ctx.agent, id, q, vector.as_deref())?;
-            let lines = all.with_context(|| format!("no message m{id}"))?;
-            return lines.iter().map(|h| self.0.quote(ctx, h)).collect();
+            let (model, lowest) = (self.0.search_model()?, self.0.closeness().found);
+            let sought = vector.as_deref().map(|vector| Sought { vector, lowest, model: &model });
+            let all = self.0.db().around(&ctx.agent, id, q, sought)?;
+            let mut out = String::new();
+            self.0.quote(ctx, &all.with_context(|| format!("no message m{id}"))?, &mut out, FULL)?;
+            return Ok(out);
         }
         let days = self.0.days(&args)?;
         let q = match &days {
@@ -332,9 +354,12 @@ impl Tool for Recall {
         let scope = Scope { days: days.as_ref().map(|d| d.range.clone()), ..anywhere.clone() };
         let mut said = self.0.search_said(q, vector.clone(), scope.clone(), SHOWN).await?;
         let (mut elsewhere, mut more) = (vec![], 0);
-        if days.is_some() {
-            if said.is_empty() && !q.is_empty() {
+        if let Some(asked) = &days {
+            // "The flight in June" may have been booked in March.
+            if !q.is_empty() && (asked.guessed || said.is_empty()) {
                 elsewhere = self.0.search_said(q, vector, anywhere, SHOWN).await?;
+                elsewhere.retain(|h| !asked.range.contains(&h.episode.ts));
+                elsewhere.truncate(if said.is_empty() { SHOWN } else { SHOWN / 2 });
             }
             // Whatever was said then is an answer to "what did we say in March?".
             let known: Vec<i64> = said.iter().map(|h| h.episode.id).collect();
@@ -367,19 +392,13 @@ impl Tool for Recall {
         } else if !said.is_empty() {
             out.push_str("\nFrom past conversations:\n");
         }
-        if !said.is_empty() {
-            for h in &said {
-                out.push_str(&self.0.quote(ctx, h)?);
-            }
-        }
-        if more > 0 {
+        more += self.0.quote(ctx, &said, &mut out, if elsewhere.is_empty() { FULL } else { FULL * 2 / 3 })?;
+        if days.is_some() && more > 0 {
             out.push_str(&format!("{more} more messages in these days: use fewer days, or a `query`.\n"));
         }
         if !elsewhere.is_empty() {
             out.push_str("\nOn other days:\n");
-            for h in &elsewhere {
-                out.push_str(&self.0.quote(ctx, h)?);
-            }
+            self.0.quote(ctx, &elsewhere, &mut out, FULL)?;
         }
         Ok(if out.is_empty() { "nothing found".into() } else { out })
     }

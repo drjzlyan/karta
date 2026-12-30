@@ -121,6 +121,12 @@ pub trait Provider: Send + Sync {
 pub trait Embedder: Send + Sync {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>>;
 
+    /// The model that answers now, as it is recorded with the vectors. `None`
+    /// if there is only one.
+    fn model(&self) -> Option<String> {
+        None
+    }
+
     fn closeness(&self) -> Closeness {
         Closeness::default()
     }

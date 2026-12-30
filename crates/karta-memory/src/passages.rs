@@ -81,14 +81,15 @@ pub(crate) fn forget(db: &Connection, episode: i64) -> rusqlite::Result<()> {
 }
 
 impl Store {
-    /// Messages after `after` without passages, the newest first. The heartbeat talks to
+    /// Messages between these two without passages, the newest first. The heartbeat talks to
     /// itself, so words are enough for that.
-    pub fn uncut(&self, after: i64, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
+    pub fn uncut(&self, after: i64, before: i64, limit: usize) -> anyhow::Result<Vec<(i64, String)>> {
         let mut st = self.db.prepare_cached(
-            "SELECT id, text FROM episodes e WHERE id > ?3 AND NOT EXISTS (SELECT 1 FROM passages WHERE episode = e.id)
+            "SELECT id, text FROM episodes e WHERE id > ?3 AND id < ?4 AND NOT EXISTS (SELECT 1 FROM passages WHERE episode = e.id)
              AND conversation NOT LIKE 'heartbeat:%' AND text != ?1 ORDER BY id DESC LIMIT ?2",
         )?;
-        let rows = st.query_map(params![REMOVED, limit as i64, after], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows =
+            st.query_map(params![REMOVED, limit as i64, after, before], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
@@ -181,7 +182,7 @@ mod tests {
     }
 
     fn cut_all(s: &mut Store) {
-        for (id, text) in s.uncut(0, 1_000).unwrap() {
+        for (id, text) in s.uncut(0, i64::MAX, 1_000).unwrap() {
             assert!(s.add_passages(id, &text, &cut(&text)).unwrap());
         }
     }
@@ -244,9 +245,9 @@ mod tests {
         let first = say(&mut s, "telegram:1", "The hall is green");
         let blank = say(&mut s, "telegram:1", " ");
         say(&mut s, "heartbeat:1", "HEARTBEAT_OK");
-        assert_eq!(s.uncut(0, 9).unwrap().iter().map(|u| u.0).collect::<Vec<_>>(), [blank, first]);
+        assert_eq!(s.uncut(0, i64::MAX, 9).unwrap().iter().map(|u| u.0).collect::<Vec<_>>(), [blank, first]);
         cut_all(&mut s);
-        assert!(s.uncut(0, 9).unwrap().is_empty());
+        assert!(s.uncut(0, i64::MAX, 9).unwrap().is_empty());
         // Another program was faster.
         assert!(s.add_passages(first, "The hall is green", &cut("The hall is green")).unwrap());
         assert_eq!(count(&s.db, &format!("SELECT count(*) FROM passages WHERE episode = {first}")), 1);
@@ -277,7 +278,7 @@ mod tests {
         let old = Connection::open(&old).unwrap();
         assert_eq!(count(&old, "SELECT count(*) FROM episodes WHERE text LIKE '[removed%'"), 1);
         // And it isn't cut again.
-        assert!(s.uncut(0, 9).unwrap().is_empty());
+        assert!(s.uncut(0, i64::MAX, 9).unwrap().is_empty());
     }
 
     #[test]
@@ -323,7 +324,7 @@ mod tests {
         s.db.execute_batch("DROP TABLE passages; PRAGMA user_version = 2").unwrap();
         drop(s);
         let s = Store::open(Path::new(&path)).unwrap();
-        assert_eq!(s.uncut(0, 9).unwrap().len(), 2);
+        assert_eq!(s.uncut(0, i64::MAX, 9).unwrap().len(), 2);
         assert_eq!(s.search_episodes("a", "hall", 9, None).unwrap().len(), 1);
         assert!(d.path().join("memory.v2.db").exists());
     }

@@ -109,7 +109,7 @@ fn label(e: &Episode) -> Provenance {
     Provenance { source, origin: origin.into(), quote: String::new() }
 }
 
-fn who(e: &Episode) -> &str {
+pub(crate) fn who(e: &Episode) -> &str {
     match (&e.typed, e.role.as_str()) {
         (Some(_), _) => "owner",
         // Before Karta kept track of this.
@@ -864,15 +864,19 @@ impl Memory {
                 if now < state.wait_until || !self.prepare_some(&mut state).await? {
                     break;
                 }
+                // The built-in model never waits for anything.
+                tokio::task::yield_now().await;
             }
         }
         self.db().waiting()
     }
 
-    async fn cut_messages(&self, upto: &mut i64) -> anyhow::Result<()> {
+    pub(crate) async fn cut_messages(&self, upto: &mut i64) -> anyhow::Result<()> {
         let last = self.db().last_message()?;
+        let mut before = i64::MAX;
         loop {
-            let messages = self.db().uncut(*upto, 100)?;
+            let messages = self.db().uncut(*upto, before, 100)?;
+            before = messages.last().map_or(before, |(id, _)| *id);
             if messages.is_empty() {
                 *upto = last;
                 return Ok(());
@@ -887,7 +891,12 @@ impl Memory {
     /// One request. `false` if there is nothing left to do for now.
     async fn prepare_some(&self, state: &mut Preparing) -> anyhow::Result<bool> {
         const AT_ONCE: usize = 32;
-        let model = self.db().embeddings_are_of()?;
+        let model = self.search_model()?;
+        // Another program has chosen another one. This one learns of it at night
+        // or when it starts again.
+        if self.db().embeddings_are_of()? != model {
+            return Ok(false);
+        }
         let now = self.db().now();
         state.refused.retain(|_, until| *until > now);
         let mut part = self.db().unprepared(AT_ONCE + state.refused.len())?;
@@ -898,6 +907,10 @@ impl Memory {
         }
         let texts: Vec<String> = part.iter().map(|(_, t)| t.clone()).collect();
         if let Some(vectors) = self.embed_docs(&texts).await {
+            // It was changed meanwhile, so nobody knows which one answered.
+            if self.search_model()? != model {
+                return Ok(false);
+            }
             let db = self.db();
             for ((id, _), v) in part.iter().zip(vectors) {
                 db.set_passage(*id, &model, &v)?;
@@ -909,7 +922,10 @@ impl Memory {
         if self.answers().await {
             for ((id, _), text) in part.iter().zip(&texts) {
                 match self.embed_docs(std::slice::from_ref(text)).await.and_then(|mut v| v.pop()) {
-                    Some(v) => drop(self.db().set_passage(*id, &model, &v)?),
+                    Some(v) if self.search_model()? == model => {
+                        self.db().set_passage(*id, &model, &v)?;
+                    }
+                    Some(_) => return Ok(false),
                     None => refused.push(*id),
                 }
             }

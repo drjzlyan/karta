@@ -19,6 +19,16 @@ pub struct Heard {
     pub passage: Range<usize>,
 }
 
+/// What a search means.
+#[derive(Debug, Clone, Copy)]
+pub struct Sought<'a> {
+    pub vector: &'a [f32],
+    /// The lowest score that counts.
+    pub lowest: f32,
+    /// Who made the vector. Those of others can't be compared with it.
+    pub model: &'a str,
+}
+
 /// Which messages may be found.
 #[derive(Debug, Clone)]
 pub struct Scope {
@@ -44,8 +54,8 @@ fn allowed() -> String {
     )
 }
 
-/// Characters of a message and its neighbours, how many of those on each side,
-/// and how much of each.
+/// Bytes of a message and its neighbours, how many of those on each side, and
+/// how much of each. What a tool may answer is counted in bytes, too.
 const ROOM: usize = 8_000;
 const NEIGHBOURS: usize = 4;
 const NEIGHBOUR: usize = 300;
@@ -84,24 +94,19 @@ impl Store {
         self.in_scope(&sql, scope, &q, episode)
     }
 
-    /// Messages with a passage closer to `vector` than `lowest`, and that
+    /// Messages with a passage closer to `vector` than the lowest that counts, and that
     /// passage, the closest first.
-    fn with_meaning(
-        &self,
-        vector: &[f32],
-        lowest: f32,
-        scope: &Scope,
-    ) -> anyhow::Result<Vec<(i64, Range<usize>)>> {
-        let vector = to_bytes(vector);
+    fn with_meaning(&self, sought: &Sought, scope: &Scope) -> anyhow::Result<Vec<(i64, Range<usize>)>> {
+        let vector = to_bytes(sought.vector);
         let mut best: HashMap<i64, (f32, Range<usize>)> = HashMap::new();
         // Nearly all of them are read, so an index would only slow it down.
         let mut st = self.db.prepare_cached(
             "SELECT episode, start, stop, embedding FROM passages NOT INDEXED WHERE model = ?",
         )?;
-        let mut rows = st.query([self.embeddings_are_of()?])?;
+        let mut rows = st.query([sought.model])?;
         while let Some(r) = rows.next()? {
             let c = closeness(&vector, r.get_ref(3)?.as_blob()?);
-            if c > lowest {
+            if c > sought.lowest {
                 let id = r.get(0)?;
                 if best.get(&id).is_none_or(|(b, _)| c > *b) {
                     best.insert(id, (c, r.get::<_, i64>(1)? as usize..r.get::<_, i64>(2)? as usize));
@@ -134,7 +139,7 @@ impl Store {
     pub fn search_said(
         &self,
         query: &str,
-        vector: Option<(&[f32], f32)>,
+        sought: Option<Sought>,
         scope: &Scope,
         limit: usize,
     ) -> anyhow::Result<Vec<Heard>> {
@@ -145,8 +150,8 @@ impl Store {
             score.insert(e.id, 1.0 / (10.0 + rank as f64));
             known.insert(e.id, e);
         }
-        if let Some((v, lowest)) = vector {
-            for (rank, (id, place)) in self.with_meaning(v, lowest, scope)?.into_iter().enumerate() {
+        if let Some(sought) = sought {
+            for (rank, (id, place)) in self.with_meaning(&sought, scope)?.into_iter().enumerate() {
                 *score.entry(id).or_default() += 1.2 / (10.0 + rank as f64);
                 near.insert(id, place);
             }
@@ -197,19 +202,19 @@ impl Store {
 
     /// A message of this agent with those before and after it in the same chat,
     /// in their order. Together they have about
-    /// [`ROOM`] characters. A long one starts where it fits `query` best.
+    /// [`ROOM`] bytes. A long one starts where it fits `query` best.
     pub fn around(
         &self,
         agent: &str,
         id: i64,
         query: &str,
-        vector: Option<&[f32]>,
+        vector: Option<Sought<'_>>,
     ) -> anyhow::Result<Option<Vec<Heard>>> {
         let sql = format!("SELECT {EPISODE_COLS} FROM episodes e WHERE e.id = ? AND e.agent = ?");
         let mut st = self.db.prepare_cached(&sql)?;
         let Some(it) = st.query_row(params![id, agent], episode).optional()? else { return Ok(None) };
         let near = match vector {
-            Some(v) => self.closest_part(id, v)?,
+            Some(v) => self.closest_part(id, &v)?,
             None => None,
         };
         let start = match query.is_empty() {
@@ -218,12 +223,12 @@ impl Store {
         };
         let mut left = ROOM;
         let mut take = |e: Episode, start: usize, most: usize| {
-            let end =
-                e.text[start..].char_indices().nth(most.min(left)).map_or(e.text.len(), |(at, _)| start + at);
-            left = left.saturating_sub(e.text[start..end].chars().count());
+            let most = start + most.min(left);
+            let ends = e.text[start..].char_indices().map(|(at, c)| start + at + c.len_utf8());
+            let end = ends.take_while(|end| *end <= most).last().unwrap_or(start);
+            left = left.saturating_sub(end - start);
             Heard { passage: start..end, episode: e }
         };
-        let it_has = |h: &Heard| h.episode.text[h.passage.clone()].chars().count();
         let side = |sql: &str| -> anyhow::Result<Vec<Episode>> {
             let sql = format!(
                 "SELECT {EPISODE_COLS} FROM episodes e WHERE e.agent = ? AND e.conversation = ? AND {sql} LIMIT {NEIGHBOURS}"
@@ -234,18 +239,18 @@ impl Store {
         };
         let (before, after) = (side("e.id < ? ORDER BY e.id DESC")?, side("e.id > ? ORDER BY e.id")?);
         let mut all = vec![take(it, start, ROOM - 2 * NEIGHBOURS * NEIGHBOUR)];
-        let rest = ROOM.saturating_sub(it_has(&all[0]));
+        let rest = ROOM.saturating_sub(all[0].passage.len());
         let each = rest / (before.len() + after.len()).max(1);
         all.extend(before.into_iter().chain(after).map(|e| take(e, 0, each)));
         all.sort_by_key(|h| h.episode.id);
         Ok(Some(all))
     }
 
-    fn closest_part(&self, episode: i64, vector: &[f32]) -> anyhow::Result<Option<Range<usize>>> {
-        let vector = to_bytes(vector);
+    fn closest_part(&self, episode: i64, sought: &Sought) -> anyhow::Result<Option<Range<usize>>> {
+        let vector = to_bytes(sought.vector);
         let sql = "SELECT start, stop, embedding FROM passages WHERE episode = ? AND model = ?";
         let mut st = self.db.prepare_cached(sql)?;
-        let rows = st.query_map(params![episode, self.embeddings_are_of()?], |r| {
+        let rows = st.query_map(params![episode, sought.model], |r| {
             let c = closeness(&vector, r.get_ref(2)?.as_blob()?);
             Ok((c, r.get::<_, i64>(0)? as usize..r.get::<_, i64>(1)? as usize))
         })?;
@@ -297,9 +302,11 @@ impl Memory {
         limit: usize,
     ) -> anyhow::Result<Vec<Heard>> {
         let (m, query, lowest) = (self.clone(), query.to_string(), self.closeness().found);
+        let model = self.search_model()?;
         // It goes through all of them.
         tokio::task::spawn_blocking(move || {
-            m.db().search_said(&query, vector.as_deref().map(|v| (v, lowest)), &scope, limit)
+            let sought = vector.as_deref().map(|vector| Sought { vector, lowest, model: &model });
+            m.db().search_said(&query, sought, &scope, limit)
         })
         .await?
     }

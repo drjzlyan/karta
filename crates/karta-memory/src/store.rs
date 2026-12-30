@@ -700,6 +700,11 @@ impl Store {
         self.rows(Some(agent))
     }
 
+    /// The same by number.
+    pub(crate) fn known(&self, agent: &str) -> anyhow::Result<HashMap<i64, Row>> {
+        Ok(self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect())
+    }
+
     /// Of all agents, without one.
     pub(crate) fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
         let now = self.now();
@@ -911,7 +916,8 @@ impl Store {
 
     /// What holds now instead of a fact that came from this message, or that an
     /// agent repeated in it: the newer version.
-    pub fn changed_since(&self, m: &Episode) -> anyhow::Result<Option<Fact>> {
+    /// `all` is what the agent knows.
+    pub(crate) fn changed_since(&self, m: &Episode, all: &HashMap<i64, Row>) -> anyhow::Result<Option<Fact>> {
         // The answer to a message repeats it.
         let asked = match m.role.as_str() {
             "assistant" => self
@@ -927,7 +933,6 @@ impl Store {
         let Some(typed) = said.typed.as_deref() else { return Ok(None) };
         let mut st = self.db.prepare_cached("SELECT fact FROM sources WHERE episode=?")?;
         let linked: HashSet<i64> = st.query_map([said.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let all: HashMap<i64, Row> = self.all(&m.agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
         // A quote could also be in a message from after the change.
         let from_here = |r: &&Row| {
             let quoted = || r.fact.from.quote.len() >= 10 && find_quote(&r.fact.from.quote, [typed]);
@@ -947,7 +952,7 @@ impl Store {
             }
         };
         let old = all.values().filter(from_here).filter(changed);
-        let now = old.filter_map(|r| all.get(&newest(&all, r.fact.id)?));
+        let now = old.filter_map(|r| all.get(&newest(all, r.fact.id)?));
         Ok(now.filter(|r| r.holds).map(|r| r.fact.clone()).max_by_key(|f| (f.said, f.id)))
     }
 

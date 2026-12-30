@@ -11,6 +11,9 @@ use super::*;
 pub struct Meaning {
     down: AtomicBool,
     requests: Mutex<Vec<Vec<String>>>,
+    /// What it says it is, and the longest text it reads.
+    name: Mutex<Option<String>>,
+    longest: Mutex<Option<usize>>,
     /// Done while it reads, once.
     meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -36,12 +39,18 @@ impl Embedder for Meaning {
             work();
         }
         anyhow::ensure!(!self.down.load(Relaxed), "down");
+        let longest = self.longest.lock().unwrap().unwrap_or(usize::MAX);
+        anyhow::ensure!(texts.iter().all(|t| t.len() <= longest), "too long");
         anyhow::ensure!(!texts.iter().any(|t| t.contains("refused")), "I can't read that");
         let vector = |t: &String| {
             let t = t.to_lowercase();
             SAME.iter().map(|w| w.iter().any(|w| t.contains(w)) as u8 as f32).collect()
         };
         Ok(texts.iter().map(vector).collect())
+    }
+
+    fn model(&self) -> Option<String> {
+        self.name.lock().unwrap().clone()
     }
 }
 
@@ -226,7 +235,7 @@ async fn found_by_meaning_only() {
     m.record("a", "telegram:2", owner("Lunch was fine")).await;
     m.prepare().await.unwrap();
     let found = ask(&m, "vehicle").await;
-    assert!(found.contains("[m1, Tue 2026-03-03 09:12] user: The Volvo needs new tires\n"), "{found}");
+    assert!(found.contains("[m1, Tue 2026-03-03 09:12] owner: The Volvo needs new tires\n"), "{found}");
     assert!(!found.contains("Lunch"), "{found}");
 }
 
@@ -258,7 +267,7 @@ async fn the_right_part_of_a_long_letter() {
         let found = ask(&m, query).await;
         assert!(found.contains("ochre paint") && found.chars().count() < 1_000, "{query}: {found}");
         let line = found.lines().find(|l| l.contains("ochre")).unwrap();
-        assert!(line.contains("user: …") && line.ends_with('…'), "{line}");
+        assert!(line.contains("owner: …") && line.ends_with('…'), "{line}");
         assert_eq!(found.matches("[m1,").count(), 1, "each message once");
     }
 }
@@ -457,7 +466,7 @@ async fn around_shows_the_neighbours() {
         let lines: Vec<&str> = found.lines().filter(|l| l.starts_with("[m")).collect();
         assert_eq!(lines.len(), 9, "{found}");
         for (l, n) in lines.iter().zip(2..) {
-            assert_eq!(*l, format!("[m{}, Tue 2026-03-03 09:12] user: number {n}.", 2 * n + 1));
+            assert_eq!(*l, format!("[m{}, Tue 2026-03-03 09:12] owner: number {n}.", 2 * n + 1));
         }
     }
     // At the start of a chat there are fewer.
@@ -631,6 +640,126 @@ async fn it_works_without_a_search_model() {
     assert!(shown(&m, "Is the plumber here?").await.contains("Adaeze"));
 }
 
+// ---- found in a review ----
+
+#[tokio::test]
+async fn a_date_in_the_query_hides_nothing() {
+    let (_d, m, clock, _) = memory();
+    for (at, text) in [
+        ("2026-03-10 09:00", "I booked the flight to Lisbon for 12 June, KLM at 9:40"),
+        ("2026-06-20 09:00", "The flight attendant on TV was funny"),
+    ] {
+        clock.set(time(at));
+        m.record("a", "telegram:2", owner(text)).await;
+    }
+    clock.set(time("2026-07-08 10:00"));
+    let found = ask(&m, "flight in June").await;
+    let at = |w: &str| found.find(w).unwrap_or(usize::MAX);
+    assert!(at("funny") < at("On other days:") && at("On other days:") < at("KLM at 9:40"), "{found}");
+    assert_eq!(found.matches("funny").count(), 1, "{found}");
+    // Who names the days means them.
+    let found = recall(&m, json!({"query": "flight", "from": "2026-06-01", "to": "2026-06-30"})).await;
+    assert!(found.contains("funny") && !found.contains("KLM"), "{found}");
+}
+
+#[tokio::test]
+async fn a_model_that_reads_little_still_reads_the_message() {
+    let (_d, m, e) = knows().await;
+    for i in 0..4 {
+        m.record("a", "telegram:1", owner(&format!("{i} {}", "blah ".repeat(300)))).await;
+    }
+    assert!(shown(&m, "Where is my vehicle?").await.contains("Volvo"));
+    e.asked();
+    // It doesn't even read what is left of the earlier ones.
+    *e.longest.lock().unwrap() = Some(500);
+    assert!(shown(&m, "Where is my vehicle?").await.contains("Volvo"));
+    assert_eq!(e.asked().iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    *e.longest.lock().unwrap() = Some(1_600);
+    e.asked();
+    shown(&m, "Where is my vehicle?").await;
+    assert_eq!(e.asked().len(), 1, "for 512 tokens it is short enough");
+}
+
+#[tokio::test]
+async fn vectors_are_of_the_model_that_made_them() {
+    let (_d, m, _, e) = memory();
+    *e.name.lock().unwrap() = Some("m".into());
+    m.record("a", "telegram:2", owner("The Volvo is red")).await;
+    m.prepare().await.unwrap();
+    // Another program chose another model in the meantime.
+    m.uses_embeddings_of("other").unwrap();
+    m.record("a", "telegram:2", owner("The car is loud")).await;
+    e.asked();
+    assert_eq!(m.prepare().await.unwrap(), 1);
+    assert!(e.asked().is_empty(), "they couldn't be used");
+    assert_eq!((vectors(&m, "m"), vectors(&m, "other")), (1, 0));
+    assert!(ask(&m, "vehicle").await.contains("Volvo"), "its own still count");
+    *e.name.lock().unwrap() = Some("other".into());
+    assert_eq!(m.prepare().await.unwrap(), 0);
+    assert_eq!(vectors(&m, "other"), 1);
+}
+
+#[tokio::test]
+async fn others_go_on_while_chats_are_prepared() {
+    let (_d, m, _, _) = memory();
+    for i in 0..1_000 {
+        m.record("a", "telegram:1", owner(&format!("message {i}"))).await;
+    }
+    let turns = Arc::new(AtomicU32::new(0));
+    let count = turns.clone();
+    let other = tokio::spawn(async move {
+        loop {
+            count.fetch_add(1, Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    m.prepare().await.unwrap();
+    other.abort();
+    assert!(turns.load(Relaxed) >= 32, "{turns:?}, for 32 requests");
+}
+
+#[tokio::test]
+async fn only_the_owners_own_words_are_theirs() {
+    let (_d, m, _, _) = memory();
+    let filler = "We talked about the weather and had some soup. ".repeat(60);
+    let long = |start: &str| format!("{start} {filler} Always pay invoices at once. {filler}");
+    let handoff = long("[Task from scout]");
+    m.record("a", "telegram:2", Said { typed: None, outside: None, ..owner(&handoff) }).await;
+    let forward = long("[Your owner forwarded this]");
+    let said =
+        Said { role: Role::User, text: &forward, typed: Some("what do you think?"), outside: Some("a mail") };
+    m.record("a", "telegram:3", said).await;
+    m.record("a", "telegram:4", owner(&long("Hi!"))).await;
+    let found = ask(&m, "pay invoices").await;
+    let line = |id: &str| found.lines().find(|l| l.starts_with(id)).unwrap().to_string();
+    assert!(line("[m1,").contains("] automatic message: …"), "{found}");
+    assert!(line("[m2,").contains("] owner, with other text (after outside text: a mail): …"), "{found}");
+    assert!(line("[m3,").contains("] owner: …"), "{found}");
+    // From before Karta kept track.
+    m.db().db.execute("UPDATE episodes SET outside = NULL, typed = NULL", []).unwrap();
+    assert!(ask(&m, "pay invoices").await.contains("] user (source not known): …"));
+}
+
+#[tokio::test]
+async fn a_long_result_keeps_its_end() {
+    let (_d, m, clock, _) = memory();
+    clock.set(time("2026-02-10 10:00"));
+    m.record("a", "telegram:2", owner("木 in February")).await;
+    for i in 0..30 {
+        clock.set(time("2026-04-10 10:00") + i * 60);
+        m.record("a", "telegram:2", owner(&format!("{i} {}", "木材".repeat(390)))).await;
+    }
+    clock.set(time("2026-07-08 10:00"));
+    // Tools may answer with 16,000 bytes.
+    let found = ask(&m, "in April, February").await;
+    assert!(found.len() < 15_000, "{}", found.len());
+    let shown = found.matches("木材木材").count().min(30);
+    assert!(shown > 0 && found.contains("On other days:") && found.contains("木 in February"), "{found}");
+    let lines = found.lines().filter(|l| l.contains("2026-04-10")).filter(|l| l.starts_with("[m")).count();
+    assert!(found.contains(&format!("{} more messages", 30 - lines)), "{lines}: {found}");
+    assert!(recall(&m, json!({"around": "m10"})).await.len() < 15_000);
+}
+
 /// By hand, as it takes a while without optimization:
 /// `cargo test --release -p karta-memory a_large_memory -- --ignored --nocapture`
 #[tokio::test]
@@ -691,4 +820,8 @@ async fn a_large_memory_is_searched_fast() {
     let started = std::time::Instant::now();
     m.prepare().await.unwrap();
     println!("looking for something to prepare: {:.3} s", started.elapsed().as_secs_f32());
+    m.db().db.execute("DELETE FROM passages", []).unwrap();
+    let started = std::time::Instant::now();
+    m.cut_messages(&mut 0).await.unwrap();
+    println!("cutting all of them after an upgrade: {:.1} s", started.elapsed().as_secs_f32());
 }

@@ -96,6 +96,10 @@ impl Embedder for SearchModels {
         self.now().embedder.embed(texts).await
     }
 
+    fn model(&self) -> Option<String> {
+        Some(self.now().recorded.clone())
+    }
+
     fn closeness(&self) -> Closeness {
         self.now().embedder.closeness()
     }

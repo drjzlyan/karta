@@ -515,7 +515,7 @@ async fn an_old_message_is_found_by_its_meaning() {
     for _ in 0..50 {
         e.say(OWNER, "look up dental care");
         let (_, text, _) = e.expect("tool said").await;
-        if text.contains("user: the dentist pulled a tooth") {
+        if text.contains("owner: the dentist pulled a tooth") {
             return stop(karta).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
