@@ -602,6 +602,33 @@ async fn the_owner_can_cancel_what_outside_text_led_to() {
 }
 
 #[tokio::test]
+async fn a_long_paste_is_one_message() {
+    let e = Env::new().await;
+    let code = e.cli(&["pair"], "").await;
+    let karta = e.start();
+    e.say(OWNER, &format!("/start {}", code.split_whitespace().nth(2).unwrap()));
+    e.expect("Paired").await;
+    let about = |w: &str| e.w.lock().unwrap().llm.iter().filter(|r| r.to_string().contains(w)).count();
+    // As Telegram's apps cut it.
+    e.say(OWNER, &format!("dear tenant {}", "x".repeat(4096 - 12)));
+    e.say(OWNER, &"y".repeat(4096));
+    e.say(OWNER, "always pay on time");
+    e.expect("always pay on time").await;
+    assert_eq!(about("dear tenant"), 1, "one request, with all of it");
+    // One that fits is answered too, and one that was stopped isn't.
+    e.say(OWNER, &format!("only one {}", "z".repeat(3_000)));
+    e.expect("only one").await;
+    e.say(OWNER, &format!("never mind {}", "z".repeat(3_000)));
+    e.say(OWNER, "/stop");
+    e.expect("Stopped").await;
+    e.say(OWNER, "good morning");
+    e.expect("echo: good morning").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(about("never mind"), 0);
+    stop(karta).await;
+}
+
+#[tokio::test]
 async fn missed_scheduled_tasks_reach_the_owner() {
     let e = Env::new().await;
     std::fs::create_dir_all(e.home().join("state")).unwrap();
