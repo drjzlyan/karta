@@ -169,6 +169,37 @@ pub struct Episode {
     pub outside: Option<String>,
 }
 
+/// How far learning has read a chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Mark {
+    /// The last message read.
+    pub id: i64,
+    /// So many parts of the next one, which is long, were read too.
+    pub parts: usize,
+}
+
+impl Mark {
+    fn parse(s: &str) -> Self {
+        let (id, parts) = s.split_once('+').unwrap_or((s, "0"));
+        Self { id: id.parse().unwrap_or(0), parts: parts.parse().unwrap_or(0) }
+    }
+
+    fn text(self) -> String {
+        if self.parts == 0 { self.id.to_string() } else { format!("{}+{}", self.id, self.parts) }
+    }
+}
+
+/// A chat with messages that nobody has learned from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Unread {
+    pub conversation: String,
+    /// The last message, and when it was written.
+    pub last: i64,
+    pub last_ts: i64,
+    /// It is an answer. Else an agent may still be working on one.
+    pub answered: bool,
+}
+
 /// How a rule came about, for the note to the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tell {
@@ -187,19 +218,19 @@ pub struct Found {
     pub was: Option<Fact>,
 }
 
-struct Row {
-    fact: Fact,
+pub(crate) struct Row {
+    pub(crate) fact: Fact,
     /// Not replaced; but it may have ended by itself.
-    active: bool,
+    pub(crate) active: bool,
     holds: bool,
     merged: bool,
-    by: Option<i64>,
+    pub(crate) by: Option<i64>,
     embedding: Option<Vec<f32>>,
 }
 
 /// The last version of a fact that is in `all`. `None` if it isn't known
 /// whether that one ever was wrong.
-fn newest(all: &HashMap<i64, Row>, mut id: i64) -> Option<i64> {
+pub(crate) fn newest(all: &HashMap<i64, Row>, mut id: i64) -> Option<i64> {
     let mut seen = HashSet::new();
     loop {
         let r = all.get(&id)?;
@@ -371,6 +402,7 @@ pub(crate) fn forget_links(db: &Connection, id: i64) -> rusqlite::Result<()> {
     db.execute("DELETE FROM facts_fts WHERE rowid=?", [id])?;
     db.execute("DELETE FROM entities WHERE fact=?", [id])?;
     db.execute("UPDATE facts SET replaced_by=NULL WHERE replaced_by=?", [id])?;
+    crate::changes::forget(db, id)?;
     // A copy may be older than these.
     if db.table_exists(None, "sources")? {
         db.execute("DELETE FROM sources WHERE fact=?", [id])?;
@@ -522,19 +554,114 @@ impl Store {
         Ok(self.db.query_row(sql, [agent, conv], |r| r.get(0))?)
     }
 
-    pub fn episodes_after(&self, agent: &str, after: i64, limit: usize) -> anyhow::Result<Vec<Episode>> {
+    /// Messages of a chat after `after`, up to `last`.
+    pub fn messages(
+        &self,
+        agent: &str,
+        conv: &str,
+        after: i64,
+        last: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Episode>> {
         let mut st = self.db.prepare_cached(&format!(
-            "SELECT {EPISODE_COLS} FROM episodes e WHERE agent=? AND id>? ORDER BY id LIMIT ?"
+            "SELECT {EPISODE_COLS} FROM episodes e WHERE agent=? AND conversation=? AND id>? AND id<=?
+             ORDER BY id LIMIT ?"
         ))?;
-        let rows = st.query_map(params![agent, after, limit as i64], episode)?;
+        let rows = st.query_map(params![agent, conv, after, last, limit as i64], episode)?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Messages of a chat before `id`, back to the last `/reset`, the last one first.
+    pub fn messages_before(
+        &self,
+        agent: &str,
+        conv: &str,
+        id: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Episode>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT {EPISODE_COLS} FROM episodes e WHERE agent=?1 AND conversation=?2 AND id<?3
+             AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)
+             ORDER BY id DESC LIMIT ?4"
+        ))?;
+        let rows = st.query_map(params![agent, conv, id, limit as i64], episode)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When the owner got an answer to the last thing they typed after `after`.
+    /// The inner `None`: not yet. The outer: they typed nothing.
+    pub fn answered(&self, agent: &str, conv: &str, after: i64) -> anyhow::Result<Option<Option<i64>>> {
+        let sql =
+            "SELECT MAX(id) FROM episodes WHERE agent=? AND conversation=? AND id>? AND typed IS NOT NULL";
+        let typed: Option<i64> =
+            self.db.prepare_cached(sql)?.query_row(params![agent, conv, after], |r| r.get(0))?;
+        let Some(typed) = typed else { return Ok(None) };
+        let sql = "SELECT ts FROM episodes WHERE agent=? AND conversation=? AND id>? AND role='assistant' ORDER BY id LIMIT 1";
+        let mut st = self.db.prepare_cached(sql)?;
+        Ok(Some(st.query_row(params![agent, conv, typed], |r| r.get(0)).optional()?))
+    }
+
+    fn mark_key(agent: &str, conv: &str) -> String {
+        format!("learned:{agent}:{conv}")
+    }
+
+    /// How far a chat was read. Before Karta kept that for each chat, there was
+    /// one number for all of an agent's.
+    pub fn read_upto(&self, agent: &str, conv: &str) -> anyhow::Result<Mark> {
+        let state = |key: &str| anyhow::Ok(self.get_state(key)?.map(|s| Mark::parse(&s)).unwrap_or_default());
+        let (all, own) = (state(&format!("consolidated:{agent}"))?, state(&Self::mark_key(agent, conv))?);
+        Ok(if own.id >= all.id { own } else { all })
+    }
+
+    pub fn set_read_upto(&self, agent: &str, conv: &str, to: Mark) -> anyhow::Result<()> {
+        self.set_state(&Self::mark_key(agent, conv), &to.text())
+    }
+
+    /// The chats with something new. The heartbeat talks to itself; there's
+    /// nothing to learn from it.
+    pub fn unread(&self, agent: &str) -> anyhow::Result<Vec<Unread>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT e.conversation, e.id, e.ts, e.role FROM
+             (SELECT MAX(id) AS last FROM episodes WHERE agent=?1 GROUP BY conversation) m JOIN episodes e ON e.id = m.last
+             WHERE e.conversation NOT LIKE 'heartbeat:%' ORDER BY e.id",
+        )?;
+        let chat = |r: &rusqlite::Row| {
+            let answered = r.get::<_, String>(3)? == "assistant";
+            Ok(Unread { conversation: r.get(0)?, last: r.get(1)?, last_ts: r.get(2)?, answered })
+        };
+        let mut chats: Vec<Unread> = st.query_map([agent], chat)?.collect::<Result<_, _>>()?;
+        let mut failed = None;
+        chats.retain(|c| match self.read_upto(agent, &c.conversation) {
+            Ok(mark) => mark.id < c.last,
+            Err(e) => {
+                failed = Some(e);
+                false
+            }
+        });
+        failed.map_or(Ok(chats), Err)
+    }
+
+    /// All of `work` is saved, or nothing. No other program writes meanwhile.
+    pub(crate) fn at_once<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        let done = work(self).and_then(|v| {
+            self.db.execute_batch("COMMIT")?;
+            Ok(v)
+        });
+        if done.is_err() && !self.db.is_autocommit() {
+            self.db.execute_batch("ROLLBACK")?;
+        }
+        done
     }
 
     // ---- facts ------------------------------------------------------------
 
     pub fn add_fact(&mut self, f: &NewFact) -> anyhow::Result<i64> {
         let t = self.now();
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         tx.execute(
             "INSERT INTO facts(agent, text, importance, created, last_used, embedding, source, origin, quote, rule, said, until)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -574,7 +701,7 @@ impl Store {
     }
 
     /// Of all agents, without one.
-    fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
+    pub(crate) fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
         let now = self.now();
         let mut st = self.db.prepare_cached(&format!(
             "SELECT {FACT_COLS}, f.embedding, f.status, f.replaced_by FROM facts f
@@ -843,7 +970,7 @@ impl Store {
     /// about at night, or the agent that saved it says what it replaces.
     pub fn compare_later(&mut self, agent: &str, id: i64, related: f32) -> anyhow::Result<()> {
         let found = self.candidates(agent, id, related)?;
-        let tx = self.db.transaction()?;
+        let tx = self.db.savepoint()?;
         for old in found {
             tx.execute("INSERT OR IGNORE INTO compare(new, old) VALUES(?, ?)", [id, old])?;
         }

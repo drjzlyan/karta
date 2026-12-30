@@ -1463,6 +1463,7 @@ async fn openai_and_claude_work_too() {
         assert!(status == 400 && v.to_string().contains("choose a model for `vision`"), "{v}");
         s["models"] = kept;
         s["models"]["main"] = json!("their-model");
+        s["automation"]["learn_after_minutes"] = json!(0);
         assert_eq!(call("PUT", "/settings", s).await.0, 200);
         stop(karta).await;
 
@@ -1470,6 +1471,7 @@ async fn openai_and_claude_work_too() {
         let real = if kind == "openai" { "https://api.openai.com" } else { "https://api.anthropic.com" };
         assert!(cfg.contains(&format!("secret://{kind}")) && cfg.contains(real), "{cfg}");
         assert!(cfg.contains("main = \"their-model\""), "what the owner chose: {cfg}");
+        assert!(cfg.contains("learn_after_minutes = 0"), "{cfg}");
         std::fs::write(&file, cfg.replace(real, &e.api)).unwrap();
         let _ = std::fs::remove_file(&hello);
         let karta = e.start();

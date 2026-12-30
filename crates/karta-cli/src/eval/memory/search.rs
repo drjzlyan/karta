@@ -39,6 +39,8 @@ impl Perfect {
     }
 
     fn save(&self, heard: &str) -> Value {
+        // What is above was learned before.
+        let heard = heard.rsplit_once("\nNew messages:\n").map_or(heard, |(_, new)| new);
         let (rules, facts): (Vec<&Known>, Vec<&Known>) =
             self.0.iter().filter(|f| heard.contains(&f.quote)).partition(|f| RULES.contains(&f.id.as_str()));
         let rules = rules.iter().map(|f| json!({"text": f.text, "quote": f.quote, "lasting": "always"}));

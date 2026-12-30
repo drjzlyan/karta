@@ -1069,3 +1069,19 @@ async fn activity(State(c): Shared) -> Reply {
         "turns": tail(&state.join("turns.jsonl"), 100, |_| true),
     })))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Saving replaces them all, so one that the page doesn't send is reset.
+    #[test]
+    fn the_page_sends_every_automation_setting() {
+        let page = include_str!("ui/app.js");
+        let sent = page.split_once("automation: { ").unwrap().1.split_once(" }").unwrap().0;
+        let all = serde_json::to_value(AutomationConfig::default()).unwrap();
+        for name in all.as_object().unwrap().keys() {
+            assert!(sent.contains(&format!("{name}: ")), "{name} is not in `{sent}`");
+        }
+    }
+}

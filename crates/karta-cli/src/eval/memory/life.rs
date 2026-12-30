@@ -1,6 +1,6 @@
 //! The six months, and how they are replayed.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, bail, ensure};
 use chrono::{Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta};
@@ -12,6 +12,10 @@ use karta_memory::Memory;
 const GIVE_UP: usize = 10;
 /// When the questions are asked: a Wednesday.
 pub const TODAY: &str = "2026-07-08T10:00:00";
+/// How long a chat is quiet before the service learns from it: the default.
+const PAUSE: TimeDelta = TimeDelta::minutes(15);
+/// The same if the last message wasn't answered.
+const LONG_PAUSE: TimeDelta = TimeDelta::hours(2);
 /// The owner's private chat, which never ends.
 pub const PRIVATE: &str = "telegram:1001";
 pub const TEXT: &str = include_str!("life.txt");
@@ -162,7 +166,8 @@ impl Life {
         })
     }
 
-    /// Let it all happen again, up to today, with a night after each day.
+    /// Let it all happen again, up to today, learning after each pause and at
+    /// night.
     /// `lived` hears of each day that is over.
     pub async fn replay(
         &self,
@@ -175,9 +180,12 @@ impl Life {
         let mut day = self.entries.first().context("an empty life")?.at.date();
         // Where outside text in a chat came from, as agents keep track of it.
         let mut outside: HashMap<&str, String> = HashMap::new();
+        // The last message in each chat.
+        let mut last: HashMap<&str, NaiveDateTime> = HashMap::new();
         let mut failed = 0;
         while day < today.date() {
             for e in self.entries.iter().filter(|e| e.at.date() == day) {
+                pauses(memory, clock, agent, &last, e.at).await?;
                 clock.set(timestamp(e.at)?);
                 match &e.what {
                     What::Reset => {
@@ -192,12 +200,16 @@ impl Life {
                         let typed = m.typed.then_some(m.text.as_str());
                         let said = Said { role: m.role, text: &m.text, typed, outside: from };
                         memory.record(agent, &e.chat, said).await;
+                        last.insert(&e.chat, e.at);
                     }
                 }
             }
             lived(day);
             day = day + Days::new(1);
-            clock.set(timestamp(day.and_time(NaiveTime::from_hms_opt(3, 30, 0).context("a time")?))?);
+            let at = day.and_time(NaiveTime::from_hms_opt(3, 30, 0).context("a time")?);
+            pauses(memory, clock, agent, &last, at).await?;
+            last.clear();
+            clock.set(timestamp(at)?);
             match night(memory, agent, day == today.date()).await? {
                 Ok(()) => failed = 0,
                 Err(_) if failed + 1 < GIVE_UP => failed += 1,
@@ -207,6 +219,25 @@ impl Life {
         clock.set(timestamp(today)?);
         Ok(())
     }
+}
+
+/// What the service does when a chat goes quiet, until something happens at
+/// `next`. A model that fails is no problem yet: there is the night.
+async fn pauses(
+    memory: &Memory,
+    clock: &Clock,
+    agent: &str,
+    last: &HashMap<&str, NaiveDateTime>,
+    next: NaiveDateTime,
+) -> anyhow::Result<()> {
+    let now = clock.now().timestamp();
+    let ends = last.values().flat_map(|at| [*at + PAUSE, *at + LONG_PAUSE]).filter(|t| *t < next);
+    let ends: BTreeSet<i64> = ends.map(timestamp).collect::<Result<_, _>>()?;
+    for t in ends.into_iter().filter(|t| *t > now) {
+        clock.set(t);
+        let _ = memory.learn_quiet(agent, PAUSE.to_std()?).await;
+    }
+    Ok(())
 }
 
 /// What the service does each night. Without a model it goes on with the next
@@ -227,7 +258,6 @@ pub async fn night(memory: &Memory, agent: &str, last: bool) -> anyhow::Result<a
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
     use karta_core::{ChatRequest, ChatResponse, Provider};
@@ -314,13 +344,18 @@ mod tests {
         let db = d.path().join("m.db");
         let m = Memory::open(d.path(), &db, None, model.clone(), vec!["m".into()], Default::default());
         let m = m.unwrap();
+        m.use_clock(clock.clone());
         let text = "== 2026-07-01 08:10\nowner: one\nkarta x.com: two\nowner: three\nreset\nowner: four\n";
         let e = parse(text).unwrap().replay(&m, &clock, "main", |_| ()).await.unwrap_err();
         assert!(format!("{e:#}").contains("down"), "{e:#}");
         let nights: Vec<String> = model.0.lock().unwrap().iter().map(|t| local(*t)).collect();
-        // Every night until today, the last one three times.
-        assert_eq!(nights.len(), 7 + 2, "{nights:?}");
-        assert_eq!((&nights[0][..], &nights[8][..]), ("2026-07-02 03:30", "2026-07-08 03:30"));
+        // Once by day, as nobody answered for two hours. Then every night until
+        // today, the last one three times.
+        assert_eq!(nights.len(), 1 + 7 + 2, "{nights:?}");
+        assert_eq!(
+            [&nights[0][..], &nights[1][..], &nights[9][..]],
+            ["2026-07-01 10:14", "2026-07-02 03:30", "2026-07-08 03:30"]
+        );
         // As a real chat: outside text marks what follows, until a reset.
         assert_eq!(m.outside("main", PRIVATE).await, None);
         assert_eq!(m.recent("main", PRIVATE).await.len(), 1);
@@ -338,6 +373,47 @@ mod tests {
             .unwrap();
         assert_eq!(days.get(), 1);
         assert_eq!(clock.now().format("%A %F %H:%M").to_string(), "Wednesday 2026-07-08 10:00");
+    }
+
+    /// When it was asked, and what it read.
+    #[derive(Default)]
+    struct Reads(Mutex<Vec<(String, String)>>, Clock);
+
+    #[async_trait::async_trait]
+    impl Provider for Reads {
+        fn name(&self) -> &str {
+            "reads"
+        }
+        async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+            let read = req.messages[1].content.clone();
+            self.0.lock().unwrap().push((local(self.1.now().timestamp()), read));
+            let call = karta_core::llm::ToolCall {
+                id: "1".into(),
+                name: req.tool_choice.unwrap_or_default(),
+                arguments: r#"{"rules": [], "facts": []}"#.into(),
+            };
+            let message =
+                karta_core::Message { tool_calls: vec![call], ..karta_core::Message::assistant("") };
+            Ok(ChatResponse { message, usage: Default::default() })
+        }
+    }
+
+    #[tokio::test]
+    async fn it_learns_after_each_pause() {
+        let d = tempfile::tempdir().unwrap();
+        let clock = Clock::fixed(0);
+        let model = Arc::new(Reads(Mutex::default(), clock.clone()));
+        let db = d.path().join("m.db");
+        let m = Memory::open(d.path(), &db, None, model.clone(), vec!["m".into()], Default::default());
+        let m = m.unwrap();
+        m.use_clock(clock.clone());
+        let text = "== 2026-07-06 08:10\nowner: one\nkarta: two\n== 2026-07-06 08:20\nowner: three\nkarta: four\n\
+                    == 2026-07-06 12:00\nowner: five\nkarta: six\n== 2026-07-07 23:50\nowner: seven\nkarta: eight\n";
+        parse(text).unwrap().replay(&m, &clock, "main", |_| ()).await.unwrap();
+        let read = model.0.lock().unwrap();
+        let times: Vec<&str> = read.iter().map(|(at, _)| at.as_str()).collect();
+        assert_eq!(times, ["2026-07-06 08:36", "2026-07-06 12:16", "2026-07-08 00:06"]);
+        assert!(read[0].1.contains("one") && read[0].1.contains("four") && !read[0].1.contains("five"));
     }
 
     fn local(ts: i64) -> String {

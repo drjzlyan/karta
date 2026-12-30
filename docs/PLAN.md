@@ -110,7 +110,8 @@
 - Semantic: facts and entities pulled from episodes into a graph plus vector search (`sqlite-vec`), using Synthetic's `/embeddings` endpoint (`hf:nomic-ai/nomic-embed-text-v1.5`, which is included in the plan and not rate-limited), with local `fastembed` as an offline fallback.
 - Procedural: skills, which are learned habits.
 - Self/identity: `SOUL.md` and `USER.md`, kept up to date by the agent.
-- A nightly "sleep" job: replay the day, merge duplicates, settle contradictions (the older version becomes history), and learn the owner's rules. Nothing fades.
+- Learning after a pause: once a chat has been quiet for 15 minutes, read it with dates and in full, one chat at a time.
+- A nightly "sleep" job: read what was missed, merge duplicates, settle contradictions (the older version becomes history), and learn the owner's rules. Nothing fades.
 - Recall: search by keyword, vector and graph neighbours, ranked by relevance and importance; age only decides between equals.
 
 ## Phases
