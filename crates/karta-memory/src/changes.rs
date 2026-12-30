@@ -2,11 +2,13 @@
 //! the numbers of the facts, so that nothing forgotten is left there.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
+use karta_core::Notice;
 use rusqlite::params;
 
 use crate::Memory;
-use crate::rules::one_line;
+use crate::rules::{self, one_line};
 use crate::store::{Fact, Row, Source, Store, newest};
 
 /// So many of each kind fit into one note. The others wait for the next.
@@ -66,7 +68,7 @@ impl Memory {
         let all: HashMap<i64, Row> = db.rows(None)?.into_iter().map(|r| (r.fact.id, r)).collect();
         let now =
             |id: i64| newest(&all, id).and_then(|id| all.get(&id)).filter(|r| r.active).map(|r| &r.fact);
-        let (mut changed, mut kept, mut unsure): (Vec<Told>, Vec<Told>, Vec<Told>) = Default::default();
+        let (mut changed, mut kept): (Vec<Told>, Vec<Told>) = Default::default();
         let mut keys = vec![];
         for (key, kind, old, new) in &noted {
             let key = || vec![key.clone()];
@@ -91,15 +93,14 @@ impl Memory {
                 }
                 continue;
             }
+            // Those are asked one by one: `rule_questions`.
+            if kind == "unsure" {
+                continue;
+            }
             let both = now(*old).zip(now(*new)).filter(|(a, b)| a.id != b.id);
             // The owner may have cleared it up themselves since.
-            let open = both.filter(|(a, b)| match kind.as_str() {
-                "kept" => b.from.source < a.from.source,
-                _ => a.rule && b.said >= a.said,
-            });
-            match open {
-                Some((a, b)) if kind == "kept" => kept.push((a.clone(), b.clone(), key())),
-                Some((a, b)) => unsure.push((a.clone(), b.clone(), key())),
+            match both.filter(|(a, b)| b.from.source < a.from.source) {
+                Some((a, b)) => kept.push((a.clone(), b.clone(), key())),
                 None => keys.extend(key()),
             }
         }
@@ -120,11 +121,6 @@ impl Memory {
             &|old, new| format!("\n• was: {}\n  now: {}\n", t(old), t(new)),
         );
         list(
-            "This may change one of your rules. The rule stays until you tell me that it changed",
-            unsure,
-            &|rule, new| format!("\n• rule: {}\n  I heard: {}\n", t(rule), t(new)),
-        );
-        list(
             "Something I read doesn't fit what I knew. I kept what I knew. Tell me if it changed",
             kept,
             &|old, new| {
@@ -143,6 +139,34 @@ impl Memory {
             return Ok(None);
         }
         Ok(Some(changes))
+    }
+
+    /// Rules that something said later may have changed, each with a question
+    /// for the owner. Once that has arrived, [`Memory::changes_told`].
+    pub fn rule_questions(&self) -> anyhow::Result<Vec<(Notice, Changes)>> {
+        // They may turn out to be settled.
+        if self.asleep.load(Ordering::SeqCst) > 0 {
+            return Ok(vec![]);
+        }
+        let db = self.db();
+        let mut open: Vec<(i64, Vec<String>)> = vec![];
+        for (key, _, rule, _) in db.noted()?.into_iter().filter(|(_, kind, ..)| kind == "unsure") {
+            match open.iter_mut().find(|(id, _)| *id == rule) {
+                Some((_, keys)) => keys.push(key),
+                None => open.push((rule, vec![key])),
+            }
+        }
+        let mut questions = vec![];
+        for (rule, keys) in open {
+            // The owner may have cleared it up themselves since.
+            match db.doubted(rule)? {
+                Some((rule, new)) => {
+                    questions.push((rules::question(&rule, &new), Changes { text: String::new(), keys }))
+                }
+                None => keys.iter().try_for_each(|key| db.drop_state(key))?,
+            }
+        }
+        Ok(questions)
     }
 
     /// It reached the owner. What came up since waits for the next one.

@@ -57,7 +57,7 @@ role = "looks things up"
 model = "small"
 
 [telegram]
-# Your numeric Telegram id (@userinfobot tells you). Without it, pair later.
+# Your numeric Telegram id (@userinfobot tells you), only one. Without it, pair later.
 owners = [123456789]
 
 # Make each bot with @BotFather first. Only the lead needs one.

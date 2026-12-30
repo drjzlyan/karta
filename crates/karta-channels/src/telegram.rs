@@ -386,14 +386,16 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
     // `/start <code>` pairs; it also works for an owner pressing Start on
     // another member's bot through a deep link (`t.me/<bot>?start=<code>`).
     if !in_group && let Some(code) = text.strip_prefix("/start ") {
-        if ctx.owners.is_owner(uid).await {
-            bot.send_message(msg.chat.id, format!("Hi again, I'm {}. Send me a task.", ctx.agent.spec.name))
-                .await?;
-            return Ok(());
-        }
+        // First, as an earlier version let in a second owner, and one of them
+        // may stay as the only one.
         if ctx.owners.try_pair(uid, code).await.unwrap_or(false) {
             info!(user = uid, "paired new owner");
             bot.send_message(msg.chat.id, format!("Paired ✅ I'm {}. Send me a task.", ctx.agent.spec.name))
+                .await?;
+            return Ok(());
+        }
+        if ctx.owners.is_owner(uid).await {
+            bot.send_message(msg.chat.id, format!("Hi again, I'm {}. Send me a task.", ctx.agent.spec.name))
                 .await?;
             return Ok(());
         }

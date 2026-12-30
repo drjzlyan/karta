@@ -89,7 +89,7 @@ pub struct Memory {
     preparing: tokio::sync::Mutex<sleep::Preparing>,
     /// Chats (agent, conversation) that a model failed to read, and until when
     /// they wait.
-    waits: Mutex<HashMap<(String, String), i64>>,
+    waits: Mutex<HashMap<(String, String), sleep::Wait>>,
     /// The words of what was forgotten, with [`Store::forgets`] after each.
     forgotten: Mutex<Vec<(u64, Vec<String>)>>,
     /// [`Store::forgets`] when the last turn began in a chat (agent, conversation).
@@ -1793,7 +1793,7 @@ mod tests {
         m.db().drop_state("learned:a:telegram:1").unwrap();
         let r = m.sleep("a").await.unwrap();
         assert_eq!((r.rules.len(), r.unsure.len()), (0, 1), "{r:?}");
-        assert!(m.changes_note().unwrap().unwrap().text.contains("one of your rules"));
+        assert_eq!(m.rule_questions().unwrap().len(), 1);
         let shown = m.context("a", "web:9", "ok").await.text;
         assert!(shown.contains("friday (") && shown.contains("mondays”"), "{shown}");
     }

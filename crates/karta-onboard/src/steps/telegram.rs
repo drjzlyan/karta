@@ -246,7 +246,7 @@ async fn pair(ob: &Onboard, lead: &(AgentDef, Bot, String)) -> anyhow::Result<u6
 
     let mut owner = owners.all().await.first().copied();
     if owner.is_none() {
-        let code = Owners::new_pairing_code(&ob.paths.state_dir())?;
+        let code = Owners::new_pairing_code(&ob.paths.state_dir(), false)?;
         println!(
             "\n  Pair with {} (your lead): open this link and press Start:",
             capitalize(&lead_def.file.name)

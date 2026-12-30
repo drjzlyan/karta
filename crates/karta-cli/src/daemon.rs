@@ -71,7 +71,7 @@ impl Daemon {
         arrived
     }
 
-    /// Notes about new rules, until each has arrived.
+    /// Notes about new rules and questions about old ones, until each has arrived.
     async fn rule_notes(self: Arc<Self>) {
         loop {
             match self.rt.memory.untold_rules() {
@@ -85,6 +85,18 @@ impl Daemon {
                     }
                 }
                 Err(e) => error!("could not read the rules: {e:#}"),
+            }
+            match self.rt.memory.rule_questions() {
+                Ok(questions) => {
+                    for (question, about) in questions {
+                        if self.notify_owners(question).await
+                            && let Err(e) = self.rt.memory.changes_told(&about)
+                        {
+                            error!("could not note that the owner was asked about a rule: {e:#}");
+                        }
+                    }
+                }
+                Err(e) => error!("could not read which rules may have changed: {e:#}"),
             }
             tokio::time::sleep(Duration::from_secs(5 * 60)).await;
         }
@@ -313,10 +325,15 @@ pub async fn consolidate(rt: &Runtime) -> Night {
 #[async_trait]
 impl Fire for Daemon {
     async fn fire(&self, t: Task) {
-        // Tasks made in `karta chat` have no Telegram chat: use the owner's.
-        let chat = match t.chat.parse::<i64>() {
-            Ok(_) => t.chat.clone(),
-            Err(_) => match self.owners.all().await.first() {
+        // Tasks made in `karta chat` have no Telegram chat, and the owner may have
+        // another account by now: use the owner's. Group ids are negative.
+        let known = match t.chat.parse::<i64>() {
+            Ok(id) => id < 0 || self.owners.is_owner(id as u64).await,
+            Err(_) => false,
+        };
+        let chat = match known {
+            true => t.chat.clone(),
+            false => match self.owners.all().await.first() {
                 Some(o) => o.to_string(),
                 None => return warn!("scheduled task {} has nobody to report to", t.id),
             },

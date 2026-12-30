@@ -390,6 +390,10 @@ async fn a_day_in_the_life() {
     e.say(666, "hello?");
     e.say(OWNER, &format!("/start {code}"));
     e.expect("Paired").await;
+    // Then there is no second one.
+    let again = e.karta().arg("pair").output().await.unwrap();
+    let why = String::from_utf8_lossy(&again.stderr).into_owned();
+    assert!(!again.status.success() && why.contains("already paired") && why.contains("--replace"), "{why}");
     e.say(OWNER, "good morning");
     e.expect("echo: good morning").await;
     assert!(!e.w.lock().unwrap().llm.iter().any(|r| r.to_string().contains("hello?")));
@@ -521,6 +525,39 @@ async fn an_old_message_is_found_by_its_meaning() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("not found: {}", e.log());
+}
+
+#[tokio::test]
+async fn karta_moves_to_another_account() {
+    let e = Env::new().await;
+    // An earlier version let in a second one.
+    let file = e.home().join("state/owners.json");
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    std::fs::write(&file, json!({"owners": [OWNER, 666]}).to_string()).unwrap();
+    let owners =
+        || serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap()["owners"].clone();
+    let code = async || {
+        let out = e.cli(&["pair", "--replace"], "").await;
+        out.split_whitespace().nth(2).unwrap().to_string()
+    };
+    let heard = |w: &str| e.w.lock().unwrap().llm.iter().any(|r| r.to_string().contains(w));
+    let karta = e.start();
+    // One of them stays.
+    e.say(OWNER, &format!("/start {}", code().await));
+    e.expect("Paired").await;
+    assert_eq!(owners(), json!([OWNER]));
+    e.say(666, "still there?");
+    e.say(OWNER, "/start hi");
+    e.expect("Hi again").await;
+    // Then a new one takes over.
+    e.say(777, &format!("/start {}", code().await));
+    e.expect("Paired").await;
+    assert_eq!(owners(), json!([777]));
+    e.say(OWNER, "do you know me?");
+    e.say(777, "good morning");
+    e.expect("echo: good morning").await;
+    assert!(!heard("still there?") && !heard("do you know me?"));
+    stop(karta).await;
 }
 
 #[tokio::test]
@@ -1253,6 +1290,9 @@ async fn onboarding_without_questions() {
         e.dir.path().join("ws").display(),
         e.api
     );
+    let two = answers.replace(&format!("[{OWNER}]"), &format!("[{OWNER}, 666]"));
+    let (ok, out) = run(&two, true).await;
+    assert!(!ok && out.contains("one owner") && out.contains("nothing was changed"), "{out}");
     let (ok, out) = run(&answers, true).await;
     assert!(ok, "{out}");
     for want in [

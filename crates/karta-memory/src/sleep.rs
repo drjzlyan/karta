@@ -257,8 +257,17 @@ enum When {
 
 /// If the last message isn't an answer, an agent may still be at work.
 const LONG_JOB: Duration = Duration::from_secs(2 * 3600);
-/// After a failure in a pause, in seconds.
+/// After the first failure in a pause, in seconds. Then twice as long each time,
+/// up to a day: a chat that a model can't read would cost a request every hour.
 const TRY_AGAIN: i64 = 3600;
+const LONGEST: i64 = 24 * 3600;
+
+/// A chat that couldn't be read in a pause.
+#[derive(Clone, Copy)]
+pub(crate) struct Wait {
+    until: i64,
+    long: i64,
+}
 
 /// Counts while the work runs, however it ends.
 struct Asleep<'a>(&'a AtomicU32);
@@ -388,7 +397,11 @@ impl Memory {
         let chats = self.db().unread(agent)?;
         let (mut failed, mut nobody) = (None, None);
         for chat in chats {
-            if let Err(e) = self.read(When::Night, agent, &chat, &mut report).await {
+            let done = self.read(When::Night, agent, &chat, &mut report).await;
+            if done.is_ok() {
+                guard(&self.waits).remove(&(agent.to_string(), chat.conversation.clone()));
+            }
+            if let Err(e) = done {
                 tracing::warn!(chat = %chat.conversation, "could not learn from a chat: {e:#}");
                 if let Some(Learner::Nobody(why)) = &*guard(&self.learner) {
                     nobody = Some(why.clone());
@@ -413,15 +426,16 @@ impl Memory {
     }
 
     /// Learn from the chats of an agent in which the owner said something, and
-    /// has said nothing more for so long since the answer. Whether there were any. An error if a model failed: then that chat waits an hour,
-    /// or for the night.
+    /// has said nothing more for so long since the answer. Whether there were any.
+    /// An error if a model failed: then that chat waits, longer each time, or
+    /// for the night.
     pub async fn learn_quiet(&self, agent: &str, pause: Duration) -> anyhow::Result<bool> {
         let key = |c: &Unread| (agent.to_string(), c.conversation.clone());
         let quiet = || {
             let db = self.db();
             let (now, mut chats, mut quiet) = (db.now(), db.unread(agent)?, vec![]);
             let waits = guard(&self.waits);
-            chats.retain(|c| waits.get(&key(c)).is_none_or(|t| *t <= now));
+            chats.retain(|c| waits.get(&key(c)).is_none_or(|w| w.until <= now));
             for c in chats {
                 // Scheduled tasks may go on all day in the same chat. They are
                 // no reason to wait, and by themselves nothing to learn from
@@ -456,8 +470,11 @@ impl Memory {
                     read = true;
                 }
                 Err(e) => {
-                    let again = self.db().now() + TRY_AGAIN;
-                    guard(&self.waits).insert(key(&chat), again);
+                    let now = self.db().now();
+                    let mut waits = guard(&self.waits);
+                    let long = waits.get(&key(&chat)).map_or(TRY_AGAIN, |w| (w.long * 2).min(LONGEST));
+                    waits.insert(key(&chat), Wait { until: now + long, long });
+                    drop(waits);
                     failed.get_or_insert(e);
                 }
             }

@@ -98,7 +98,7 @@
   - Talking to members directly: DM any bot a task and that member does it. It can still ask teammates for help through the internal bus, and its replies and `show_preview` links come back in the same DM.
   - Optional team room: the wizard guides you to create a private group and add every bot. Telegram bots can't see each other's messages, so teammates coordinate over Karta's internal bus, and the lead posts handoffs and status in the group so you can follow the work.
   - When `team redesign` adds a member, it repeats the BotFather step just for that member. A retired member's bot is turned off and its token revoked in the vault.
-  - Extra users are optional: invite with `/agent invite` and pair them the same way, with their own allowlist entry and role.
+  - Karta has one owner. `karta pair --replace` moves it to another Telegram account.
   - The wizard finishes by sending a test message with inline buttons from every bot, and checks that pressing a button reaches the agent.
 - 7. Linking your identities: open the QR tailnet URL on your phone, and your `Tailscale-User-Login` and Telegram ID are saved as the allowlist for previews, the key-entry page and approvals.
 - 8. A full test: one model call, one `request_secret` round trip through the tailnet page, and one `show_preview` with a screenshot sent to Telegram. Then it enables and starts the systemd service.
