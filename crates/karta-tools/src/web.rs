@@ -77,6 +77,28 @@ pub fn short(url: &Url) -> String {
     cut(url.as_str(), 400)
 }
 
+/// A page's text with the links as the page has them. `html2text` lists them at
+/// the end as `[1]: address`, with everything escaped, so that `?a=1&b=2` would
+/// lead nowhere. Its reason was control characters: those are left out.
+fn readable(text: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    let mut next: Option<usize> = None;
+    for line in lines.iter_mut().rev() {
+        let parts = line.strip_prefix('[').and_then(|l| l.split_once("]: "));
+        let Some((n, link)) = parts.and_then(|(n, link)| Some((n.parse::<usize>().ok()?, link))) else {
+            break;
+        };
+        // From the last one down to 1. What is above belongs to the page.
+        if n == 0 || next.is_some_and(|next| next != n) {
+            break;
+        }
+        let link = percent_encoding::percent_decode_str(link).decode_utf8_lossy();
+        *line = format!("[{n}]: {}", link.replace(char::is_control, ""));
+        next = Some(n - 1);
+    }
+    lines.iter().map(|l| format!("{l}\n")).collect()
+}
+
 /// Every address on a page, so the agent may open them.
 fn links(page: &Url, body: &str) -> Vec<Url> {
     static HREF: LazyLock<Regex> =
@@ -135,7 +157,7 @@ impl Tool for WebFetch {
             ctx.saw(links(&at, &String::from_utf8_lossy(&body)));
         }
         let text = if ctype.contains("html") {
-            html2text::from_read(&body[..], 100).context("could not read the page")?
+            readable(&html2text::from_read(&body[..], 100).context("could not read the page")?)
         } else if ctype.starts_with("text/")
             || ctype.contains("json")
             || ctype.contains("xml")
@@ -352,6 +374,35 @@ mod tests {
         assert!(out.contains("Title") && !out.contains("evil()"), "{out}");
         assert!(ctx.notes.lock().unwrap()[0].ends_with("continue with offset=12000"));
         assert!(t.call(&ctx, json!({"url": "file:///etc/passwd"})).await.is_err());
+    }
+
+    #[test]
+    fn links_stay_as_the_page_has_them() {
+        let links = [
+            "https://a.com/x?a=1&b=2%20c#frag",
+            "https://a.com/größe?q=日本",
+            "/rel?x=[1]",
+            "https://a.com/~u/(x)!*;,:@+$",
+        ];
+        let page: String =
+            links.iter().map(|l| format!("<p><a href=\"{}\">on</a></p>", l.replace('&', "&amp;"))).collect();
+        let page = format!("<p>[1]: 100%25 mine</p>{page}");
+        let text = readable(&html2text::from_read(page.as_bytes(), 100).unwrap());
+        assert!(text.starts_with("[1]: 100%25 mine\n"), "{text}");
+        for (i, link) in links.iter().enumerate() {
+            assert!(text.contains(&format!("\n[{}]: {link}\n", i + 1)), "{link}: {text}");
+        }
+    }
+
+    /// RUSTSEC-2026-0736: some would control the terminal that shows them.
+    #[tokio::test]
+    async fn links_bring_no_control_characters() {
+        let server = MockServer::start().await;
+        page(&server, "/p", "<a href='https://a.com/&#27;]0;evil&#7;?b=1'>on</a>".into()).await;
+        let (ctx, _, t, _dir) = setup(Decision::Allow);
+        let out = t.call(&ctx, json!({"url": format!("{}/p", server.uri())})).await.unwrap();
+        assert!(out.contains("https://a.com/") && out.contains("?b=1"), "{out}");
+        assert!(!out.contains(|c: char| c.is_control() && c != '\n'), "{out:?}");
     }
 
     #[tokio::test]
