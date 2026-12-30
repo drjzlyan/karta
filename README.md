@@ -67,6 +67,7 @@ On the machine:
 | `karta chat` | Talk to an agent in the terminal (only while the vault key is not sealed) |
 | `karta secret add/list/rm` | Manage keys (use `sudo` once the vault key is sealed) |
 | `karta models` | Choose models |
+| `karta pair --replace` | Move Karta to another Telegram account of yours. It has one owner, so the old account stops working |
 | `karta agent-new <name>` | Add an agent |
 | `karta mcp` | Test the servers in `mcp.toml` |
 | `karta eval [model]` | Test how well agents work with a model, or whether a change helped (`--save`, `--against`). About 550 model requests; `--quick` takes a third |
