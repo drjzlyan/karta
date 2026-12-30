@@ -89,7 +89,7 @@ pub struct Memory {
     preparing: tokio::sync::Mutex<sleep::Preparing>,
     /// Chats (agent, conversation) that a model failed to read, and until when
     /// they wait.
-    waits: Mutex<HashMap<(String, String), i64>>,
+    waits: Mutex<HashMap<(String, String), sleep::Wait>>,
     /// The words of what was forgotten, with [`Store::forgets`] after each.
     forgotten: Mutex<Vec<(u64, Vec<String>)>>,
     /// [`Store::forgets`] when the last turn began in a chat (agent, conversation).
