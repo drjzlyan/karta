@@ -186,9 +186,18 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
     r.add(
         !owners.is_empty(),
         Level::Fail,
-        format!("{} paired owner(s)", owners.len()),
+        if owners.is_empty() { "no paired owner" } else { "paired with its owner" },
         "`karta onboard telegram`",
     );
+    if owners.len() > 1 {
+        let ids: Vec<String> = owners.iter().map(u64::to_string).collect();
+        r.add(
+            false,
+            Level::Warn,
+            format!("{} Telegram accounts can give orders ({}); Karta is made for one", ids.len(), ids.join(", ")),
+            "keep only your id in `owners` under [telegram] in config.toml, or if none is there, run `karta pair --replace`",
+        );
+    }
     tailscale(&mut r, &ob).await;
     if cfg!(target_os = "linux") && which("systemctl").is_some() {
         r.add(

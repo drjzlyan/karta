@@ -313,10 +313,15 @@ pub async fn consolidate(rt: &Runtime) -> Night {
 #[async_trait]
 impl Fire for Daemon {
     async fn fire(&self, t: Task) {
-        // Tasks made in `karta chat` have no Telegram chat: use the owner's.
-        let chat = match t.chat.parse::<i64>() {
-            Ok(_) => t.chat.clone(),
-            Err(_) => match self.owners.all().await.first() {
+        // Tasks made in `karta chat` have no Telegram chat, and the owner may have
+        // another account by now: use the owner's. Group ids are negative.
+        let known = match t.chat.parse::<i64>() {
+            Ok(id) => id < 0 || self.owners.is_owner(id as u64).await,
+            Err(_) => false,
+        };
+        let chat = match known {
+            true => t.chat.clone(),
+            false => match self.owners.all().await.first() {
                 Some(o) => o.to_string(),
                 None => return warn!("scheduled task {} has nobody to report to", t.id),
             },
