@@ -14,7 +14,7 @@ use crate::rules::{self, PASTED, RULE, one_line};
 use crate::store::{
     Episode, Fact, Mark, NewFact, Provenance, Source, Store, Tell, Unread, find_quote, plain,
 };
-use crate::{Learner, Memory, REMOVED, guard};
+use crate::{Learner, Memory, REMOVED, guard, passages};
 
 /// Characters of new messages in one request.
 const CHUNK: usize = 24_000;
@@ -25,6 +25,21 @@ const OVERLAP: usize = 500;
 const BEFORE: usize = 6;
 const BEFORE_CHARS: usize = 1_000;
 const NEW: &str = "New messages:\n";
+/// Seconds until a model that is down is asked again, and one that refused a
+/// passage about that one.
+const OUTAGE: i64 = 10 * 60;
+const ASK_AGAIN: i64 = 20 * 3_600;
+
+/// What making vectors has to wait for.
+#[derive(Default)]
+pub(crate) struct Preparing {
+    /// The model for memory search was down.
+    wait_until: i64,
+    /// Passages it doesn't read, and until when they are left alone.
+    refused: HashMap<i64, i64>,
+    /// All messages up to this one have passages.
+    cut_upto: i64,
+}
 
 #[derive(Debug, Default, PartialEq)]
 pub struct SleepReport {
@@ -94,7 +109,7 @@ fn label(e: &Episode) -> Provenance {
     Provenance { source, origin: origin.into(), quote: String::new() }
 }
 
-fn who(e: &Episode) -> &str {
+pub(crate) fn who(e: &Episode) -> &str {
     match (&e.typed, e.role.as_str()) {
         (Some(_), _) => "owner",
         // Before Karta kept track of this.
@@ -106,9 +121,7 @@ fn who(e: &Episode) -> &str {
 
 /// "[Tue 2026-03-03 09:12] owner"
 fn head(ts: i64, who: &str) -> String {
-    use chrono::TimeZone;
-    let at = chrono::Local.timestamp_opt(ts, 0).single();
-    format!("[{}] {who}", at.map(|t| t.format("%a %Y-%m-%d %H:%M").to_string()).unwrap_or_default())
+    format!("[{}] {who}", Memory::minute(ts))
 }
 
 /// A text as it is read: whole, or in parts that overlap.
@@ -835,5 +848,97 @@ impl Memory {
                 let _ = self.db().set_embedding(*id, &v);
             }
         }
+    }
+
+    /// Vectors for everything that was said, the newest first. Returns how many
+    /// passages still wait for one.
+    pub async fn prepare(&self) -> anyhow::Result<usize> {
+        if self.embedder.is_none() {
+            return Ok(0);
+        }
+        // Else someone is at it already.
+        if let Ok(mut state) = self.preparing.try_lock() {
+            self.cut_messages(&mut state.cut_upto).await?;
+            loop {
+                let now = self.db().now();
+                if now < state.wait_until || !self.prepare_some(&mut state).await? {
+                    break;
+                }
+                // The built-in model never waits for anything.
+                tokio::task::yield_now().await;
+            }
+        }
+        self.db().waiting()
+    }
+
+    pub(crate) async fn cut_messages(&self, upto: &mut i64) -> anyhow::Result<()> {
+        let last = self.db().last_message()?;
+        let mut before = i64::MAX;
+        loop {
+            let messages = self.db().uncut(*upto, before, 100)?;
+            before = messages.last().map_or(before, |(id, _)| *id);
+            if messages.is_empty() {
+                *upto = last;
+                return Ok(());
+            }
+            for (id, text) in messages {
+                self.db().add_passages(id, &text, &passages::cut(&text))?;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// One request. `false` if there is nothing left to do for now.
+    async fn prepare_some(&self, state: &mut Preparing) -> anyhow::Result<bool> {
+        const AT_ONCE: usize = 32;
+        let model = self.search_model()?;
+        // Another program has chosen another one. This one learns of it at night
+        // or when it starts again.
+        if self.db().embeddings_are_of()? != model {
+            return Ok(false);
+        }
+        let now = self.db().now();
+        state.refused.retain(|_, until| *until > now);
+        let mut part = self.db().unprepared(AT_ONCE + state.refused.len())?;
+        part.retain(|(id, _)| !state.refused.contains_key(id));
+        part.truncate(AT_ONCE);
+        if part.is_empty() {
+            return Ok(false);
+        }
+        let texts: Vec<String> = part.iter().map(|(_, t)| t.clone()).collect();
+        if let Some(vectors) = self.embed_docs(&texts).await {
+            // It was changed meanwhile, so nobody knows which one answered.
+            if self.search_model()? != model {
+                return Ok(false);
+            }
+            let db = self.db();
+            for ((id, _), v) in part.iter().zip(vectors) {
+                db.set_passage(*id, &model, &v)?;
+            }
+            return Ok(true);
+        }
+        // Is it down, or is there one it can't read?
+        let mut refused = vec![];
+        if self.answers().await {
+            for ((id, _), text) in part.iter().zip(&texts) {
+                match self.embed_docs(std::slice::from_ref(text)).await.and_then(|mut v| v.pop()) {
+                    Some(v) if self.search_model()? == model => {
+                        self.db().set_passage(*id, &model, &v)?;
+                    }
+                    Some(_) => return Ok(false),
+                    None => refused.push(*id),
+                }
+            }
+            if refused.is_empty() || self.answers().await {
+                state.refused.extend(refused.into_iter().map(|id| (id, now + ASK_AGAIN)));
+                return Ok(true);
+            }
+        }
+        state.wait_until = now + OUTAGE;
+        Ok(false)
+    }
+
+    async fn answers(&self) -> bool {
+        self.embed_docs(&["probe".to_string()]).await.is_some()
     }
 }

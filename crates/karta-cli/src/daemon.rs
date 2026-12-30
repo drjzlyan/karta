@@ -156,6 +156,16 @@ impl Daemon {
         }
     }
 
+    /// Make new messages searchable by meaning, and after an upgrade all of them.
+    async fn prepare_chats(self: Arc<Self>) {
+        loop {
+            if let Err(e) = self.rt.memory.prepare().await {
+                error!("could not prepare the chats for search: {e:#}");
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
     async fn heartbeat(self: Arc<Self>) {
         let every = self.rt.config.automation.heartbeat_minutes;
         if every == 0 {
@@ -288,6 +298,11 @@ pub async fn consolidate(rt: &Runtime) -> Night {
     match rt.memory.learner_note() {
         Ok(note) => notes.extend(note),
         Err(e) => error!("could not see which model did the nightly work: {e:#}"),
+    }
+    match rt.memory.prepare().await {
+        Ok(0) => {}
+        Ok(left) => info!(left, "some messages are searched by words only for now"),
+        Err(e) => error!("could not prepare the chats for search: {e:#}"),
     }
     if let Err(e) = rt.memory.tidy() {
         error!("tidying the memory's files failed: {e:#}");
@@ -676,6 +691,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     });
     tokio::spawn(d.clone().nightly());
     tokio::spawn(d.clone().learn_by_day());
+    tokio::spawn(d.clone().prepare_chats());
     tokio::spawn(d.clone().heartbeat());
     tokio::spawn(d.clone().checkups());
     tokio::spawn(d.clone().quota_watch());

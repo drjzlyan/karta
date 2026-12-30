@@ -69,12 +69,21 @@ INSERT INTO compare(new, old) SELECT id, 0 FROM facts WHERE status='faded';
 UPDATE facts SET status='active', strength=max(strength, 1) WHERE status='faded';
 -- some of them are rules
 INSERT OR REPLACE INTO state SELECT 'find_rules', '1' WHERE EXISTS(SELECT 1 FROM facts);
+", "
+-- parts of messages, in bytes; numbers are never used again, as a vector may come late
+CREATE TABLE passages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, episode INTEGER NOT NULL, start INTEGER NOT NULL, stop INTEGER NOT NULL,
+  model TEXT, embedding BLOB);
+CREATE INDEX passages_episode ON passages(episode);
+CREATE INDEX passages_model ON passages(model);
 "];
 
 /// A chat is loaded again with messages of this many seconds, at most.
 pub(crate) const LOADED: i64 = 7 * 86_400;
 /// So many of the last messages are surely in front of the agent.
-const IN_VIEW: usize = 10;
+pub(crate) const IN_VIEW: usize = 10;
+/// So many of each way of searching are compared.
+pub(crate) const CANDIDATES: usize = 60;
 /// The copy made before an upgrade also has what was forgotten since.
 const KEEP_COPY: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
@@ -256,6 +265,9 @@ fn older(rows: Vec<Row>) -> HashMap<i64, Vec<Fact>> {
     found
 }
 
+/// A text, its vector with the lowest score that counts, and its weight.
+pub type Weighted<'a> = (&'a str, Option<(&'a [f32], f32)>, f64);
+
 pub struct Store {
     pub(crate) db: Connection,
     pub clock: Clock,
@@ -282,20 +294,23 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
 }
 
-/// User text → a safe FTS5 query (any of the meaningful words).
-fn fts_query(text: &str) -> Option<String> {
+/// The meaningful words of a text, in lower case.
+pub(crate) fn search_words(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "you", "are", "was", "what", "when", "who", "how", "can", "did", "does", "that",
         "this", "with", "have", "from", "your", "about", "please", "want", "will",
     ];
     let mut seen = HashSet::new();
-    let words: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
+    text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str()) && seen.insert(w.clone()))
         .take(24)
-        .map(|w| format!("\"{w}\""))
-        .collect();
+        .collect()
+}
+
+/// User text → a safe FTS5 query (any of the meaningful words).
+pub(crate) fn fts_query(text: &str) -> Option<String> {
+    let words: Vec<String> = search_words(text).iter().map(|w| format!("\"{w}\"")).collect();
     (!words.is_empty()).then(|| words.join(" OR "))
 }
 
@@ -521,10 +536,8 @@ impl Store {
         Ok(())
     }
 
-    /// `open` is the conversation the agent is in, and the first message there
-    /// that isn't only in a summary. What it still has in front of
-    /// it there isn't found: the last messages. Only those, as a chat may go on
-    /// for years.
+    /// As [`Store::with_words`].
+    #[cfg(test)]
     pub fn search_episodes(
         &self,
         agent: &str,
@@ -532,21 +545,8 @@ impl Store {
         limit: usize,
         open: Option<(&str, i64)>,
     ) -> anyhow::Result<Vec<Episode>> {
-        let Some(q) = fts_query(query) else { return Ok(vec![]) };
-        let mut st = self.db.prepare_cached(&format!(
-            "SELECT {EPISODE_COLS} FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
-             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 AND e.id NOT IN (
-               SELECT id FROM (
-                 SELECT id, ts FROM episodes WHERE agent = ?2 AND conversation = ?4 AND id >= ?6
-                 AND id > COALESCE((SELECT upto FROM cleared WHERE agent = ?2 AND conversation = ?4), 0)
-                 ORDER BY id DESC LIMIT {IN_VIEW})
-               WHERE ts >= ?5)
-             ORDER BY rank LIMIT ?3"
-        ))?;
-        let since = self.now() - LOADED;
-        let (open, from) = open.unzip();
-        let rows = st.query_map(params![q, agent, limit as i64, open, since, from.unwrap_or(0)], episode)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let open = open.map(|(chat, first)| (chat.to_string(), first));
+        self.with_words(query, &crate::said::Scope { agent: agent.into(), open, days: None }, limit)
     }
 
     pub fn last_episode(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
@@ -700,6 +700,11 @@ impl Store {
         self.rows(Some(agent))
     }
 
+    /// The same by number.
+    pub(crate) fn known(&self, agent: &str) -> anyhow::Result<HashMap<i64, Row>> {
+        Ok(self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect())
+    }
+
     /// Of all agents, without one.
     pub(crate) fn rows(&self, agent: Option<&str>) -> anyhow::Result<Vec<Row>> {
         let now = self.now();
@@ -746,6 +751,75 @@ impl Store {
         history: bool,
     ) -> anyhow::Result<Vec<Found>> {
         let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        self.recall_in(&all, agent, query, vector, limit, history)
+    }
+
+    /// What an agent is shown without asking: facts that hold and fit one of
+    /// `texts` by themselves, not only through others. Each text has its weight.
+    pub fn fitting(&self, agent: &str, texts: &[Weighted<'_>], limit: usize) -> anyhow::Result<Vec<Found>> {
+        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        let mut best: Vec<(f64, Found)> = vec![];
+        for (text, vector, weight) in texts {
+            let fits = self.fits(&all, agent, text, *vector)?;
+            let mut found = self.recall_in(&all, agent, text, *vector, CANDIDATES, false)?;
+            // All rules apply anyway; this is about which go first.
+            found.retain(|f| f.fact.rule || fits.contains(&f.fact.id));
+            for (rank, f) in found.into_iter().enumerate() {
+                let score = weight / (10.0 + rank as f64);
+                match best.iter_mut().find(|(_, b)| b.fact.id == f.fact.id) {
+                    Some((s, _)) => *s += score,
+                    None => best.push((score, f)),
+                }
+            }
+        }
+        best.sort_by(|(a, x), (b, y)| {
+            b.total_cmp(a).then((y.fact.said, y.fact.id).cmp(&(x.fact.said, x.fact.id)))
+        });
+        Ok(best.into_iter().take(limit).map(|(_, f)| f).collect())
+    }
+
+    /// The facts of which this version or an older one is close enough to
+    /// `text`, or has two of its words, or one that hardly any other has.
+    fn fits(
+        &self,
+        all: &HashMap<i64, Row>,
+        agent: &str,
+        text: &str,
+        vector: Option<(&[f32], f32)>,
+    ) -> anyhow::Result<HashSet<i64>> {
+        const RARE: usize = 2;
+        let mut fits = HashSet::new();
+        if let Some((v, found)) = vector {
+            let close = |r: &&Row| r.embedding.as_ref().is_some_and(|e| cosine(v, e) > found);
+            fits.extend(all.values().filter(close).filter_map(|r| newest(all, r.fact.id)));
+        }
+        let mut st = self.db.prepare_cached(
+            "SELECT x.rowid FROM facts_fts x JOIN facts f ON f.id = x.rowid
+             WHERE facts_fts MATCH ?1 AND f.agent IN ('', ?2)",
+        )?;
+        let mut words: HashMap<i64, usize> = HashMap::new();
+        for w in search_words(text) {
+            let ids = st.query_map(params![format!("\"{w}\""), agent], |r| r.get(0))?;
+            let ids = ids.collect::<Result<Vec<i64>, _>>()?;
+            let now: HashSet<i64> = ids.into_iter().filter_map(|id| newest(all, id)).collect();
+            now.iter().for_each(|id| *words.entry(*id).or_default() += 1);
+            if now.len() <= RARE {
+                fits.extend(now);
+            }
+        }
+        fits.extend(words.into_iter().filter(|(_, n)| *n >= 2).map(|(id, _)| id));
+        Ok(fits)
+    }
+
+    fn recall_in(
+        &self,
+        all: &HashMap<i64, Row>,
+        agent: &str,
+        query: &str,
+        vector: Option<(&[f32], f32)>,
+        limit: usize,
+        history: bool,
+    ) -> anyhow::Result<Vec<Found>> {
         if all.is_empty() {
             return Ok(vec![]);
         }
@@ -755,7 +829,7 @@ impl Store {
         let mut through: HashMap<i64, i64> = HashMap::new();
         let mut add = |ids: &[i64], weight: f64| {
             let mut seen = HashSet::new();
-            let now = ids.iter().filter_map(|id| newest(&all, *id)).filter(|id| seen.insert(*id));
+            let now = ids.iter().filter_map(|id| newest(all, *id)).filter(|id| seen.insert(*id));
             for (rank, id) in now.enumerate() {
                 *score.entry(id).or_default() += weight / (10.0 + rank as f64);
             }
@@ -763,7 +837,7 @@ impl Store {
         let mut matches = |ids: &[i64]| {
             hit.extend(ids);
             for id in ids.iter().filter(|id| all.get(id).is_some_and(|r| !r.active && !r.merged)) {
-                if let Some(now) = newest(&all, *id).filter(|now| now != id) {
+                if let Some(now) = newest(all, *id).filter(|now| now != id) {
                     through.entry(now).or_insert(*id);
                 }
             }
@@ -842,7 +916,8 @@ impl Store {
 
     /// What holds now instead of a fact that came from this message, or that an
     /// agent repeated in it: the newer version.
-    pub fn changed_since(&self, m: &Episode) -> anyhow::Result<Option<Fact>> {
+    /// `all` is what the agent knows.
+    pub(crate) fn changed_since(&self, m: &Episode, all: &HashMap<i64, Row>) -> anyhow::Result<Option<Fact>> {
         // The answer to a message repeats it.
         let asked = match m.role.as_str() {
             "assistant" => self
@@ -858,7 +933,6 @@ impl Store {
         let Some(typed) = said.typed.as_deref() else { return Ok(None) };
         let mut st = self.db.prepare_cached("SELECT fact FROM sources WHERE episode=?")?;
         let linked: HashSet<i64> = st.query_map([said.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        let all: HashMap<i64, Row> = self.all(&m.agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
         // A quote could also be in a message from after the change.
         let from_here = |r: &&Row| {
             let quoted = || r.fact.from.quote.len() >= 10 && find_quote(&r.fact.from.quote, [typed]);
@@ -878,7 +952,7 @@ impl Store {
             }
         };
         let old = all.values().filter(from_here).filter(changed);
-        let now = old.filter_map(|r| all.get(&newest(&all, r.fact.id)?));
+        let now = old.filter_map(|r| all.get(&newest(all, r.fact.id)?));
         Ok(now.filter(|r| r.holds).map(|r| r.fact.clone()).max_by_key(|f| (f.said, f.id)))
     }
 
@@ -1314,6 +1388,7 @@ impl Store {
     pub fn uses_embeddings_of(&self, model: &str) -> anyhow::Result<()> {
         if self.embeddings_are_of()? != model {
             self.db.execute("UPDATE facts SET embedding = NULL", [])?;
+            self.set_state("embedding_since", &self.now().to_string())?;
         }
         self.set_state("embedding_model", model)
     }

@@ -32,8 +32,9 @@ pub struct Recalled {
 /// Long-term memory, as the agent loop sees it. Implemented by `karta-memory`.
 #[async_trait]
 pub trait MemoryHook: Send + Sync {
-    /// Text for the system prompt: who the owner is, and what's relevant now.
-    async fn context(&self, agent: &str, text: &str) -> Recalled;
+    /// Text for the system prompt: who the owner is, and what's relevant to
+    /// `text`, a new message in this conversation that isn't recorded yet.
+    async fn context(&self, agent: &str, conversation: &str, text: &str) -> Recalled;
     /// Store one message in episodic memory.
     async fn record(&self, agent: &str, conversation: &str, said: Said<'_>);
     /// Recent messages of a conversation, so a restart doesn't lose the thread.

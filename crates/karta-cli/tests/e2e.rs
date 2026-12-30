@@ -155,6 +155,8 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
             "show_preview",
             json!({"kind": "server", "target": "shop", "title": "Shop server", "command": command, "port": port}),
         )
+    } else if let Some((_, query)) = text.split_once("look up ") {
+        call("recall", json!({"query": query}))
     } else if text.contains("remind me") {
         call("schedule_task", json!({"prompt": "water the plants", "in_minutes": 600}))
     } else if text.contains("I moved") {
@@ -489,6 +491,36 @@ async fn a_day_in_the_life() {
             && audit.contains("rm -rf build")
     );
     assert!(std::fs::read_to_string(e.home().join("state/turns.jsonl")).unwrap().lines().count() > 5);
+}
+
+/// The running service prepares what was said, so it is found without a word in
+/// common.
+#[tokio::test]
+async fn an_old_message_is_found_by_its_meaning() {
+    let e = Env::new().await;
+    let file = e.home().join("config.toml");
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    assert!(cfg.contains("embedding = \"none\""));
+    std::fs::write(&file, cfg.replace("embedding = \"none\"", "embedding = \"built-in\"")).unwrap();
+    let code = e.cli(&["pair"], "").await;
+    let karta = e.start();
+    e.say(OWNER, &format!("/start {}", code.split_whitespace().nth(2).unwrap()));
+    e.expect("Paired").await;
+    e.say(OWNER, "the dentist pulled a tooth");
+    e.expect("echo: the dentist").await;
+    e.say(OWNER, "/reset");
+    e.expect("Conversation cleared").await;
+    stop(karta).await;
+    let karta = e.start();
+    for _ in 0..50 {
+        e.say(OWNER, "look up dental care");
+        let (_, text, _) = e.expect("tool said").await;
+        if text.contains("owner: the dentist pulled a tooth") {
+            return stop(karta).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("not found: {}", e.log());
 }
 
 #[tokio::test]
