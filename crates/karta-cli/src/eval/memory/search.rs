@@ -138,7 +138,7 @@ async fn look(q: &Question, setup: &Setup, model: Arc<dyn Provider>) -> anyhow::
     };
     // As an agent does: what memory adds comes first, then the message is saved.
     let ask = async |text: &str| {
-        let context = memory.context(AGENT, text).await.text;
+        let context = memory.context(AGENT, PRIVATE, text).await.text;
         let said = Said { role: Role::User, text, typed: Some(text), outside: None };
         memory.record(AGENT, PRIVATE, said).await;
         context

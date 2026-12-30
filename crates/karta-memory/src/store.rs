@@ -82,6 +82,8 @@ CREATE INDEX passages_model ON passages(model);
 pub(crate) const LOADED: i64 = 7 * 86_400;
 /// So many of the last messages are surely in front of the agent.
 pub(crate) const IN_VIEW: usize = 10;
+/// So many of each way of searching are compared.
+pub(crate) const CANDIDATES: usize = 60;
 /// The copy made before an upgrade also has what was forgotten since.
 const KEEP_COPY: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
@@ -741,6 +743,80 @@ impl Store {
         history: bool,
     ) -> anyhow::Result<Vec<Found>> {
         let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        self.recall_in(&all, agent, query, vector, limit, history)
+    }
+
+    /// What an agent is shown without asking: facts that hold and fit one of
+    /// `texts` by themselves, not only through others. Each text has its weight.
+    pub fn fitting(
+        &self,
+        agent: &str,
+        texts: &[(&str, Option<(&[f32], f32)>, f64)],
+        limit: usize,
+    ) -> anyhow::Result<Vec<Found>> {
+        let all: HashMap<i64, Row> = self.all(agent)?.into_iter().map(|r| (r.fact.id, r)).collect();
+        let mut best: Vec<(f64, Found)> = vec![];
+        for (text, vector, weight) in texts {
+            let fits = self.fits(&all, agent, text, *vector)?;
+            let mut found = self.recall_in(&all, agent, text, *vector, CANDIDATES, false)?;
+            // All rules apply anyway; this is about which go first.
+            found.retain(|f| f.fact.rule || fits.contains(&f.fact.id));
+            for (rank, f) in found.into_iter().enumerate() {
+                let score = weight / (10.0 + rank as f64);
+                match best.iter_mut().find(|(_, b)| b.fact.id == f.fact.id) {
+                    Some((s, _)) => *s += score,
+                    None => best.push((score, f)),
+                }
+            }
+        }
+        best.sort_by(|(a, x), (b, y)| {
+            b.total_cmp(a).then((y.fact.said, y.fact.id).cmp(&(x.fact.said, x.fact.id)))
+        });
+        Ok(best.into_iter().take(limit).map(|(_, f)| f).collect())
+    }
+
+    /// The facts of which this version or an older one is close enough to
+    /// `text`, or has two of its words, or one that hardly any other has.
+    fn fits(
+        &self,
+        all: &HashMap<i64, Row>,
+        agent: &str,
+        text: &str,
+        vector: Option<(&[f32], f32)>,
+    ) -> anyhow::Result<HashSet<i64>> {
+        const RARE: usize = 2;
+        let mut fits = HashSet::new();
+        if let Some((v, found)) = vector {
+            let close = |r: &&Row| r.embedding.as_ref().is_some_and(|e| cosine(v, e) > found);
+            fits.extend(all.values().filter(close).filter_map(|r| newest(all, r.fact.id)));
+        }
+        let mut st = self.db.prepare_cached(
+            "SELECT x.rowid FROM facts_fts x JOIN facts f ON f.id = x.rowid
+             WHERE facts_fts MATCH ?1 AND f.agent IN ('', ?2)",
+        )?;
+        let mut words: HashMap<i64, usize> = HashMap::new();
+        for w in search_words(text) {
+            let ids = st.query_map(params![format!("\"{w}\""), agent], |r| r.get(0))?;
+            let ids = ids.collect::<Result<Vec<i64>, _>>()?;
+            let now: HashSet<i64> = ids.into_iter().filter_map(|id| newest(all, id)).collect();
+            now.iter().for_each(|id| *words.entry(*id).or_default() += 1);
+            if now.len() <= RARE {
+                fits.extend(now);
+            }
+        }
+        fits.extend(words.into_iter().filter(|(_, n)| *n >= 2).map(|(id, _)| id));
+        Ok(fits)
+    }
+
+    fn recall_in(
+        &self,
+        all: &HashMap<i64, Row>,
+        agent: &str,
+        query: &str,
+        vector: Option<(&[f32], f32)>,
+        limit: usize,
+        history: bool,
+    ) -> anyhow::Result<Vec<Found>> {
         if all.is_empty() {
             return Ok(vec![]);
         }
@@ -750,7 +826,7 @@ impl Store {
         let mut through: HashMap<i64, i64> = HashMap::new();
         let mut add = |ids: &[i64], weight: f64| {
             let mut seen = HashSet::new();
-            let now = ids.iter().filter_map(|id| newest(&all, *id)).filter(|id| seen.insert(*id));
+            let now = ids.iter().filter_map(|id| newest(all, *id)).filter(|id| seen.insert(*id));
             for (rank, id) in now.enumerate() {
                 *score.entry(id).or_default() += weight / (10.0 + rank as f64);
             }
@@ -758,7 +834,7 @@ impl Store {
         let mut matches = |ids: &[i64]| {
             hit.extend(ids);
             for id in ids.iter().filter(|id| all.get(id).is_some_and(|r| !r.active && !r.merged)) {
-                if let Some(now) = newest(&all, *id).filter(|now| now != id) {
+                if let Some(now) = newest(all, *id).filter(|now| now != id) {
                     through.entry(now).or_insert(*id);
                 }
             }

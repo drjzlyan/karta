@@ -531,3 +531,102 @@ async fn the_end_of_a_50000_character_letter() {
         assert!(end.contains("ochre paint. Bye.\n"), "{query}");
     }
 }
+
+// ---- without searching ----
+
+/// Six facts that have a word in common, and what an agent is shown.
+async fn knows() -> (tempfile::TempDir, Arc<Memory>, Arc<Meaning>) {
+    let (d, m, _, e) = memory();
+    for t in [
+        "The plumber is called Adaeze",
+        "The Volvo is parked in the yard",
+        "The boiler was repaired by Wout",
+        "Wout is in the choir",
+        "Wout has two sons",
+        "Mila has cello lessons",
+    ] {
+        let about = if t.contains("Wout") { vec!["wout".to_string()] } else { vec![] };
+        m.remember("a", t, 3.0, about, true, owners()).await.unwrap();
+    }
+    (d, m, e)
+}
+
+async fn shown(m: &Memory, text: &str) -> String {
+    m.context("a", "telegram:1", text).await.text
+}
+
+#[tokio::test]
+async fn yes_do_that_finds_the_topic() {
+    let (_d, m, e) = knows().await;
+    m.record("a", "telegram:1", owner("There is a leak in the kitchen")).await;
+    m.record("a", "telegram:1", karta("Shall I call someone?", Some(""))).await;
+    e.asked();
+    let context = shown(&m, "Yes, do that").await;
+    assert!(context.contains("Adaeze"), "{context}");
+    assert!(!context.contains("Volvo") && !context.contains("Mila"), "{context}");
+    assert_eq!(e.asked().len(), 1, "one request for both");
+    assert!(shown(&m, "ok").await.contains("Adaeze"));
+}
+
+#[tokio::test]
+async fn a_new_topic_is_not_drowned_by_the_old() {
+    let (_d, m, _) = knows().await;
+    for t in ["The pipes leak", "The leak is worse", "Is the plumber coming?", "What a leak"] {
+        m.record("a", "telegram:1", owner(t)).await;
+    }
+    let context = shown(&m, "Where is the car?").await;
+    let at = |w: &str| context.find(w).unwrap_or(usize::MAX);
+    assert!(at("Volvo") < at("Adaeze"), "{context}");
+    // Only the last four count.
+    for t in ["Good morning", "The sun is out", "Nice", "Indeed"] {
+        m.record("a", "telegram:1", owner(t)).await;
+    }
+    assert!(!shown(&m, "Where is the car?").await.contains("Adaeze"));
+}
+
+#[tokio::test]
+async fn an_old_talk_is_over() {
+    let (_d, m, clock, _) = memory();
+    m.remember("a", "The plumber is called Adaeze", 3.0, vec![], true, owners()).await.unwrap();
+    m.record("a", "telegram:1", owner("There is a leak in the kitchen")).await;
+    later(&clock, 20 * 60);
+    assert!(shown(&m, "Yes, do that").await.contains("Adaeze"), "the next morning");
+    later(&clock, 5 * 60);
+    assert_eq!(shown(&m, "Yes, do that").await, "");
+}
+
+#[tokio::test]
+async fn nothing_before_a_reset() {
+    let (_d, m, _) = knows().await;
+    m.record("a", "telegram:1", owner("There is a leak in the kitchen")).await;
+    m.cleared("a", "telegram:1").await;
+    assert_eq!(shown(&m, "Yes, do that").await, "");
+    m.record("a", "telegram:2", owner("There is a leak in the kitchen")).await;
+    assert_eq!(shown(&m, "Yes, do that").await, "", "nor from another chat");
+}
+
+#[tokio::test]
+async fn one_common_word_is_not_enough() {
+    let (_d, m, _) = knows().await;
+    // Three facts have his name; two have none of the words, but are connected.
+    assert_eq!(shown(&m, "Wout says hello").await, "");
+    let context = shown(&m, "Did Wout look at the boiler?").await;
+    assert!(context.contains("repaired") && !context.contains("choir"), "{context}");
+    assert!(shown(&m, "What about the choir?").await.contains("choir"), "a rare word is enough");
+    // Whoever searches still finds all.
+    let found = ask(&m, "Wout").await;
+    assert_eq!(found.matches("Wout").count(), 3, "{found}");
+}
+
+#[tokio::test]
+async fn it_works_without_a_search_model() {
+    let (_d, m, e) = knows().await;
+    e.down.store(true, Relaxed);
+    m.record("a", "telegram:1", owner("Who repaired the boiler?")).await;
+    let context = shown(&m, "Please tell me").await;
+    assert!(context.contains("Wout") && !context.contains("choir"), "{context}");
+    let d = tempfile::tempdir().unwrap();
+    let m = plain_memory(d.path(), Arc::new(Script(Mutex::default(), Mutex::default())));
+    m.remember("a", "The plumber is called Adaeze", 3.0, vec![], true, owners()).await.unwrap();
+    assert!(shown(&m, "Is the plumber here?").await.contains("Adaeze"));
+}

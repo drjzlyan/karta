@@ -7,7 +7,9 @@ use std::sync::Arc;
 use rusqlite::{OptionalExtension, named_params, params};
 
 use crate::passages::{closeness, cut, to_bytes};
-use crate::store::{EPISODE_COLS, Episode, IN_VIEW, LOADED, Store, episode, fts_query, search_words};
+use crate::store::{
+    CANDIDATES, EPISODE_COLS, Episode, IN_VIEW, LOADED, Store, episode, fts_query, search_words,
+};
 use crate::{Memory, REMOVED};
 
 /// A message, and the part of it that fits the search best.
@@ -41,9 +43,6 @@ fn allowed() -> String {
            WHERE ts >= :loaded)"
     )
 }
-
-/// So many of each way of searching are compared.
-const CANDIDATES: usize = 60;
 
 /// Characters of a message and its neighbours, how many of those on each side,
 /// and how much of each.

@@ -249,7 +249,7 @@ impl Agent {
         };
         let memory = match &self.memory {
             Some(m) => {
-                let c = m.context(&self.spec.name, &text).await;
+                let c = m.context(&self.spec.name, &key, &text).await;
                 if let Some(from) = &c.outside {
                     seen.mark_outside(&key, from);
                 }
@@ -938,7 +938,7 @@ mod tests {
         async fn forgets(&self) -> u64 {
             self.forgets.load(std::sync::atomic::Ordering::Relaxed)
         }
-        async fn context(&self, _: &str, _: &str) -> crate::hooks::Recalled {
+        async fn context(&self, _: &str, _: &str, _: &str) -> crate::hooks::Recalled {
             crate::hooks::Recalled { text: String::new(), outside: self.recalls.clone() }
         }
         async fn record(&self, _: &str, _: &str, s: Said<'_>) {
