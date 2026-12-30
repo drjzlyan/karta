@@ -14,9 +14,11 @@
 
 mod built_in;
 mod changes;
+mod dates;
 mod forget;
 mod passages;
 mod rules;
+mod said;
 mod sleep;
 mod store;
 mod tools;
@@ -36,6 +38,7 @@ pub use built_in::BuiltIn;
 pub use changes::Changes;
 pub use forget::{REMOVED, Traces};
 pub use rules::{MAX_LIST, MAX_RULE};
+pub use said::{Heard, Scope};
 pub use sleep::SleepReport;
 pub use store::{Fact, Found, NewFact, Provenance, Source, Store, find_quote};
 pub use tools::register;
@@ -204,8 +207,19 @@ impl Memory {
         history: bool,
     ) -> anyhow::Result<Vec<Found>> {
         let v = self.embed_query(query).await;
+        self.recall_by(agent, query, v.as_deref(), limit, history)
+    }
+
+    fn recall_by(
+        &self,
+        agent: &str,
+        query: &str,
+        vector: Option<&[f32]>,
+        limit: usize,
+        history: bool,
+    ) -> anyhow::Result<Vec<Found>> {
         let found = self.closeness().found;
-        self.db().recall(agent, query, v.as_deref().map(|v| (v, found)), limit, history)
+        self.db().recall(agent, query, vector.map(|v| (v, found)), limit, history)
     }
 
     pub async fn remember(
@@ -410,21 +424,29 @@ impl Memory {
 
     /// When a day is over: "2026-05-08".
     fn end_of(day: &str) -> Option<i64> {
+        Self::start_of(day.trim().parse::<chrono::NaiveDate>().ok()?.succ_opt()?)
+    }
+
+    fn start_of(day: chrono::NaiveDate) -> Option<i64> {
         use chrono::TimeZone;
-        let next = day.trim().parse::<chrono::NaiveDate>().ok()?.succ_opt()?;
         // Where the clocks change at midnight, that hour may not exist.
         let start =
-            (0..3).find_map(|h| chrono::Local.from_local_datetime(&next.and_hms_opt(h, 0, 0)?).earliest());
+            (0..3).find_map(|h| chrono::Local.from_local_datetime(&day.and_hms_opt(h, 0, 0)?).earliest());
         Some(start?.timestamp())
     }
 
     fn day(ts: i64) -> String {
+        Self::at(ts, "%Y-%m-%d")
+    }
+
+    /// "Tue 2026-03-03 09:12"
+    fn minute(ts: i64) -> String {
+        Self::at(ts, "%a %Y-%m-%d %H:%M")
+    }
+
+    fn at(ts: i64, format: &str) -> String {
         use chrono::TimeZone;
-        chrono::Local
-            .timestamp_opt(ts, 0)
-            .single()
-            .map(|d| d.format("%Y-%m-%d").to_string())
-            .unwrap_or_default()
+        chrono::Local.timestamp_opt(ts, 0).single().map(|d| d.format(format).to_string()).unwrap_or_default()
     }
 }
 
@@ -1198,7 +1220,8 @@ mod tests {
         let (reg, ctx) = tools(&m);
         let found = reg.get("recall").unwrap().call(&ctx, json!({"query": "ferry"})).await.unwrap();
         assert!(
-            found.contains("[2026-01-05] user: the ferry leaves") && found.contains("saw a ferry"),
+            found.contains("[m1, Mon 2026-01-05 12:00] user: the ferry leaves")
+                && found.contains("saw a ferry"),
             "{found}"
         );
     }
@@ -1277,7 +1300,8 @@ mod tests {
         let (_d, m) = scripted(vec![]);
         bookkeepers(&m).await;
         let found = search(&m, "tax office").await;
-        let messages: Vec<&str> = found.lines().filter(|l| l.starts_with("[2026-01-22]")).collect();
+        let messages: Vec<&str> =
+            found.lines().filter(|l| l.contains(" 2026-01-22 ") && l.starts_with("[m")).collect();
         assert_eq!(messages.len(), 2, "{found}");
         for l in messages {
             assert!(l.ends_with("(since changed: Sofie Raes does the books, 2026-04-17)"), "{l}");

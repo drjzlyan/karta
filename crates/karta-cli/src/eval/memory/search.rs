@@ -260,12 +260,7 @@ mod tests {
 
     /// What memory can't do yet. A fixed one must be taken off this list, and
     /// nothing may come onto it.
-    const GAPS: &[&str] = &[
-        "who has the key of the meter cupboard", // only the start of a message is shown
-        "the first week of June",
-        "a Saturday in March",
-        "the breakdown in April",
-    ];
+    const GAPS: &[&str] = &[];
 
     #[tokio::test]
     async fn searching_is_no_worse_than_before() {

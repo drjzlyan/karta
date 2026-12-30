@@ -81,7 +81,7 @@ CREATE INDEX passages_model ON passages(model);
 /// A chat is loaded again with messages of this many seconds, at most.
 pub(crate) const LOADED: i64 = 7 * 86_400;
 /// So many of the last messages are surely in front of the agent.
-const IN_VIEW: usize = 10;
+pub(crate) const IN_VIEW: usize = 10;
 /// The copy made before an upgrade also has what was forgotten since.
 const KEEP_COPY: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
@@ -289,20 +289,23 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na.sqrt() * nb.sqrt()) }
 }
 
-/// User text → a safe FTS5 query (any of the meaningful words).
-fn fts_query(text: &str) -> Option<String> {
+/// The meaningful words of a text, in lower case.
+pub(crate) fn search_words(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
         "the", "and", "for", "you", "are", "was", "what", "when", "who", "how", "can", "did", "does", "that",
         "this", "with", "have", "from", "your", "about", "please", "want", "will",
     ];
     let mut seen = HashSet::new();
-    let words: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
+    text.split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
         .filter(|w| w.chars().count() > 2 && !STOP.contains(&w.as_str()) && seen.insert(w.clone()))
         .take(24)
-        .map(|w| format!("\"{w}\""))
-        .collect();
+        .collect()
+}
+
+/// User text → a safe FTS5 query (any of the meaningful words).
+pub(crate) fn fts_query(text: &str) -> Option<String> {
+    let words: Vec<String> = search_words(text).iter().map(|w| format!("\"{w}\"")).collect();
     (!words.is_empty()).then(|| words.join(" OR "))
 }
 
@@ -528,10 +531,8 @@ impl Store {
         Ok(())
     }
 
-    /// `open` is the conversation the agent is in, and the first message there
-    /// that isn't only in a summary. What it still has in front of
-    /// it there isn't found: the last messages. Only those, as a chat may go on
-    /// for years.
+    /// As [`Store::with_words`].
+    #[cfg(test)]
     pub fn search_episodes(
         &self,
         agent: &str,
@@ -539,21 +540,8 @@ impl Store {
         limit: usize,
         open: Option<(&str, i64)>,
     ) -> anyhow::Result<Vec<Episode>> {
-        let Some(q) = fts_query(query) else { return Ok(vec![]) };
-        let mut st = self.db.prepare_cached(&format!(
-            "SELECT {EPISODE_COLS} FROM episodes_fts x JOIN episodes e ON e.id = x.rowid
-             WHERE episodes_fts MATCH ?1 AND e.agent = ?2 AND e.id NOT IN (
-               SELECT id FROM (
-                 SELECT id, ts FROM episodes WHERE agent = ?2 AND conversation = ?4 AND id >= ?6
-                 AND id > COALESCE((SELECT upto FROM cleared WHERE agent = ?2 AND conversation = ?4), 0)
-                 ORDER BY id DESC LIMIT {IN_VIEW})
-               WHERE ts >= ?5)
-             ORDER BY rank LIMIT ?3"
-        ))?;
-        let since = self.now() - LOADED;
-        let (open, from) = open.unzip();
-        let rows = st.query_map(params![q, agent, limit as i64, open, since, from.unwrap_or(0)], episode)?;
-        Ok(rows.collect::<Result<_, _>>()?)
+        let open = open.map(|(chat, first)| (chat.to_string(), first));
+        self.with_words(query, &crate::said::Scope { agent: agent.into(), open, days: None }, limit)
     }
 
     pub fn last_episode(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {

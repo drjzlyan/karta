@@ -119,9 +119,7 @@ fn who(e: &Episode) -> &str {
 
 /// "[Tue 2026-03-03 09:12] owner"
 fn head(ts: i64, who: &str) -> String {
-    use chrono::TimeZone;
-    let at = chrono::Local.timestamp_opt(ts, 0).single();
-    format!("[{}] {who}", at.map(|t| t.format("%a %Y-%m-%d %H:%M").to_string()).unwrap_or_default())
+    format!("[{}] {who}", Memory::minute(ts))
 }
 
 /// A text as it is read: whole, or in parts that overlap.

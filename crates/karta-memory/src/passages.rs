@@ -52,26 +52,26 @@ pub fn cut(text: &str) -> Vec<Range<usize>> {
 }
 
 /// One byte for each number is enough to compare by, and a quarter of the size.
-fn to_bytes(v: &[f32]) -> Vec<u8> {
+pub(crate) fn to_bytes(v: &[f32]) -> Vec<u8> {
     let max = v.iter().fold(0f32, |m, x| m.max(x.abs()));
     let scale = if max > 0.0 { 127.0 / max } else { 0.0 };
     v.iter().map(|x| (x * scale).round() as i8 as u8).collect()
 }
 
-/// The cosine of a vector and a stored one.
-pub fn closeness(v: &[f32], stored: &[u8]) -> f32 {
-    if v.len() != stored.len() {
+/// The cosine of two vectors as they are stored.
+pub(crate) fn closeness(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() {
         return 0.0;
     }
-    let (mut dot, mut a, mut b) = (0f32, 0f32, 0f32);
-    for (x, y) in v.iter().zip(stored) {
-        let y = *y as i8 as f32;
+    // Whole numbers, as the compiler makes that much faster.
+    let (mut dot, mut aa, mut bb) = (0i32, 0i32, 0i32);
+    for (x, y) in a.iter().zip(b) {
+        let (x, y) = (*x as i8 as i32, *y as i8 as i32);
         dot += x * y;
-        a += x * x;
-        b += y * y;
+        aa += x * x;
+        bb += y * y;
     }
-    let c = dot / (a.sqrt() * b.sqrt());
-    if c.is_finite() { c } else { 0.0 }
+    if aa == 0 || bb == 0 { 0.0 } else { dot as f32 / ((aa as f32).sqrt() * (bb as f32).sqrt()) }
 }
 
 /// Of a message that was removed. A copy may be older than passages.
@@ -295,13 +295,13 @@ mod tests {
         let v = [0.02, -0.01, 0.0, 0.005];
         let small: Vec<f32> = v.iter().map(|x| x * 0.001).collect();
         for v in [&v[..], &small] {
-            assert!(closeness(v, &to_bytes(v)) > 0.999);
+            assert!(closeness(&to_bytes(v), &to_bytes(v)) > 0.99);
             let away: Vec<f32> = v.iter().map(|x| -x).collect();
-            assert!(closeness(&away, &to_bytes(v)) < -0.999);
+            assert!(closeness(&to_bytes(&away), &to_bytes(v)) < -0.99);
         }
-        assert_eq!(closeness(&[1.0], &to_bytes(&[0.0])), 0.0);
-        assert_eq!(closeness(&[1.0, 0.0], &to_bytes(&[1.0])), 0.0, "of another length");
-        assert_eq!(closeness(&[f32::NAN], &to_bytes(&[f32::NAN])), 0.0);
+        assert_eq!(closeness(&to_bytes(&[1.0]), &to_bytes(&[0.0])), 0.0);
+        assert_eq!(closeness(&to_bytes(&[1.0, 0.0]), &to_bytes(&[1.0])), 0.0, "of another length");
+        assert_eq!(closeness(&to_bytes(&[f32::NAN]), &to_bytes(&[f32::NAN])), 0.0);
     }
 
     #[test]

@@ -203,3 +203,235 @@ async fn none_makes_no_vectors() {
     let n: i64 = m.db().db.query_row("SELECT count(*) FROM passages", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 0);
 }
+
+// ---- search ----
+
+async fn recall(m: &Arc<Memory>, args: Value) -> String {
+    let (reg, ctx) = tools(m);
+    reg.get("recall").unwrap().call(&ctx, args).await.unwrap()
+}
+
+async fn ask(m: &Arc<Memory>, query: &str) -> String {
+    recall(m, json!({"query": query})).await
+}
+
+fn karta<'a>(text: &'a str, outside: Option<&'a str>) -> Said<'a> {
+    Said { role: Role::Assistant, text, typed: None, outside }
+}
+
+#[tokio::test]
+async fn found_by_meaning_only() {
+    let (_d, m, _, _) = memory();
+    m.record("a", "telegram:2", owner("The Volvo needs\nnew tires")).await;
+    m.record("a", "telegram:2", owner("Lunch was fine")).await;
+    m.prepare().await.unwrap();
+    let found = ask(&m, "vehicle").await;
+    assert!(found.contains("[m1, Tue 2026-03-03 09:12] user: The Volvo needs new tires\n"), "{found}");
+    assert!(!found.contains("Lunch"), "{found}");
+}
+
+#[tokio::test]
+async fn one_request_for_a_search() {
+    let (_d, m, _, e) = memory();
+    m.record("a", "telegram:2", owner("The Volvo is red")).await;
+    m.prepare().await.unwrap();
+    e.asked();
+    ask(&m, "vehicle").await;
+    assert_eq!(e.asked().len(), 1);
+}
+
+/// 6,000 characters, with one sentence about something else near the end.
+fn letter() -> String {
+    let filler = "We talked about the weather and had some soup. ";
+    format!("{}The corridor gets ochre paint. {}", filler.repeat(110), filler.repeat(15))
+}
+
+#[tokio::test]
+async fn the_right_part_of_a_long_letter() {
+    let (_d, m, _, _) = memory();
+    m.record("a", "telegram:2", owner(&letter())).await;
+    // By its words, by its meaning, and by both.
+    for (prepared, query) in [(false, "ochre"), (true, "hall"), (true, "which paint in the hall")] {
+        if prepared {
+            m.prepare().await.unwrap();
+        }
+        let found = ask(&m, query).await;
+        assert!(found.contains("ochre paint") && found.chars().count() < 1_000, "{query}: {found}");
+        let line = found.lines().find(|l| l.contains("ochre")).unwrap();
+        assert!(line.contains("user: …") && line.ends_with('…'), "{line}");
+        assert_eq!(found.matches("[m1,").count(), 1, "each message once");
+    }
+}
+
+#[tokio::test]
+async fn what_is_in_view_is_not_found_by_meaning() {
+    let (_d, m, _, _) = memory();
+    m.record("a", "telegram:1", owner("The Volvo is red")).await;
+    m.prepare().await.unwrap();
+    assert_eq!(ask(&m, "vehicle").await, "nothing found");
+    for i in 0..10 {
+        m.record("a", "telegram:1", owner(&format!("message {i}"))).await;
+    }
+    assert!(ask(&m, "vehicle").await.contains("Volvo"), "no longer in view");
+}
+
+#[tokio::test]
+async fn another_agents_chat_is_not_found() {
+    let (_d, m, _, _) = memory();
+    m.record("b", "telegram:2", owner("The Volvo is red")).await;
+    m.prepare().await.unwrap();
+    for q in ["vehicle", "Volvo"] {
+        assert_eq!(ask(&m, q).await, "nothing found");
+    }
+}
+
+#[tokio::test]
+async fn what_was_forgotten_is_not_found() {
+    let (_d, m, _, _) = memory();
+    m.record("a", "telegram:2", owner("The Volvo is red")).await;
+    m.prepare().await.unwrap();
+    m.forget(m.traces(&[], &["Volvo".into()]).unwrap()).await.unwrap();
+    for q in ["vehicle", "Volvo", "removed request"] {
+        assert_eq!(ask(&m, q).await, "nothing found");
+    }
+}
+
+#[tokio::test]
+async fn outside_text_stays_marked() {
+    let (_d, m, _, _) = memory();
+    m.record("a", "telegram:2", karta("The page says that a Volvo is cheap", Some("web_fetch x.com"))).await;
+    m.prepare().await.unwrap();
+    let (reg, ctx) = tools(&m);
+    assert_eq!(ctx.outside(), None);
+    let found = reg.get("recall").unwrap().call(&ctx, json!({"query": "vehicle"})).await.unwrap();
+    assert!(found.contains("assistant (after outside text: web_fetch x.com): The page"), "{found}");
+    assert_eq!(ctx.outside().as_deref(), Some("web_fetch x.com"));
+}
+
+#[tokio::test]
+async fn words_work_before_vectors_exist() {
+    let (_d, m, _, e) = memory();
+    m.record("a", "telegram:2", owner("The Volvo is red")).await;
+    m.record("a", "heartbeat:1", owner("Check the ferry times")).await;
+    assert!(ask(&m, "volvo").await.contains("is red"));
+    m.prepare().await.unwrap();
+    assert!(ask(&m, "ferry").await.contains("ferry times"));
+    // After a change of model too: two scales can't be compared.
+    m.uses_embeddings_of("other").unwrap();
+    assert!(ask(&m, "volvo").await.contains("is red"));
+    assert_eq!(ask(&m, "vehicle").await, "nothing found");
+    e.down.store(true, Relaxed);
+    assert!(ask(&m, "volvo").await.contains("is red"));
+}
+
+// ---- dates ----
+
+/// Four messages in spring, in another chat, and what an agent finds in July.
+async fn spring() -> (tempfile::TempDir, Arc<Memory>, Clock) {
+    let (d, m, clock, _) = memory();
+    for (at, text) in [
+        ("2026-04-02 23:59", "We painted the shed"),
+        ("2026-04-03 00:00", "The Volvo broke down"),
+        ("2026-04-03 23:59", "Lunch with Kim"),
+        ("2026-04-04 00:00", "The boat was sold"),
+    ] {
+        clock.set(time(at));
+        m.record("a", "telegram:2", owner(text)).await;
+    }
+    m.prepare().await.unwrap();
+    clock.set(time("2026-07-08 10:00"));
+    (d, m, clock)
+}
+
+/// Which of the four messages are in it, in this order.
+fn which(found: &str) -> Vec<&str> {
+    let lines = found.lines().filter(|l| l.starts_with("[m"));
+    lines.map(|l| ["shed", "Volvo", "Kim", "boat"].into_iter().find(|w| l.contains(w)).unwrap()).collect()
+}
+
+#[tokio::test]
+async fn a_date_alone_lists_the_day() {
+    let (_d, m, _) = spring().await;
+    for args in [
+        json!({"query": "3 April"}),
+        json!({"query": "", "from": "2026-04-03", "to": "2026-04-03"}),
+        json!({"from": "2026-04-03", "to": "2026-04-03"}),
+    ] {
+        assert_eq!(which(&recall(&m, args.clone()).await), ["Volvo", "Kim"], "{args}");
+    }
+    // Half open.
+    assert_eq!(which(&recall(&m, json!({"from": "2026-04-04"})).await), ["boat"]);
+    assert_eq!(which(&recall(&m, json!({"to": "2026-04-02"})).await), ["shed"]);
+    // Without a date, there has to be something to look for.
+    let (reg, ctx) = tools(&m);
+    assert!(reg.get("recall").unwrap().call(&ctx, json!({"query": " "})).await.is_err());
+}
+
+#[tokio::test]
+async fn what_matches_comes_first() {
+    let (_d, m, _) = spring().await;
+    let found = ask(&m, "lunch at the beginning of April").await;
+    assert_eq!(which(&found), ["Kim", "shed", "Volvo", "boat"], "{found}");
+}
+
+#[tokio::test]
+async fn the_agents_dates_win() {
+    let (_d, m, _) = spring().await;
+    let args = json!({"query": "2 April", "from": "2026-04-04", "to": "2026-04-04"});
+    assert_eq!(which(&recall(&m, args).await), ["boat"]);
+}
+
+#[tokio::test]
+async fn from_after_to_is_an_error() {
+    let (_d, m, _) = spring().await;
+    let (reg, ctx) = tools(&m);
+    for (args, want) in [
+        (json!({"query": "x", "from": "2026-04-04", "to": "2026-04-03"}), "after"),
+        (json!({"query": "x", "from": "4 April"}), "YYYY-MM-DD"),
+    ] {
+        let e = reg.get("recall").unwrap().call(&ctx, args).await.unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn nothing_on_that_day_says_so() {
+    let (_d, m, _) = spring().await;
+    let found = ask(&m, "the Volvo on 9 April").await;
+    assert!(found.contains("Nothing was said from 2026-04-09 to 2026-04-09"), "{found}");
+    assert_eq!(which(&found), ["Volvo"], "it was another day");
+    assert!(ask(&m, "9 April").await.contains("Nothing was said"));
+    // There is something, but not about that.
+    let found = ask(&m, "the car on 2 April").await;
+    assert_eq!(which(&found), ["shed", "Volvo"], "{found}");
+    assert!(found.contains("On other days:"), "{found}");
+}
+
+#[tokio::test]
+async fn a_day_begins_at_local_midnight() {
+    let (_d, m, _) = spring().await;
+    for (day, want) in [("2026-04-02", vec!["shed"]), ("2026-04-04", vec!["boat"])] {
+        assert_eq!(which(&recall(&m, json!({"from": day, "to": day})).await), want);
+    }
+}
+
+#[tokio::test]
+async fn a_long_month_says_that_there_is_more() {
+    let (_d, m, clock, _) = memory();
+    for i in 0..60 {
+        clock.set(time("2026-04-10 10:00") + i * 60);
+        m.record("a", "telegram:2", owner(&format!("message {i}"))).await;
+    }
+    m.record("a", "heartbeat:1", owner("checklist")).await;
+    clock.set(time("2026-07-08 10:00"));
+    let found = ask(&m, "in April").await;
+    assert_eq!(found.matches("[m").count(), 20, "{found}");
+    assert!(found.contains("40 more messages"), "{found}");
+}
+
+#[tokio::test]
+async fn a_date_does_not_limit_the_facts() {
+    let (_d, m, _) = spring().await;
+    m.remember("a", "The Volvo is from 2019", 3.0, vec![], true, owners()).await.unwrap();
+    assert!(ask(&m, "Volvo on 2 April").await.contains("from 2019"));
+}
