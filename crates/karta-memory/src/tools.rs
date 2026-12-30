@@ -199,6 +199,19 @@ impl Tool for Remember {
 const SHOWN: usize = 8;
 const SHOWN_OF_DAYS: usize = 20;
 
+/// "m123", as `recall` shows it. `None` if there is nothing.
+fn message_id(v: &Value) -> anyhow::Result<Option<i64>> {
+    let s = match v {
+        Value::Number(n) => n.to_string(),
+        _ => v.as_str().unwrap_or_default().trim().to_string(),
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    let id = s.trim_matches(['[', ']']).trim_start_matches('m').parse();
+    Ok(Some(id.with_context(|| format!("`around` must be a message like m123, not `{s}`"))?))
+}
+
 /// The days a search is about.
 struct Asked {
     first: String,
@@ -278,7 +291,9 @@ impl Tool for Recall {
             parameters: json!({"type": "object", "properties": {
                 "query": {"type": "string", "description": "What to look for. May be left out with a date"},
                 "from": {"type": "string", "description": "Only messages since this day, as YYYY-MM-DD"},
-                "to": {"type": "string", "description": "Only messages up to and including this day, as YYYY-MM-DD"}
+                "to": {"type": "string", "description": "Only messages up to and including this day, as YYYY-MM-DD"},
+                "around": {"type": "string", "description": "Instead of searching: the number of a message, like m123, to read it \
+                           with those before and after it. A long one starts at the part that fits `query`"}
             }}),
         }
     }
@@ -288,6 +303,13 @@ impl Tool for Recall {
     }
 
     async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
+        if let Some(id) = message_id(&args["around"])? {
+            let q = args["query"].as_str().unwrap_or_default().trim();
+            let vector = if q.is_empty() { None } else { self.0.embed_query(q).await };
+            let all = self.0.db().around(&ctx.agent, id, q, vector.as_deref())?;
+            let lines = all.with_context(|| format!("no message m{id}"))?;
+            return lines.iter().map(|h| self.0.quote(ctx, h)).collect();
+        }
         let days = self.0.days(&args)?;
         let q = match &days {
             Some(_) => args["query"].as_str().unwrap_or_default().trim(),

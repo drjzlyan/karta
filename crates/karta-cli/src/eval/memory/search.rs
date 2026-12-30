@@ -91,6 +91,8 @@ pub struct Found {
     pub group: Group,
     /// Shown to the agent without searching.
     pub at_once: bool,
+    /// How many facts were shown like that, without the rules.
+    pub shown: usize,
     pub found: Check,
 }
 
@@ -149,7 +151,11 @@ async fn look(q: &Question, setup: &Setup, model: Arc<dyn Provider>) -> anyhow::
     let (first, last) = (turns.first().context("no question")?, turns.last().context("no question")?);
     let query = json!({"query": q.query});
 
-    let (at_once, found) = if q.task.group == Group::Forgotten {
+    let facts = |context: &str| {
+        let (_, facts) = context.split_once("Things you ").unwrap_or_default();
+        facts.lines().filter(|l| l.starts_with("- ")).count()
+    };
+    let (at_once, shown, found) = if q.task.group == Group::Forgotten {
         let word = q.finds[0];
         ask(first).await;
         let before = tool("recall", query.clone()).await?;
@@ -161,14 +167,14 @@ async fn look(q: &Question, setup: &Setup, model: Arc<dyn Provider>) -> anyhow::
         let gone = need(has(&before, word), "never found, so nothing was forgotten")
             .and_then(|()| need(!has(&shown, word), "still found"))
             .and_then(|()| need(!in_files(&w.rt.paths.state_dir(), word), "still in the files"));
-        (false, gone)
+        (false, 0, gone)
     } else {
         let context = ask(last).await;
         let recall = tool("recall", query).await?;
-        (line(&context, q.finds), judge(q, &context, &recall))
+        (line(&context, q.finds), facts(&context), judge(q, &context, &recall))
     };
     ensure!(memory.missed_embeddings() == 0, "the model for searching memory stopped answering");
-    Ok(Found { name: q.task.name, group: q.task.group, at_once, found })
+    Ok(Found { name: q.task.name, group: q.task.group, at_once, shown, found })
 }
 
 /// All questions that searching can answer, in their order.
@@ -216,8 +222,9 @@ pub async fn show(setup: &Setup, tasks: &[&'static Task]) -> anyhow::Result<bool
     let passed = found.iter().filter(|f| f.found.is_ok()).count();
     let at_once = found.iter().filter(|f| f.at_once).count();
     println!(
-        "\n{passed} of {} found, {at_once} of them or their old versions without searching.",
-        found.len()
+        "\n{passed} of {} found, {at_once} of them or their old versions without searching, among {} facts.",
+        found.len(),
+        found.iter().map(|f| f.shown).sum::<usize>()
     );
     Ok(true)
 }
@@ -272,7 +279,7 @@ mod tests {
         assert!(!dir.path().join("memory.db-wal").exists(), "all of it is in the one file");
         assert_eq!(found.len(), 24);
         for f in &found {
-            println!("{:<20} {:<40} {:<8} {:?}", f.group.title(), f.name, f.at_once, f.found);
+            println!("{:<20} {:<40} {:<8} {} {:?}", f.group.title(), f.name, f.at_once, f.shown, f.found);
         }
         let failed: Vec<_> = found.iter().filter(|f| f.found.is_err()).map(|f| f.name).collect();
         assert_eq!(failed, GAPS);

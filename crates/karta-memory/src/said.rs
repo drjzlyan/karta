@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
-use rusqlite::named_params;
+use rusqlite::{OptionalExtension, named_params, params};
 
 use crate::passages::{closeness, cut, to_bytes};
 use crate::store::{EPISODE_COLS, Episode, IN_VIEW, LOADED, Store, episode, fts_query, search_words};
@@ -44,6 +44,12 @@ fn allowed() -> String {
 
 /// So many of each way of searching are compared.
 const CANDIDATES: usize = 60;
+
+/// Characters of a message and its neighbours, how many of those on each side,
+/// and how much of each.
+const ROOM: usize = 8_000;
+const NEIGHBOURS: usize = 4;
+const NEIGHBOUR: usize = 300;
 
 impl Store {
     /// The rows of `sql`, which has [`allowed`] in it.
@@ -165,6 +171,64 @@ impl Store {
             Ok(Heard { passage: best_part(&e.text, &[], None), episode: e })
         };
         Ok((ids.iter().take(limit).map(heard).collect::<anyhow::Result<_>>()?, more))
+    }
+
+    /// A message of this agent with those before and after it in the same chat,
+    /// in their order. Together they have about
+    /// [`ROOM`] characters. A long one starts where it fits `query` best.
+    pub fn around(
+        &self,
+        agent: &str,
+        id: i64,
+        query: &str,
+        vector: Option<&[f32]>,
+    ) -> anyhow::Result<Option<Vec<Heard>>> {
+        let sql = format!("SELECT {EPISODE_COLS} FROM episodes e WHERE e.id = ? AND e.agent = ?");
+        let mut st = self.db.prepare_cached(&sql)?;
+        let Some(it) = st.query_row(params![id, agent], episode).optional()? else { return Ok(None) };
+        let near = match vector {
+            Some(v) => self.closest_part(id, v)?,
+            None => None,
+        };
+        let start = match query.is_empty() {
+            true => 0,
+            false => best_part(&it.text, &search_words(query), near).start,
+        };
+        let mut left = ROOM;
+        let mut take = |e: Episode, start: usize, most: usize| {
+            let end =
+                e.text[start..].char_indices().nth(most.min(left)).map_or(e.text.len(), |(at, _)| start + at);
+            left = left.saturating_sub(e.text[start..end].chars().count());
+            Heard { passage: start..end, episode: e }
+        };
+        let it_has = |h: &Heard| h.episode.text[h.passage.clone()].chars().count();
+        let side = |sql: &str| -> anyhow::Result<Vec<Episode>> {
+            let sql = format!(
+                "SELECT {EPISODE_COLS} FROM episodes e WHERE e.agent = ? AND e.conversation = ? AND {sql} LIMIT {NEIGHBOURS}"
+            );
+            let mut st = self.db.prepare_cached(&sql)?;
+            let rows = st.query_map(params![agent, it.conversation, id], episode)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        };
+        let (before, after) = (side("e.id < ? ORDER BY e.id DESC")?, side("e.id > ? ORDER BY e.id")?);
+        let mut all = vec![take(it, start, ROOM - 2 * NEIGHBOURS * NEIGHBOUR)];
+        let rest = ROOM.saturating_sub(it_has(&all[0]));
+        let each = rest / (before.len() + after.len()).max(1);
+        all.extend(before.into_iter().chain(after).map(|e| take(e, 0, each)));
+        all.sort_by_key(|h| h.episode.id);
+        Ok(Some(all))
+    }
+
+    fn closest_part(&self, episode: i64, vector: &[f32]) -> anyhow::Result<Option<Range<usize>>> {
+        let vector = to_bytes(vector);
+        let sql = "SELECT start, stop, embedding FROM passages WHERE episode = ? AND model = ?";
+        let mut st = self.db.prepare_cached(sql)?;
+        let rows = st.query_map(params![episode, self.embeddings_are_of()?], |r| {
+            let c = closeness(&vector, r.get_ref(2)?.as_blob()?);
+            Ok((c, r.get::<_, i64>(0)? as usize..r.get::<_, i64>(1)? as usize))
+        })?;
+        let parts = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(parts.into_iter().max_by(|(a, _), (b, _)| a.total_cmp(b)).map(|(_, p)| p))
     }
 
     fn message(&self, id: i64) -> anyhow::Result<Episode> {

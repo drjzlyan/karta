@@ -435,3 +435,99 @@ async fn a_date_does_not_limit_the_facts() {
     m.remember("a", "The Volvo is from 2019", 3.0, vec![], true, owners()).await.unwrap();
     assert!(ask(&m, "Volvo on 2 April").await.contains("from 2019"));
 }
+
+// ---- what was said around it ----
+
+/// Twelve numbered messages in one chat, with others in between. `m{2n + 1}` is
+/// the one with number n.
+async fn talk() -> (tempfile::TempDir, Arc<Memory>) {
+    let (d, m, _, _) = memory();
+    for n in 0..12 {
+        m.record("a", "telegram:2", owner(&format!("number {n}."))).await;
+        m.record("a", "telegram:3", owner("another chat")).await;
+    }
+    (d, m)
+}
+
+#[tokio::test]
+async fn around_shows_the_neighbours() {
+    let (_d, m) = talk().await;
+    for id in [json!("m13"), json!("[m13]"), json!("13"), json!(13)] {
+        let found = recall(&m, json!({"around": id})).await;
+        let lines: Vec<&str> = found.lines().filter(|l| l.starts_with("[m")).collect();
+        assert_eq!(lines.len(), 9, "{found}");
+        for (l, n) in lines.iter().zip(2..) {
+            assert_eq!(*l, format!("[m{}, Tue 2026-03-03 09:12] user: number {n}.", 2 * n + 1));
+        }
+    }
+    // At the start of a chat there are fewer.
+    assert_eq!(recall(&m, json!({"around": "m1"})).await.matches("[m").count(), 5);
+}
+
+#[tokio::test]
+async fn neighbours_of_a_short_message_have_more_room() {
+    let (_d, m) = talk().await;
+    m.record("a", "telegram:2", owner(&format!("{}the end", "word ".repeat(150)))).await;
+    assert!(recall(&m, json!({"around": "m23"})).await.contains("the end"));
+}
+
+#[tokio::test]
+async fn around_stays_in_the_chat() {
+    let (_d, m) = talk().await;
+    assert!(!recall(&m, json!({"around": "m13"})).await.contains("another chat"));
+}
+
+#[tokio::test]
+async fn not_of_another_agent() {
+    let (_d, m) = talk().await;
+    m.record("b", "telegram:2", owner("a secret of b")).await;
+    let (reg, ctx) = tools(&m);
+    let open = async |id: &str| {
+        let e = reg.get("recall").unwrap().call(&ctx, json!({"around": id})).await.unwrap_err();
+        e.to_string().replace(id, "it")
+    };
+    let missing = open("m999").await;
+    assert_eq!(open("m25").await, missing, "a guess tells nothing");
+    assert!(missing.contains("no message it"), "{missing}");
+    assert!(!recall(&m, json!({"around": "m23"})).await.contains("secret"));
+}
+
+#[tokio::test]
+async fn an_outside_neighbour_counts_as_read() {
+    let (_d, m) = talk().await;
+    m.record("a", "telegram:2", karta("The page says 80 degrees", Some("web_fetch x.com"))).await;
+    let (reg, ctx) = tools(&m);
+    let open = async |id: &str| reg.get("recall").unwrap().call(&ctx, json!({"around": id})).await.unwrap();
+    open("m13").await;
+    assert_eq!(ctx.outside(), None, "too far away");
+    let found = open("m23").await;
+    assert!(found.contains("(after outside text: web_fetch x.com): The page"), "{found}");
+    assert_eq!(ctx.outside().as_deref(), Some("web_fetch x.com"));
+}
+
+#[tokio::test]
+async fn a_removed_neighbour_stays_removed() {
+    let (_d, m) = talk().await;
+    m.forget(m.traces(&[], &["number 5".into()]).unwrap()).await.unwrap();
+    let found = recall(&m, json!({"around": "m13"})).await;
+    assert!(!found.contains("number 5") && found.contains(REMOVED), "{found}");
+}
+
+#[tokio::test]
+async fn the_end_of_a_50000_character_letter() {
+    let (_d, m) = talk().await;
+    let long = "We talked about the weather and had some soup. ";
+    let text = format!("Dear Kim. {}The corridor gets ochre paint. Bye.", long.repeat(1_100));
+    m.record("a", "telegram:2", owner(&text)).await;
+    m.record("a", "telegram:2", owner(&long.repeat(1_100))).await;
+    m.prepare().await.unwrap();
+    let start = recall(&m, json!({"around": "m25"})).await;
+    assert!(start.contains("Dear Kim") && !start.contains("ochre") && start.contains('…'));
+    assert!(start.contains("number 11.") && start.contains("[m26,"), "the neighbours have room");
+    assert!((5_000..9_000).contains(&start.chars().count()), "{}", start.chars().count());
+    // By a word, and by the meaning.
+    for query in ["ochre", "hall"] {
+        let end = recall(&m, json!({"around": "m25", "query": query})).await;
+        assert!(end.contains("ochre paint. Bye.\n"), "{query}");
+    }
+}
