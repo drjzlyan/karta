@@ -97,10 +97,9 @@ async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Ori
     }
 
     // 3. Preview.
-    let dir = ob.cfg.workspace_dir().join("projects").join("karta-hello");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(
-        dir.join("index.html"),
+    let dir = crate::put_page(
+        &ob.cfg.workspace_dir(),
+        "karta-hello",
         "<!doctype html><meta name=viewport content='width=device-width'><body style='font:24px system-ui;display:grid;place-items:center;height:90vh'><div>👋 Karta previews work.</div></body>",
     )?;
     let id = gw

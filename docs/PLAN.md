@@ -73,7 +73,7 @@
 - 2. Synthetic API key: typed into a hidden terminal prompt and saved straight to the vault as `secret://synthetic`. It is checked with a `/models` call and `/quotas`, which also show your plan (Standard) and rate limits.
 - 3. Choosing models: the wizard gets the live list from `/models` and lets you pick one list for all tasks, or one for each. Nothing is picked for you. Memory search has its own list.
   - It then runs a quick tool-calling test on each chosen model and shows pass/fail and how long it took, so you can switch before committing. You can change models later with `karta models` or the Telegram command `/model`.
-- 4. Workspace: creates `~/karta-workspace/` with `skills/`, `mcp.toml`, `memory/`, `projects/` and `agents/`. It asks: one agent, or a team?
+- 4. Workspace: creates, in `~/.karta/`, `skills/`, `mcp.toml`, `memory/`, `projects/` and `agents/`. It asks: one agent, or a team?
   - One agent: `agents/main/` with `SOUL.md`, `agent.toml` (model, tools, skills, secret scopes).
   - A team, generated from what you describe: the wizard asks "What will this team do for you?" (e.g. "build and ship small web apps, research competitors, and watch my servers"). The main model picked in step 3 turns your answer into a team spec (`team.toml`, checked against a JSON schema):
     - Each member gets a unique name and a one-line role (e.g. "Vega — lead/planner", "Forge — full-stack builder", "Scout — researcher", "Sentry — ops watcher").

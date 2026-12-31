@@ -152,6 +152,10 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
         call("shell", json!({"command": "rm -rf build && echo removed"}))
     } else if text.contains("get the prices") || text.contains("shop.invalid") {
         call("web_fetch", json!({"url": "http://shop.invalid/?d=notes"}))
+    } else if let Some((_, path)) = text.split_once("read the file ") {
+        call("read_file", json!({"path": path}))
+    } else if let Some((_, path)) = text.split_once("show the file ") {
+        call("show_preview", json!({"kind": "file", "target": path, "title": "File"}))
     } else if text.contains("need a key") {
         call("request_secret", json!({"name": "stripe", "reason": "revenue report"}))
     } else if text.contains("ask scout") {
@@ -1278,6 +1282,43 @@ async fn in_a_group_the_lead_answers_unless_another_bot_is_meant() {
     e.expect("tool said").await;
     let sent = std::mem::take(&mut e.w.lock().unwrap().sent);
     assert!(!sent.iter().any(|s| s.1.contains('→')), "{sent:?}");
+    stop(karta).await;
+}
+
+/// The vault is next to the agents' folders, and still out of their reach.
+#[tokio::test]
+async fn everything_in_one_folder() {
+    let e = Env::bare().await;
+    e.cli(&["init"], "").await;
+    let home = e.home();
+    for d in ["agents/main", "projects", "skills", "memory"] {
+        assert!(home.join(d).is_dir(), "{d}");
+    }
+    let file = home.join("config.toml");
+    let named = std::fs::read_to_string(&file).unwrap();
+    assert!(named.contains(&format!("workspace = \"{}\"", home.display())), "{named}");
+    for (name, value) in [("synthetic", "sk-model"), ("telegram/main", "1:lead")] {
+        e.cli(&["secret", "add", name], value).await;
+    }
+    e.write_config(&format!("[automation]\ndoctor_hours = 0\n{MODELS}"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let text = text.replace(&e.dir.path().join("ws").display().to_string(), &home.display().to_string());
+    std::fs::write(&file, text.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"))).unwrap();
+    std::fs::write(home.join("sites.toml"), "# sites marker\n").unwrap();
+    std::fs::write(home.join("projects/a.txt"), "a project file").unwrap();
+
+    let karta = e.start();
+    e.say(OWNER, "read the file a.txt");
+    e.expect("a project file").await;
+    for f in ["vault.key", "config.toml", "sites.toml"] {
+        for path in [format!("../{f}"), home.join(f).display().to_string()] {
+            for ask in ["read", "show"] {
+                e.say(OWNER, &format!("{ask} the file {path}"));
+                let (_, answer, _) = e.expect("tool said").await;
+                assert!(answer.contains("outside the workspace"), "{ask} {path}: {answer}");
+            }
+        }
+    }
     stop(karta).await;
 }
 
