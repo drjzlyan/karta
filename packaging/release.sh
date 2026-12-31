@@ -25,6 +25,8 @@ else die "can't work out what follows $old; name the version"; fi
 tag=v$new
 
 if [[ $new != *-* ]]; then
+  ! git show origin/main:README.md | grep -q "only test releases" ||
+    die "the README still says that there are only test releases; change its install section first"
   read -r -p "Full release $tag, which also updates Homebrew. Type the version to go on: " typed
   [ "${typed#v}" = "$new" ] || die "stopped"
 fi

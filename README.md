@@ -7,7 +7,7 @@ An always-on personal agent, or a team of them, that you talk to on Telegram. It
 On the Ubuntu machine, as your normal user (not root). Either of these:
 
 ```sh
-# Script: downloads this test release and checks its checksum
+# Script: downloads this release and checks its checksum
 curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.9 sh
 
 # From source (Rust 1.89 or newer, build-essential)
@@ -29,7 +29,7 @@ sudo install -m 755 ~/.local/bin/karta /usr/local/bin/karta
 sudo systemctl restart karta
 ```
 
-Your agents, keys and memory stay as they are.
+If you installed from source, the program is `~/.cargo/bin/karta` instead. Your agents, keys and memory stay as they are.
 
 `onboard` asks for everything: AI provider and its key, models, a few words about you, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
 

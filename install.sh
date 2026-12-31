@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs karta. The command is in the README: https://github.com/drjzlyan/karta#install
-# KARTA_VERSION=v0.1.0-rc.9 picks a version (without it, the newest full release),
+# KARTA_VERSION=v<version> picks a version (without it, the newest full release),
 # KARTA_BIN=/some/dir a folder.
 set -eu
 
@@ -26,7 +26,7 @@ main() {
   echo "Downloading $file"
   if ! curl -fsSL "$base/$file" -o "$dir/$file"; then
     [ "$base" != "$repo/latest/download" ] ||
-      fail "found no full release; copy the command from https://github.com/drjzlyan/karta#install"
+      fail "could not download the newest full release (there may be none yet); copy the command from https://github.com/drjzlyan/karta#install"
     fail "download failed: $base/$file"
   fi
   curl -fsSL "$base/$file.sha256" -o "$dir/$file.sha256" || fail "no checksum for $file"
