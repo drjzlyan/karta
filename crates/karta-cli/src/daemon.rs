@@ -80,9 +80,8 @@ impl Daemon {
             if self.owners.all().await.is_empty() {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             } else if self.notify_owners(Notice { text, ..Default::default() }).await {
-                let mut f = FirstDays::load(&self.rt.paths).unwrap_or_default();
-                f.welcomed = Some(chrono::Utc::now());
-                if let Err(e) = f.save(&self.rt.paths) {
+                let note = |f: &mut FirstDays| f.welcomed = Some(chrono::Utc::now());
+                if let Err(e) = FirstDays::change(&self.rt.paths, note) {
                     return error!("could not note that the owner was welcomed: {e:#}");
                 }
             } else {
@@ -105,11 +104,8 @@ impl Daemon {
                     // Someone is editing config.toml.
                     Err(_) => false,
                 };
-                // Again, as the button may have been pressed in the meantime.
-                let now = FirstDays::load(&self.rt.paths).filter(|_| arrived);
-                if let Some(f) = now
-                    && let Err(e) = (FirstDays { reminded, ..f }).save(&self.rt.paths)
-                {
+                let note = |f: &mut FirstDays| (f.reminded, f.last) = (reminded, Some(chrono::Utc::now()));
+                if arrived && let Err(e) = FirstDays::change(&self.rt.paths, note) {
                     // Better none than the same one every ten minutes.
                     return error!("could not note that the owner was reminded: {e:#}");
                 }

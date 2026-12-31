@@ -8,11 +8,11 @@ use chrono::{DateTime, Utc};
 use karta_core::config::KartaPaths;
 use karta_core::notify::{Button, Notice};
 
+use crate::Onboard;
 use crate::guide::Item;
 use crate::status::{self, NotWanted};
 use crate::steps::system;
 use crate::steps::telegram::capitalize;
-use crate::{Onboard, Step};
 
 /// Days after the welcome.
 const REMINDERS: [i64; 3] = [1, 7, 30];
@@ -27,6 +27,9 @@ pub struct FirstDays {
     /// How many of the reminders are behind us.
     #[serde(default)]
     pub reminded: u8,
+    /// When the last one arrived.
+    #[serde(default)]
+    pub last: Option<DateTime<Utc>>,
     /// The owner wants no more of them.
     #[serde(default)]
     pub stop: bool,
@@ -50,7 +53,20 @@ impl FirstDays {
     pub fn due(&self, now: DateTime<Utc>) -> Option<u8> {
         let days = (now - self.welcomed?).num_days();
         let passed = REMINDERS.iter().filter(|d| days >= **d).count() as u8;
-        (!self.stop && passed > self.reminded).then_some(passed)
+        // A machine that was off may be late with one, and the next is close.
+        let soon = self.last.is_some_and(|l| (now - l).num_hours() < 24);
+        (!self.stop && !soon && passed > self.reminded).then_some(passed)
+    }
+
+    /// Change what is there. Without the file nothing is written: a new one
+    /// would bring the welcome back.
+    pub fn change(paths: &KartaPaths, f: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
+        // The button may be pressed while a reminder is being noted.
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut now) = Self::load(paths) else { return Ok(()) };
+        f(&mut now);
+        now.save(paths)
     }
 
     /// Set up, but not greeted yet.
@@ -64,9 +80,7 @@ pub fn stop_pressed(paths: &KartaPaths, data: &str) -> anyhow::Result<bool> {
     if data != STOP {
         return Ok(false);
     }
-    let mut f = FirstDays::load(paths).unwrap_or_default();
-    f.stop = true;
-    f.save(paths)?;
+    FirstDays::change(paths, |f| f.stop = true)?;
     Ok(true)
 }
 
@@ -74,22 +88,28 @@ pub fn stop_pressed(paths: &KartaPaths, data: &str) -> anyhow::Result<bool> {
 pub async fn reminder(ob: &Onboard) -> Option<Notice> {
     let no = NotWanted::load(&ob.paths);
     let mut open = Vec::new();
-    if cfg!(target_os = "linux") && !system::sandbox_works(ob) {
+    let looks = ob.clone();
+    // It starts programs, and waits for them.
+    let works = tokio::task::spawn_blocking(move || system::sandbox_works(&looks)).await.unwrap_or(true);
+    if cfg!(target_os = "linux") && !works {
         open.push("• The sandbox: until it works, I ask before every shell command".to_string());
     }
     // One that is only down at the moment is a matter for the checkup.
-    let phone = ob.cfg.gateway.tailnet_host().is_none() || !status::linked(ob);
-    let seal = status::state(ob, Step::Seal).await.is_open();
+    let phone = ob.cfg.gateway.tailnet_host().is_none();
+    let seal = Item::Seal.is_open(ob).await;
     for (item, open_now) in [(Item::Phone, phone), (Item::Seal, seal)] {
         if open_now && !no.has(item.name()) {
             open.push(format!("• {}: {}", item.title(), item.why()));
         }
     }
+    if !open.is_empty() {
+        open.push("\nThis needs a terminal on the machine where I run: karta onboard".into());
+    }
+    if !phone && !status::linked(ob) && !no.has(Item::Phone.name()) {
+        open.insert(0, "• Your phone isn't linked yet: send me /setup".into());
+    }
     (!open.is_empty()).then(|| Notice {
-        text: format!(
-            "🔧 Still open in my setup:\n\n{}\n\nThis needs a terminal on the machine where I run: karta onboard",
-            open.join("\n")
-        ),
+        text: format!("🔧 Still open in my setup:\n\n{}", open.join("\n")),
         buttons: vec![vec![Button::Callback { label: "Don't remind me".into(), data: STOP.into() }]],
         photo: None,
     })
@@ -124,7 +144,7 @@ mod tests {
     fn three_reminders_and_no_more() {
         let start = Utc::now();
         let due = |reminded: u8, hours: i64| {
-            let f = FirstDays { welcomed: Some(start), reminded, stop: false };
+            let f = FirstDays { welcomed: Some(start), reminded, ..Default::default() };
             f.due(start + chrono::Duration::hours(hours))
         };
         let day = 24;
@@ -135,7 +155,12 @@ mod tests {
         assert_eq!(due(0, -day), None);
         let later = start + chrono::Duration::days(90);
         assert_eq!(FirstDays::default().due(later), None, "not welcomed yet");
-        assert_eq!(FirstDays { welcomed: Some(start), reminded: 0, stop: true }.due(later), None);
+        let f = FirstDays { welcomed: Some(start), stop: true, ..Default::default() };
+        assert_eq!(f.due(later), None);
+        // Off for almost a week: the first is late, and the second waits.
+        let at = |h: i64| start + chrono::Duration::hours(h);
+        let f = FirstDays { welcomed: Some(start), reminded: 1, last: Some(at(167)), stop: false };
+        assert_eq!([f.due(at(169)), f.due(at(192))], [None, Some(2)]);
     }
 
     #[tokio::test]
@@ -147,7 +172,8 @@ mod tests {
         assert!(text.contains("Tailscale and your phone") && text.contains("karta onboard"), "{text}");
         assert!(!text.contains("About you") && !text.contains("Chrome") && !text.contains("http"), "{text}");
         ob.cfg.gateway.public_host = Some("box.ts.net".into());
-        assert!(reminder(&ob).await.unwrap().text.contains("your phone"), "nobody is linked yet");
+        let text = reminder(&ob).await.unwrap().text;
+        assert!(text.contains("send me /setup") && !text.contains("Tailscale"), "{text}");
         NotWanted::default().set(&ob.paths, "phone", true).unwrap();
         let text = reminder(&ob).await.map(|n| n.text).unwrap_or_default();
         assert!(!text.contains("phone"), "{text}");
@@ -157,7 +183,8 @@ mod tests {
     fn the_button_stops_them() {
         let dir = tempfile::tempdir().unwrap();
         let paths = KartaPaths::at(dir.path());
-        let f = FirstDays { welcomed: Some(Utc::now()), reminded: 1, stop: false };
+        let f = FirstDays { welcomed: Some(Utc::now()), reminded: 1, ..Default::default() };
+        assert!(stop_pressed(&paths, STOP).unwrap() && FirstDays::load(&paths).is_none());
         f.save(&paths).unwrap();
         assert!(!stop_pressed(&paths, "sc:1").unwrap() && !FirstDays::load(&paths).unwrap().stop);
         assert!(stop_pressed(&paths, STOP).unwrap());

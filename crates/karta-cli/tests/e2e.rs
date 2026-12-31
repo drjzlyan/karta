@@ -1177,6 +1177,9 @@ async fn reminders_come_and_stop() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     stop(karta).await;
+    std::fs::write(&file, json!({"welcomed": days_ago(31), "stop": true}).to_string()).unwrap();
+    stop(run("five").await).await;
+    assert!(quiet(), "told to stop");
 }
 
 #[tokio::test]
