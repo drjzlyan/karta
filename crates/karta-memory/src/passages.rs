@@ -321,7 +321,7 @@ mod tests {
         say(&mut s, "telegram:1", "The hall is green");
         say(&mut s, "telegram:1", "The gate is red");
         // As step 4 left it.
-        s.db.execute_batch("DROP TABLE passages; PRAGMA user_version = 2").unwrap();
+        s.db.execute_batch("DROP TABLE passages; DROP TABLE summaries; PRAGMA user_version = 2").unwrap();
         drop(s);
         let s = Store::open(Path::new(&path)).unwrap();
         assert_eq!(s.uncut(0, i64::MAX, 9).unwrap().len(), 2);

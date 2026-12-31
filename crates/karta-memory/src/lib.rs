@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use karta_core::Clock;
-use karta_core::hooks::{MemoryHook, Recalled, Said};
-use karta_core::llm::{Closeness, Embedder, Message, Provider, Role};
+use karta_core::hooks::{MemoryHook, Recalled, Restored, Said, Summary};
+use karta_core::llm::{Closeness, Embedder, Provider, Role};
 
 pub use built_in::BuiltIn;
 pub use changes::Changes;
@@ -94,7 +94,7 @@ pub struct Memory {
     forgotten: Mutex<Vec<(u64, Vec<String>)>>,
     /// [`Store::forgets`] when the last turn began in a chat (agent, conversation).
     turns: Mutex<HashMap<(String, String), u64>>,
-    /// The first message of a chat that the agent has word for word.
+    /// The last message of a chat that the agent has only in a summary.
     summarized: Mutex<HashMap<(String, String), i64>>,
     places: Mutex<Vec<PathBuf>>,
     user_file: PathBuf,
@@ -429,7 +429,7 @@ impl Memory {
     /// The first message of a chat that isn't only in a summary.
     fn first_in_view(&self, agent: &str, conversation: &str) -> i64 {
         let chat = (agent.to_string(), conversation.to_string());
-        guard(&self.summarized).get(&chat).copied().unwrap_or(0)
+        guard(&self.summarized).get(&chat).map_or(0, |upto| upto + 1)
     }
 
     /// Does `text`, from the turn that is running in this chat, have what was
@@ -570,23 +570,36 @@ impl MemoryHook for Memory {
         Recalled { text: out, outside: from }
     }
 
-    async fn record(&self, agent: &str, conversation: &str, mut said: Said<'_>) {
+    async fn record(&self, agent: &str, conversation: &str, mut said: Said<'_>) -> Option<i64> {
         if said.role == Role::User {
             let began = self.db().forgets().unwrap_or_default();
             guard(&self.turns).insert((agent.into(), conversation.into()), began);
         } else if self.just_forgotten(agent, conversation, said.text) != Some(false) {
             said.text = REMOVED;
         }
-        if let Err(e) = self.db().add_episode(agent, conversation, said) {
-            tracing::error!("could not save to memory: {e:#}");
-        }
+        let saved = self.db().add_episode(agent, conversation, said);
+        saved.inspect_err(|e| tracing::error!("could not save to memory: {e:#}")).ok()
     }
 
-    async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message> {
-        guard(&self.summarized).remove(&(agent.to_string(), conversation.to_string()));
+    async fn recent(&self, agent: &str, conversation: &str) -> Restored {
+        let chat = (agent.to_string(), conversation.to_string());
         let db = self.db();
+        let with_summary = || -> anyhow::Result<Option<Restored>> {
+            let Some(s) = db.summary(agent, conversation)? else { return Ok(None) };
+            let messages = db.after(agent, conversation, s.upto)?;
+            Ok(Some(Restored { summary: Some(s), messages }))
+        };
+        let restored = with_summary().unwrap_or_else(|e| {
+            tracing::error!("could not read the summary of a conversation: {e:#}");
+            None
+        });
+        if let Some(r) = restored {
+            guard(&self.summarized).insert(chat, r.summary.as_ref().map_or(0, |s| s.upto));
+            return r;
+        }
+        guard(&self.summarized).remove(&chat);
         let since = db.now() - store::LOADED;
-        db.recent(agent, conversation, 30, since).unwrap_or_default()
+        Restored { summary: None, messages: db.recent(agent, conversation, 30, since).unwrap_or_default() }
     }
 
     async fn outside(&self, agent: &str, conversation: &str) -> Option<String> {
@@ -596,9 +609,11 @@ impl MemoryHook for Memory {
         })
     }
 
-    async fn summarized(&self, agent: &str, conversation: &str) {
-        let last = self.db().last_episode(agent, conversation).unwrap_or(i64::MAX);
-        guard(&self.summarized).insert((agent.into(), conversation.into()), last);
+    async fn summarized(&self, agent: &str, conversation: &str, s: &Summary, forgets: u64) {
+        guard(&self.summarized).insert((agent.into(), conversation.into()), s.upto);
+        if let Err(e) = self.db().save_summary(agent, conversation, s, forgets) {
+            tracing::error!("could not save the summary of a conversation: {e:#}");
+        }
     }
 
     async fn forgets(&self) -> u64 {
@@ -619,10 +634,11 @@ impl MemoryHook for Memory {
 mod tests {
     mod finding;
     mod learning;
+    mod long_chats;
 
     use super::*;
     use karta_core::guard::{Action, AllowAll, Decision};
-    use karta_core::llm::{ChatRequest, ChatResponse, ToolCall, Usage};
+    use karta_core::llm::{ChatRequest, ChatResponse, Message, ToolCall, Usage};
     use karta_core::notify::StderrNotifier;
     use karta_core::{Guard, Origin, Risk, ToolCtx, ToolRegistry};
     use serde_json::{Value, json};
@@ -685,13 +701,14 @@ mod tests {
         m.record("b", chat, reply("a forgot 5093 for you")).await;
         m.record("c", chat, reply("hello to you")).await;
         m.record("a", chat, reply("Code 5093 is gone")).await;
-        let last = async |agent: &str| m.recent(agent, chat).await.pop().unwrap().content;
+        let last = async |agent: &str| m.recent(agent, chat).await.messages.pop().unwrap().1.content;
         assert_eq!((last("b").await.as_str(), last("c").await.as_str()), (REMOVED, "hello to you"));
         assert_eq!(m.outside("a", chat).await.as_deref(), Some("a.com"));
         // From then on it may be said again.
         m.record("a", chat, owner("The new code is 5093")).await;
         m.record("a", chat, reply("5093, got it")).await;
-        let said: Vec<String> = m.recent("a", chat).await.into_iter().map(|m| m.content).collect();
+        let said: Vec<String> =
+            m.recent("a", chat).await.messages.into_iter().map(|(_, m)| m.content).collect();
         assert_eq!(said, [REMOVED, REMOVED, "The new code is 5093", "5093, got it"]);
         assert_eq!(m.forgets().await, 2);
 
@@ -718,13 +735,21 @@ mod tests {
 
     #[tokio::test]
     async fn what_is_only_in_a_summary_is_found_again() {
-        let (_d, m) = scripted(vec![]);
+        let (d, m) = scripted(vec![]);
         let (reg, ctx) = tools(&m);
         let find = async || reg.get("recall").unwrap().call(&ctx, json!({"query": "plumber"})).await.unwrap();
         m.record("a", "telegram:1", owner("my plumber is Adaeze")).await;
         m.record("a", "telegram:1", owner("who is my plumber?")).await;
         assert_eq!(find().await, "nothing found");
-        m.summarized("a", "telegram:1").await;
+        m.summarized("a", "telegram:1", &Summary { text: "Talked about trades".into(), upto: 1 }, 0).await;
+        let found = find().await;
+        assert!(found.contains("Adaeze") && !found.contains("who is"), "{found}");
+
+        // After a restart, too.
+        let m = again(&d);
+        let (reg, ctx) = tools(&m);
+        let find = async || reg.get("recall").unwrap().call(&ctx, json!({"query": "plumber"})).await.unwrap();
+        assert_eq!(m.recent("a", "telegram:1").await.messages.len(), 1);
         let found = find().await;
         assert!(found.contains("Adaeze") && !found.contains("who is"), "{found}");
     }
@@ -852,7 +877,7 @@ mod tests {
         assert!(ctx.contains("Monday") && !ctx.contains("Friday"), "{ctx}");
         // Shared facts reach teammates; the conversation comes back after a restart.
         assert!(m.context("b", "web:9", "owner deploys").await.text.contains("Monday"));
-        assert_eq!(m.recent("a", "telegram:1").await.len(), 2);
+        assert_eq!(m.recent("a", "telegram:1").await.messages.len(), 2);
         assert!(p.1.lock().unwrap().iter().all(|r| r.background));
     }
 
@@ -930,6 +955,13 @@ mod tests {
         let db = d.path().join("m.db");
         let m = Memory::open(d.path(), &db, Some(Arc::new(Words)), p, vec!["small".into()], BTreeMap::new());
         (d, m.unwrap())
+    }
+
+    /// The same memory after a restart.
+    fn again(d: &tempfile::TempDir) -> Arc<Memory> {
+        let p = Arc::new(Script(Mutex::default(), Mutex::default()));
+        let db = d.path().join("m.db");
+        Memory::open(d.path(), &db, Some(Arc::new(Words)), p, vec!["small".into()], BTreeMap::new()).unwrap()
     }
 
     fn learned(text: &str, quote: &str) -> Value {
@@ -1269,7 +1301,7 @@ mod tests {
         assert!(format!("{system:?}").contains("Today is 2026-01-05"), "{system:?}");
 
         clock.set(at("2026-07-24"));
-        assert!(m.recent("a", "telegram:1").await.is_empty(), "months ago");
+        assert!(m.recent("a", "telegram:1").await.messages.is_empty(), "months ago");
         m.tidy().unwrap();
         let (reg, ctx) = tools(&m);
         let found = reg.get("recall").unwrap().call(&ctx, json!({"query": "ferry"})).await.unwrap();
