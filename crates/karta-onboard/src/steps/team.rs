@@ -12,6 +12,9 @@ use crate::{Onboard, change, ui};
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     let ws = ob.cfg.workspace_dir();
     let existing = load_agents(&ob.cfg.agents_dir())?;
+    if !existing.is_empty() && ob.guided {
+        return change(ob, &existing).await;
+    }
     if !existing.is_empty() {
         ui::info(&format!(
             "Current agents: {}",
@@ -24,11 +27,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         let i = ui::select("What now?", &["Keep them".into(), "Change the team (describe it)".into()], 0)?;
         return if i == 0 { Ok(()) } else { change(ob, &existing).await };
     }
-    let i = ui::select(
-        "One agent, or a team?",
-        &["One agent".into(), "A team (generated from your description)".into()],
-        0,
-    )?;
+    let ways = ["One agent".into(), "A team (generated from your description)".into()];
+    let i = if ob.guided { 0 } else { ui::select("One agent, or a team?", &ways, 0)? };
     let spec = if i == 0 { single()? } else { design(ob).await? };
     if let Err(errs) = team::validate(
         &spec,

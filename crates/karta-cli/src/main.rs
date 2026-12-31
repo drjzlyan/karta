@@ -33,8 +33,9 @@ struct Cli {
 enum Cmd {
     /// Set everything up: key, models, team, Tailscale, Telegram, service.
     Onboard {
-        /// Only these steps: system browser workspace provider models profile team
-        /// tailscale telegram group link verify service seal
+        /// Only these steps: system workspace provider models team telegram service
+        /// profile browser tailscale link verify group seal. Without a step, setup goes
+        /// on with what is open.
         steps: Vec<String>,
         /// Print system commands instead of running them (answers are still saved).
         #[arg(long)]
@@ -42,6 +43,9 @@ enum Cmd {
         /// Ask nothing: take the answers from this file (see packaging/onboard.example.toml).
         #[arg(long, value_name = "ANSWERS.toml")]
         non_interactive: Option<std::path::PathBuf>,
+        /// The wizard started itself again with sudo.
+        #[arg(long, hide = true)]
+        go_on: bool,
     },
     /// Without questions: create ~/.karta, the vault key, the workspace and one agent.
     Init {
@@ -149,6 +153,8 @@ async fn main() -> anyhow::Result<()> {
     // Agents in an eval fail on purpose; it reports what matters itself.
     let log = match cli.cmd {
         Cmd::Eval { .. } => "off",
+        // Between the questions, log lines only confuse.
+        Cmd::Onboard { non_interactive: None, .. } | Cmd::Models => "warn,chromiumoxide=off",
         _ => "info,teloxide=warn,rmcp=warn,chromiumoxide=off",
     };
     tracing_subscriber::fmt()
@@ -209,7 +215,7 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
             }
             Ok(())
         }
-        Cmd::Onboard { steps, dry_run, non_interactive } => {
+        Cmd::Onboard { steps, dry_run, non_interactive, go_on } => {
             let steps = steps
                 .iter()
                 .map(|s| {
@@ -219,10 +225,10 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
                 .collect::<anyhow::Result<Vec<_>>>()?;
             match non_interactive {
                 Some(file) => karta_onboard::unattended::run(paths, steps, dry_run, &file).await,
-                None => karta_onboard::run(paths, steps, dry_run).await,
+                None => karta_onboard::run(paths, steps, dry_run, go_on).await,
             }
         }
-        Cmd::Models => karta_onboard::run(paths, vec![karta_onboard::Step::Models], false).await,
+        Cmd::Models => karta_onboard::run(paths, vec![karta_onboard::Step::Models], false, false).await,
         Cmd::AgentNew { name } => {
             karta_onboard::steps::team::add_member(&karta_onboard::Onboard::new(paths, false)?, &name)
         }

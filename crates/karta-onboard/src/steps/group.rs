@@ -37,7 +37,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         return Ok(());
     }
     ui::info("In a group, you talk to the lead, or to any other agent by mentioning its bot.");
-    if !ui::confirm("Set up a Telegram group with all your agents?", false)? {
+    if !ob.guided && !ui::confirm("Set up a Telegram group with all your agents?", false)? {
         ui::info("Skipped. `karta onboard group` does it later.");
         return Ok(());
     }

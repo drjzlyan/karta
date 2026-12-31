@@ -18,6 +18,7 @@ use karta_core::team::HandoffWatcher;
 use karta_core::{Agent, Incoming, Origin, SecretStore, Situation};
 use karta_memory::Changes;
 use karta_onboard::doctor::{self, Level};
+use karta_onboard::first_days::{self, FirstDays};
 use karta_scheduler::{Fire, Task};
 use secrecy::ExposeSecret;
 use teloxide::Bot;
@@ -69,6 +70,24 @@ impl Daemon {
             }
         }
         arrived
+    }
+
+    /// The first message after the wizard, once there is someone to get it.
+    async fn say_hello(self: Arc<Self>) {
+        while FirstDays::waiting(&self.rt.paths) {
+            let text = first_days::welcome(&self.lead);
+            if self.owners.all().await.is_empty() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            } else if self.notify_owners(Notice { text, ..Default::default() }).await {
+                let mut f = FirstDays::load(&self.rt.paths).unwrap_or_default();
+                f.welcomed = Some(chrono::Utc::now());
+                if let Err(e) = f.save(&self.rt.paths) {
+                    return error!("could not note that the owner was welcomed: {e:#}");
+                }
+            } else {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        }
     }
 
     /// Notes about new rules and questions about old ones, until each has arrived.
@@ -720,6 +739,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     tokio::spawn(d.clone().quota_watch());
     tokio::spawn(d.clone().model_notes());
     tokio::spawn(d.clone().rule_notes());
+    tokio::spawn(d.clone().say_hello());
     let mcp = d.rt.mcp.clone();
     tokio::spawn(async move { mcp.warm_up().await });
 

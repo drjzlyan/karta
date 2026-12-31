@@ -57,7 +57,8 @@ pub(crate) async fn state_on(ob: &Onboard, step: Step, m: &Machine) -> State {
     match step {
         Step::System => {
             // With a bot, it may be Karta itself that uses the port.
-            let port = lead_has_bot(ob, m).await || std::net::TcpListener::bind(&ob.cfg.gateway.listen).is_ok();
+            let port =
+                lead_has_bot(ob, m).await || std::net::TcpListener::bind(&ob.cfg.gateway.listen).is_ok();
             let sandbox = !cfg!(target_os = "linux") || system::sandbox_works(ob);
             done(port && sandbox, "system checks".into())
         }
@@ -118,6 +119,11 @@ pub(crate) async fn state_on(ob: &Onboard, step: Step, m: &Machine) -> State {
     }
 }
 
+/// Is there a key for the vault, sealed or not?
+pub(crate) fn has_key(ob: &Onboard) -> bool {
+    ob.paths.home.join("vault.key").is_file() || Machine::default().sealed_key.is_file()
+}
+
 /// The names in the vault; `None` if it is sealed and not to be read from here.
 async fn keys(ob: &Onboard, m: &Machine) -> Option<Vec<String>> {
     let names = async { anyhow::Ok(ob.vault()?.list().await?.into_iter().map(|m| m.name).collect()) };
@@ -146,6 +152,16 @@ async fn lead_has_bot(ob: &Onboard, m: &Machine) -> bool {
     let Some(lead) = lead(ob) else { return false };
     let Some(name) = lead.file.telegram_bot.as_deref().and_then(parse_handle) else { return false };
     keys(ob, m).await.is_none_or(|k| k.iter().any(|k| k == name))
+}
+
+/// How many agents have no bot of their own; 0 if that can't be seen.
+pub(crate) async fn without_bot(ob: &Onboard) -> usize {
+    let Some(keys) = keys(ob, &Machine::default()).await else { return 0 };
+    let own = |a: &AgentDef| {
+        let name = a.file.telegram_bot.as_deref().and_then(parse_handle);
+        name.is_some_and(|n| keys.iter().any(|k| k == n))
+    };
+    agents(ob).iter().filter(|a| !own(a)).count()
 }
 
 /// Can a device open previews and the key page?

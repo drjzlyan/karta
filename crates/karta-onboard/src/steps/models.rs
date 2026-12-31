@@ -83,8 +83,7 @@ fn ask(what: &str, before: &[String], all: &[String], typed: bool) -> anyhow::Re
     loop {
         let prompt = match list.last() {
             None => format!("Model for {what}"),
-            // Then there is nothing that could fail.
-            Some(last) if last == NO_EMBEDDING => return Ok(list),
+            Some(last) if !asks_for_next(last, current.is_some()) => return Ok(list),
             Some(last) => format!("If {last} doesn't answer, who steps in?"),
         };
         match choose_one(&prompt, current.clone().filter(|m| !list.contains(m)), all, &list, typed)? {
@@ -96,6 +95,12 @@ fn ask(what: &str, before: &[String], all: &[String], typed: bool) -> anyhow::Re
             None => {}
         }
     }
+}
+
+/// `none` and the built-in one can't fail to answer. But one that is there
+/// already isn't dropped without a word.
+fn asks_for_next(last: &str, had_one: bool) -> bool {
+    last != NO_EMBEDDING && (last != BUILT_IN_EMBEDDING || had_one)
 }
 
 /// Ask for one more model of a list. `Some(None)`: nobody. `None`: ask again.
@@ -191,5 +196,17 @@ pub async fn tool_call_test(p: &dyn Provider, model: &str) -> (bool, u128, Strin
             None => (false, ms, "answered without calling the tool".into()),
         },
         Err(e) => (false, ms, format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nobody_steps_in_for_what_cannot_fail() {
+        assert!(asks_for_next("hf:a/b", false));
+        assert!(!asks_for_next(BUILT_IN_EMBEDDING, false) && asks_for_next(BUILT_IN_EMBEDDING, true));
+        assert!(!asks_for_next(NO_EMBEDDING, false) && !asks_for_next(NO_EMBEDDING, true));
     }
 }
