@@ -1574,6 +1574,11 @@ async fn the_wizard_restarts_only_for_a_change() {
     let other = [("Model for all tasks", "\x1b[B")];
     let (screen, sudo) = wizard(&e, &["onboard", "models"], &[other[0], (RESTART, "n")]).await;
     assert!(screen.contains("sudo systemctl restart karta") && restarts(&sudo) == 0, "{screen}");
+    // The next run still knows, whatever it is about; and Karta forgets it at its start.
+    assert!(e.home().join("state/restart-needed").exists());
+    let (screen, sudo) = wizard(&e, &["onboard", "profile"], &[]).await;
+    assert!(screen.contains(RESTART) && restarts(&sudo) == 1, "{screen}");
+    assert!(!e.home().join("state/restart-needed").exists());
     let (screen, sudo) = wizard(&e, &["onboard", "models"], &other).await;
     assert!(screen.contains("runs with the new settings") && restarts(&sudo) == 1, "{screen}");
 

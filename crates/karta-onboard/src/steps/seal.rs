@@ -41,7 +41,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         ui::info("The vault key stays a plain file (seal_vault_key is off).");
         return Ok(());
     }
-    if !at.unit.exists() && !ui::unattended() {
+    if !at.unit.exists() && !ui::unattended() && !ob.dry_run {
         ui::info("Sealing needs the service: without it, only root could open the vault.");
         ui::info("`karta onboard service seal` does both.");
         return Ok(());
@@ -65,10 +65,20 @@ fn key_file(ob: &Onboard) -> PathBuf {
 async fn seal(ob: &Onboard, at: &Places) -> anyhow::Result<()> {
     let key = key_file(ob).display().to_string();
     let credential = at.credential.display().to_string();
-    let old = std::fs::read_to_string(&at.unit).context(
-        "install the service first (`karta onboard service`); without it, only root could open the vault",
-    )?;
-    if !old.lines().any(|l| l == format!("Environment=KARTA_HOME={}", ob.paths.home.display())) {
+    let home = ob.paths.home.display().to_string();
+    let old = match std::fs::read_to_string(&at.unit) {
+        Ok(text) => text,
+        // The step before only printed what it would install.
+        Err(_) if ob.dry_run => super::service::unit(&ob.whoami(), &home, &home, "karta", false),
+        Err(e) => {
+            return Err(e).context(
+                "install the service first (`karta onboard service`); without it, only root could open the vault",
+            );
+        }
+    };
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let of = old.lines().find_map(|l| l.strip_prefix("Environment=KARTA_HOME="));
+    if of.is_none_or(|of| real(of) != real(&home)) {
         bail!("the karta service on this machine is for another folder; nothing was changed");
     }
     let new = with_credential(&old, &credential)?;
@@ -77,6 +87,11 @@ async fn seal(ob: &Onboard, at: &Places) -> anyhow::Result<()> {
     let there = !ob.dry_run && ob.sys_try("sudo", &["test", "-e", &credential], QUICK).await?.success;
     if there {
         // From a run that was stopped in the middle, or another vault's key.
+        if !opens(ob, &credential).await? {
+            bail!(
+                "{credential} can't be opened on this machine; nothing was changed. If no other Karta uses it, delete it and seal again"
+            );
+        }
         if !same_key(ob, &credential, &key).await? {
             bail!("{credential} is the key of another vault; nothing was changed");
         }
@@ -97,22 +112,30 @@ async fn seal(ob: &Onboard, at: &Places) -> anyhow::Result<()> {
     if let Err(e) = start_with(ob, at, &new).await {
         // As it was before, step by step: the unit must never name a file that is gone.
         let back = async {
-            install_unit(ob, at, &old).await?;
+            // Without the line even if it was there: a run stopped in the middle
+            // leaves it, and the plain key is enough.
+            install_unit(ob, at, &without_credential(&old)).await?;
             if !there {
                 ob.sys("sudo", &["rm", "-f", &credential], QUICK).await?;
             }
-            ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await
+            restart_and_watch(ob).await
         };
         if let Err(e) = back.await {
-            ui::warn(&format!(
-                "could not put the service back as it was ({e:#}); `karta onboard service` does"
-            ));
+            ui::warn(&format!("Karta is not running now ({e:#}); `karta onboard service` installs it again"));
         }
         bail!(
             "Karta didn't run with the sealed key ({e:#}), so the plain key file was kept. See `journalctl -u karta -e`"
         );
     }
     ob.loaded_now().await;
+    // Until now the sealed key may be only in memory, and shredding is not: a
+    // power cut would leave neither.
+    let unit = at.unit.display().to_string();
+    let folders =
+        [&at.credential, &at.unit].map(|f| f.parent().map(|d| d.display().to_string()).unwrap_or_default());
+    ob.sys("sudo", &["sync", &credential, &unit, &folders[0], &folders[1]], Duration::from_secs(60))
+        .await
+        .context("the sealed key works, but may not be on the disk yet, so the plain key file was kept; seal again")?;
     ob.sys("shred", &["-u", &key], Duration::from_secs(60)).await.with_context(|| {
         format!("the key is sealed and works, but its plain file is still there; delete {key}")
     })?;
@@ -129,6 +152,12 @@ async fn same_key(ob: &Onboard, credential: &str, key: &str) -> anyhow::Result<b
     Ok(ob.sys_try("sudo", &args, Duration::from_secs(60)).await?.success)
 }
 
+/// Can this machine open the sealed key at all?
+async fn opens(ob: &Onboard, credential: &str) -> anyhow::Result<bool> {
+    let script = r#"systemd-creds decrypt --name=karta-vault-key "$1" - >/dev/null"#;
+    Ok(ob.sys_try("sudo", &["sh", "-c", script, "sh", credential], Duration::from_secs(60)).await?.success)
+}
+
 async fn install_unit(ob: &Onboard, at: &Places, text: &str) -> anyhow::Result<()> {
     super::service::install_unit(ob, &at.unit, text).await
 }
@@ -137,6 +166,10 @@ async fn install_unit(ob: &Onboard, at: &Places, text: &str) -> anyhow::Result<(
 /// sealed key before the plain file, so then the sealed one opens the vault.
 async fn start_with(ob: &Onboard, at: &Places, unit: &str) -> anyhow::Result<()> {
     install_unit(ob, at, unit).await?;
+    restart_and_watch(ob).await
+}
+
+async fn restart_and_watch(ob: &Onboard) -> anyhow::Result<()> {
     crate::hand_back(&ob.paths);
     ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await?;
     if ob.dry_run {
@@ -169,6 +202,11 @@ fn with_credential(unit: &str, credential: &str) -> anyhow::Result<String> {
     Ok(format!("{before}[Service]\n{line}{after}"))
 }
 
+fn without_credential(unit: &str) -> String {
+    let lines = unit.split_inclusive('\n');
+    lines.filter(|l| !l.starts_with("LoadCredentialEncrypted=karta-vault-key:")).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -188,6 +226,7 @@ mod tests {
         states: Mutex<Vec<&'static str>>,
         /// What encrypting writes instead of the key.
         breaks_the_key: bool,
+        no_sync: bool,
     }
 
     #[async_trait]
@@ -208,6 +247,8 @@ mod tests {
                     let text = if self.breaks_the_key { b"other".to_vec() } else { std::fs::read(from)? };
                     std::fs::write(to, text)?;
                 }
+                ["sh", "-c", _, _, x] => success = std::fs::read(x)? != b"damaged",
+                ["sync", ..] => success = !self.no_sync,
                 ["sh", "-c", _, _, x, y] => success = same(x, y),
                 ["rm", "-f", f] | ["shred", "-u", f] => std::fs::remove_file(f)?,
                 ["systemctl", "show", ..] => {
@@ -276,7 +317,11 @@ mod tests {
         );
         assert!(at("systemctl daemon-reload") < at("systemctl restart"), "{done:?}");
         assert_eq!(done.iter().filter(|d| d.starts_with("systemctl show")).count(), 2);
-        assert!(at("systemctl restart") < at("systemctl show") && at("shred") == done.len() - 1, "{done:?}");
+        assert!(at("sync") + 1 == at("shred") && at("shred") == done.len() - 1, "{done:?}");
+        assert!(
+            at("systemctl restart") < at("systemctl show") && at("systemctl show") < at("sync"),
+            "{done:?}"
+        );
     }
 
     #[tokio::test]
@@ -288,7 +333,12 @@ mod tests {
             assert!(e.contains("plain key file was kept"), "{e}");
             assert!(w.key() && !w.at.credential.exists());
             assert_eq!(w.unit_now(), w.unit);
-            assert!(w.done().last().unwrap().starts_with("systemctl restart"), "it runs again as before");
+            let done = w.done();
+            let last = done.iter().rposition(|d| d.starts_with("systemctl restart")).unwrap();
+            assert!(
+                done[last..].iter().all(|d| d.starts_with("systemctl")),
+                "it runs again as before: {done:?}"
+            );
         }
     }
 
@@ -309,6 +359,25 @@ mod tests {
         assert!(e.contains("another vault"), "{e}");
         assert_eq!(std::fs::read_to_string(&w.at.credential).unwrap(), "another key");
         assert!(w.key() && w.unit_now() == w.unit);
+        std::fs::write(&w.at.credential, "damaged").unwrap();
+        let e = seal(&w.ob, &w.at).await.unwrap_err().to_string();
+        assert!(e.contains("can't be opened") && w.key() && w.at.credential.exists(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn the_plain_key_stays_until_the_sealed_one_is_on_the_disk() {
+        let w = world(Machine { no_sync: true, states: vec![UP].into(), ..Default::default() });
+        let e = seal(&w.ob, &w.at).await.unwrap_err().to_string();
+        assert!(e.contains("plain key file was kept") && w.key() && w.at.credential.exists(), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_shows_everything_and_changes_nothing() {
+        let mut w = world(Machine::default());
+        std::fs::remove_file(&w.at.unit).unwrap();
+        (w.ob.dry_run, w.ob.runner) = (true, Arc::new(karta_tailscale::DryRunner));
+        seal(&w.ob, &w.at).await.unwrap();
+        assert!(w.key() && !w.at.unit.exists() && !w.at.credential.exists());
     }
 
     #[tokio::test]
@@ -317,9 +386,12 @@ mod tests {
             let w = world(Machine { states: vec![state].into(), ..Default::default() });
             std::fs::create_dir(w.at.credential.parent().unwrap()).unwrap();
             std::fs::write(&w.at.credential, "the key").unwrap();
+            let credential = w.at.credential.display().to_string();
+            std::fs::write(&w.at.unit, with_credential(&w.unit, &credential).unwrap()).unwrap();
             let done = seal(&w.ob, &w.at).await.is_ok();
             assert_eq!((done, w.key()), (state == UP, state != UP));
             assert!(w.at.credential.exists(), "it was there before");
+            assert_eq!(w.unit_now() == w.unit, state != UP, "Karta runs with the plain key again");
             assert!(!w.done().iter().any(|d| d.contains("encrypt")));
         }
     }

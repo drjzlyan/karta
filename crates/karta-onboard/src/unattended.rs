@@ -200,7 +200,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path)
     };
 
     if steps::service_active(&ob).await {
-        ob.loaded_now().await;
+        ob.note_what_runs().await;
     }
     let mut todo = Vec::new();
     let total = steps.len();
@@ -227,7 +227,11 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path)
             Step::Seal => steps::seal::run(&mut ob).await,
             Step::Group | Step::Link | Step::Verify => unreachable!("refused above"),
         };
+        ob.mark_if_needed().await;
         hand_back(&ob.paths);
+        if r.is_err() && ob.needs_restart().await {
+            ui::warn("Karta still runs with the settings from before. Running this again restarts it.");
+        }
         r.with_context(|| {
             format!("stopped at step `{}`; run this again after fixing it. What is done stays", step.name())
         })?;
@@ -578,8 +582,13 @@ async fn telegram(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
 /// What only a person can do.
 async fn left(ob: &Onboard) -> anyhow::Result<Vec<String>> {
     let mut l = Vec::new();
-    let have: Vec<String> = ob.vault()?.list().await?.into_iter().map(|m| m.name).collect();
-    let agents = load_agents(&ob.cfg.agents_dir())?;
+    // Sealed: this user can't look, and then the bots were there before.
+    let closed = karta_vault::needs_sudo(&ob.paths.home);
+    let have: Vec<String> = match closed {
+        true => vec![],
+        false => ob.vault()?.list().await?.into_iter().map(|m| m.name).collect(),
+    };
+    let agents = if closed { vec![] } else { load_agents(&ob.cfg.agents_dir())? };
     let (with, without): (Vec<_>, Vec<_>) =
         agents.iter().partition(|a| have.contains(&format!("telegram/{}", a.file.name)));
     let names = |list: &[&karta_core::config::AgentDef]| {

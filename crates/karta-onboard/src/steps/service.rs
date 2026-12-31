@@ -1,5 +1,4 @@
-//! Step 12: install the always-on systemd service and (optionally) seal the
-//! vault key with systemd-creds.
+//! Install the always-on systemd service.
 
 use std::time::Duration;
 

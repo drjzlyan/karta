@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use karta_core::SecretStore;
-use karta_core::config::{KartaConfig, load_agents};
+use karta_core::config::{KartaConfig, KartaPaths, load_agents};
 use karta_core::secret::parse_handle;
 use secrecy::ExposeSecret;
 
@@ -71,6 +72,12 @@ async fn keys(ob: &Onboard, cfg: &KartaConfig) -> anyhow::Result<BTreeMap<String
 impl Onboard {
     /// The service has just read everything.
     pub(crate) async fn loaded_now(&self) {
+        restarted(&self.paths);
+        self.note_what_runs().await;
+    }
+
+    /// What the running service has read, as far as the files tell.
+    pub(crate) async fn note_what_runs(&self) {
         let now = Loaded::now(self).await;
         *self.loaded.lock().expect("lock") = Some(now);
     }
@@ -79,9 +86,28 @@ impl Onboard {
     pub(crate) async fn needs_restart(&self) -> bool {
         let before = self.loaded.lock().expect("lock").clone();
         match before {
-            Some(before) => service_active(self).await && !before.same(&Loaded::now(self).await),
+            Some(before) => {
+                service_active(self).await
+                    && (mark(&self.paths).exists() || !before.same(&Loaded::now(self).await))
+            }
             None => false,
         }
+    }
+
+    /// Remember it for the next run, in case this one ends before the restart.
+    pub(crate) async fn mark_if_needed(&self) {
+        if self.needs_restart().await {
+            let file = mark(&self.paths);
+            let _ = std::fs::create_dir_all(self.paths.state_dir()).and_then(|()| std::fs::write(file, ""));
+        }
+    }
+
+    /// Would Karta start with what is on the disk now?
+    fn can_start(&self) -> anyhow::Result<()> {
+        let cfg = KartaConfig::load(&self.paths.config_file())?;
+        cfg.models.ready()?;
+        anyhow::ensure!(!load_agents(&cfg.agents_dir())?.is_empty(), "there are no agents");
+        Ok(())
     }
 
     /// Offer the restart if one is needed. True if it still is afterwards.
@@ -89,8 +115,7 @@ impl Onboard {
         if !self.needs_restart().await {
             return Ok(false);
         }
-        // With half of the settings it would not come up again.
-        if let Err(e) = self.cfg.models.ready() {
+        if let Err(e) = self.can_start() {
             ui::warn(&format!("Karta keeps running with the settings from before: {e:#}"));
             return Ok(true);
         }
@@ -111,9 +136,17 @@ impl Onboard {
     }
 }
 
+fn mark(paths: &KartaPaths) -> PathBuf {
+    paths.state_dir().join("restart-needed")
+}
+
+/// Karta has started, so nothing is waiting for that anymore.
+pub fn restarted(paths: &KartaPaths) {
+    let _ = std::fs::remove_file(mark(paths));
+}
+
 #[cfg(test)]
 mod tests {
-    use karta_core::config::KartaPaths;
     use secrecy::SecretString;
 
     use super::*;

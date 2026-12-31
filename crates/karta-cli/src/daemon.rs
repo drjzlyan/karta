@@ -570,6 +570,7 @@ impl CommandHandler for Commands {
 /// Returns true if the owner asked for a restart.
 pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     let rt = Runtime::load(paths).await?;
+    karta_onboard::loaded::restarted(&rt.paths);
     let owners = Arc::new(Owners::load(rt.paths.state_dir(), &rt.config.telegram.owners));
     if owners.all().await.is_empty() {
         warn!("no owner paired yet: run `karta pair` and send /start <code> to a bot");

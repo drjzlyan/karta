@@ -322,7 +322,7 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
     let mut ob = Onboard::new(paths, dry_run)?;
     let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
     if steps::service_active(&ob).await {
-        ob.loaded_now().await;
+        ob.note_what_runs().await;
     }
     println!(
         "Karta onboarding{}. You can stop at any time and re-run a single step later with `karta onboard <step>`.",
@@ -366,6 +366,7 @@ async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
             Step::Service => steps::service::run(ob).await,
             Step::Seal => steps::seal::run(ob).await,
         };
+        ob.mark_if_needed().await;
         hand_back(&ob.paths);
         if let Err(e) = r {
             ui::warn(&format!("{} step failed: {e:#}", step.name()));
