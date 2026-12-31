@@ -2032,6 +2032,7 @@ dependencies = [
  "karta-gateway",
  "karta-net",
  "karta-providers",
+ "karta-scheduler",
  "karta-tailscale",
  "karta-tools",
  "karta-vault",

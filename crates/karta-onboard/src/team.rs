@@ -233,21 +233,13 @@ pub fn card(spec: &TeamSpec) -> String {
     s
 }
 
-/// Write `team.toml` and one folder per member (`agent.toml` + `SOUL.md`).
-/// Members no longer in the team are retired: their folder moves to
-/// `retired-agents/`, so their bot stops but nothing is lost.
+/// Write a first team: `team.toml` and one folder per member (`agent.toml` +
+/// `SOUL.md`). A team that exists is changed with [`crate::change`].
 pub fn write(spec: &TeamSpec, workspace: &Path) -> anyhow::Result<()> {
+    let agents = karta_core::config::load_agents(&workspace.join("agents"))?;
+    anyhow::ensure!(agents.is_empty(), "there are agents already");
     std::fs::create_dir_all(workspace)?;
     std::fs::write(workspace.join("team.toml"), toml::to_string_pretty(spec)?)?;
-    let agents = workspace.join("agents");
-    for old in karta_core::config::load_agents(&agents)? {
-        if !spec.members.iter().any(|m| m.name == old.file.name) {
-            let retired = workspace.join("retired-agents");
-            std::fs::create_dir_all(&retired)?;
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            std::fs::rename(&old.dir, retired.join(format!("{}-{stamp}", old.file.name)))?;
-        }
-    }
     for m in &spec.members {
         write_member(m, workspace)?;
     }
@@ -487,11 +479,8 @@ mod tests {
         assert_eq!(vega.file.delegates_to, vec!["forge"]);
         assert_eq!(vega.file.telegram_bot.as_deref(), Some("secret://telegram/vega"));
 
-        // Redesigning the team retires members that are gone.
-        let solo = TeamSpec { team_name: "t".into(), members: vec![member("vega", true, &[])] };
-        write(&solo, dir.path()).unwrap();
-        assert_eq!(karta_core::config::load_agents(&dir.path().join("agents")).unwrap().len(), 1);
-        assert_eq!(std::fs::read_dir(dir.path().join("retired-agents")).unwrap().count(), 1);
+        // Only for the first team: it would replace what the owner has.
+        assert!(write(&spec, dir.path()).is_err());
 
         let u = suggest_username("forge");
         assert!(u.ends_with("_bot") && (5..=32).contains(&u.len()), "{u}");

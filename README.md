@@ -43,7 +43,7 @@ If you installed from source, the program is `~/.cargo/bin/karta` instead. Your 
 
 Message any bot. `/help` lists the commands: `/status /stop /reset /model /previews /secrets /skills /schedule /team /agent /console /setup`. Photos and documents you send land in `projects/inbox/`.
 
-Change the team by asking: `/team redesign add someone who writes my newsletter` shows what would change and waits for your yes. `/agent new scout looks things up` adds one directly, and `/team` gives it a bot: tap the button, confirm the name, and the lead sets it up. Only bots that you create yourself count. You can also paste a token from @BotFather on the private key page.
+Change the team by asking: `/team redesign add someone who writes my newsletter` shows what would change and waits for your yes. `karta onboard team` does the same in the terminal. `/agent new scout looks things up` adds one directly, and `/team` gives it a bot: tap the button, confirm the name, and the lead sets it up. Only bots that you create yourself count. You can also paste a token from @BotFather on the private key page.
 
 To set up a machine without questions, copy [packaging/onboard.example.toml](packaging/onboard.example.toml), fill it in and run `karta onboard --non-interactive onboard.toml`. Keys come from environment variables or files, never from this file. Karta first lists everything that is missing, and changes the machine only with `system_changes = true`. At the end it tells you what only you can do, like pressing Start on each bot.
 

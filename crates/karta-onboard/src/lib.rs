@@ -6,6 +6,7 @@
 //! commands (sudo, tailscale, systemctl) instead of running them.
 
 pub mod bots;
+pub mod change;
 pub mod doctor;
 pub mod loaded;
 pub mod steps;

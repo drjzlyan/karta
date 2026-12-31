@@ -1,10 +1,8 @@
 //! Changing the team from Telegram: `/team redesign`, `/team bot` and
 //! `/agent new`.
 //!
-//! The model proposes, the owner approves, and only what differs is written, so
-//! what the owner changed by hand (characters, skills, step limits) stays.
+//! How a change is worked out and written is in `karta_onboard::change`.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,111 +13,13 @@ use karta_core::config::{AgentDef, load_agents};
 use karta_core::notify::{Button, Notice, Notifier};
 use karta_core::secret::{handle, parse_handle};
 use karta_core::{Origin, SecretStore};
-use karta_onboard::bots;
-use karta_onboard::steps::TOOL_NAMES;
 use karta_onboard::steps::telegram::{capitalize, configure};
-use karta_onboard::team::{self, MemberSpec, TeamSpec};
+use karta_onboard::team;
+use karta_onboard::{bots, change};
 use secrecy::{ExposeSecret, SecretString};
 use teloxide::prelude::Requester;
 
 use crate::daemon::Daemon;
-
-const ROLES: [&str; 3] = ["main", "small", "vision"];
-/// What the model writes for a character it leaves alone.
-const SAME: &str = "UNCHANGED";
-
-/// The team as it is now, in the form the designer works with.
-fn describe(agents: &[AgentDef]) -> TeamSpec {
-    let member = |a: &AgentDef| MemberSpec {
-        name: a.file.name.clone(),
-        role: a.file.role.clone(),
-        lead: a.file.lead,
-        // One that uses a model of its own keeps it, unless the role changes.
-        model_role: if ROLES.contains(&a.file.model.as_str()) { a.file.model.clone() } else { "main".into() },
-        tools: a.file.tools.clone(),
-        skills: a.file.skills.clone(),
-        soul: a.soul.trim().into(),
-        delegates_to: a.file.delegates_to.clone(),
-    };
-    TeamSpec { team_name: "team".into(), members: agents.iter().map(member).collect() }
-}
-
-/// What is different about a member, in words for the owner.
-fn changes(old: &MemberSpec, new: &MemberSpec) -> Vec<String> {
-    let mut c = Vec::new();
-    if old.role != new.role {
-        c.push(format!("role: {}", new.role));
-    }
-    if old.lead != new.lead {
-        c.push(if new.lead { "becomes the lead".into() } else { "is no longer the lead".into() });
-    }
-    if old.model_role != new.model_role {
-        c.push(format!("model: {}", new.model_role));
-    }
-    if old.tools != new.tools {
-        c.push(format!(
-            "extra tools: {}",
-            if new.tools.is_empty() { "none".into() } else { new.tools.join(", ") }
-        ));
-    }
-    if old.delegates_to != new.delegates_to {
-        let to = if new.delegates_to.is_empty() { "nobody".into() } else { new.delegates_to.join(", ") };
-        c.push(format!("hands work to: {to}"));
-    }
-    if old.soul != new.soul {
-        c.push("new character".into());
-    }
-    c
-}
-
-/// The differences, or `None` if there are none.
-fn card(old: &TeamSpec, new: &TeamSpec) -> Option<String> {
-    let mut lines = Vec::new();
-    for m in &new.members {
-        match old.members.iter().find(|o| o.name == m.name) {
-            None => lines.push(format!("➕ {} — {}", m.name, m.role)),
-            Some(o) => {
-                let c = changes(o, m);
-                if !c.is_empty() {
-                    lines.push(format!("✏️ {} — {}", m.name, c.join("; ")));
-                }
-            }
-        }
-    }
-    for o in old.members.iter().filter(|o| !new.members.iter().any(|m| m.name == o.name)) {
-        lines.push(format!("➖ {} leaves. Its files are kept in retired-agents.", o.name));
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-/// Write only what differs. Returns the names of those who leave.
-fn apply(ws: &Path, agents: &[AgentDef], old: &TeamSpec, new: &TeamSpec) -> anyhow::Result<Vec<String>> {
-    for m in &new.members {
-        let pair = agents.iter().zip(&old.members).find(|(a, _)| a.file.name == m.name);
-        let Some((a, o)) = pair else {
-            team::write_member(m, ws)?;
-            continue;
-        };
-        let mut a = a.clone();
-        if o.model_role != m.model_role {
-            a.file.model = m.model_role.clone();
-        }
-        a.file.role = m.role.clone();
-        a.file.lead = m.lead;
-        a.file.tools = m.tools.clone();
-        a.file.delegates_to = m.delegates_to.clone();
-        if o != m {
-            a.save()?;
-        }
-        if o.soul != m.soul {
-            // The owner may have written the old one.
-            std::fs::write(a.dir.join("SOUL.before-redesign.md"), &a.soul)?;
-            std::fs::write(a.dir.join("SOUL.md"), format!("{}\n", m.soul.trim()))?;
-        }
-    }
-    let gone = |o: &&MemberSpec| !new.members.iter().any(|m| m.name == o.name);
-    Ok(old.members.iter().filter(gone).map(|o| o.name.clone()).collect())
-}
 
 impl Daemon {
     fn agents_now(&self) -> anyhow::Result<Vec<AgentDef>> {
@@ -178,39 +78,10 @@ impl Daemon {
         let ws = self.rt.config.workspace_dir();
         let state = self.rt.paths.state_dir();
         let agents = self.agents_now()?;
-        let old = describe(&agents);
+        let old = change::describe(&agents);
         let owner = std::fs::read_to_string(ws.join("memory").join("USER.md")).unwrap_or_default();
-        let about = format!(
-            "This team already works for the owner.\n\nAbout the owner:\n{owner}\n\n{}",
-            bots::advice(&state)
-        );
-        let wish = format!(
-            "{wish}\n\nReturn the whole team. Change only what the owner asks for and copy everything else exactly, names \
-             above all: a new name means a new bot. For a member whose character stays the same, write {SAME} as its soul."
-        );
-        let mut new = team::generate(
-            self.rt.chat.as_ref(),
-            &self.rt.config.models.resolve("main"),
-            &about,
-            Some(&old),
-            Some(&wish),
-            &ROLES.map(String::from),
-            &TOOL_NAMES.map(String::from),
-        )
-        .await?;
-        for m in &mut new.members {
-            let before = old.members.iter().find(|o| o.name == m.name);
-            if m.soul.trim() == SAME {
-                m.soul = match before {
-                    Some(o) => o.soul.clone(),
-                    None => team::plain_soul(&m.name, &m.role),
-                };
-            }
-            m.soul = m.soul.trim().into();
-            if let Some(o) = before {
-                m.skills = o.skills.clone();
-            }
-        }
+        let model = self.rt.config.models.resolve("main");
+        let new = change::propose(self.rt.chat.as_ref(), &model, &old, &owner, wish, &state).await?;
 
         let have: Vec<String> = self.rt.vault.list().await?.into_iter().map(|m| m.name).collect();
         let has_bot = |name: &str| {
@@ -223,7 +94,7 @@ impl Daemon {
         if !has_bot(&lead.name) {
             bail!("{} would become the lead, and the lead needs its own bot first (see /team)", lead.name);
         }
-        let Some(mut text) = card(&old, &new) else {
+        let Some(mut text) = change::diff(&old, &new) else {
             self.reply(origin, "I found nothing to change. Try saying it differently.").await;
             return Ok(None);
         };
@@ -236,12 +107,7 @@ impl Daemon {
             return Ok(None);
         }
 
-        // The console may have been used while the owner was thinking.
-        let agents = self.agents_now()?;
-        ensure!(describe(&agents) == old, "it was changed somewhere else in the meantime; please ask again");
-        for name in apply(&ws, &agents, &old, &new)? {
-            karta_console::retire_agent(&ws, &self.rt.scheduler, &name)?;
-        }
+        change::apply(&ws, &self.rt.scheduler, &old, &new)?;
         let mut done = "The team is changed.".to_string();
         if without > 0 {
             done.push_str(" Send /team afterwards to give the new ones their own bot.");
@@ -515,54 +381,6 @@ fn meant_for<'a>(new: &NewBot, without: &[&'a AgentDef]) -> Option<&'a AgentDef>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_redesign_writes_only_what_differs() {
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path();
-        for (name, lead) in [("vega", true), ("scout", false), ("forge", false)] {
-            team::write_member(&team::plain_member(name, "helps", lead), ws).unwrap();
-        }
-        // Things the designer knows nothing about.
-        let edit = |name: &str, f: &dyn Fn(&mut AgentDef)| {
-            let mut a =
-                load_agents(&ws.join("agents")).unwrap().into_iter().find(|a| a.file.name == name).unwrap();
-            f(&mut a);
-            a.save().unwrap();
-        };
-        edit("vega", &|a| {
-            a.file.max_steps = 99;
-            a.file.model = "syn:special".into();
-            a.file.basic_tools = false;
-        });
-        std::fs::write(ws.join("agents/scout/SOUL.md"), "Written by the owner.\n").unwrap();
-
-        let agents = load_agents(&ws.join("agents")).unwrap();
-        let old = describe(&agents);
-        assert!(card(&old, &old).is_none());
-        let mut new = old.clone();
-        new.members.retain(|m| m.name != "forge");
-        new.members.push(team::plain_member("quill", "writes", false));
-        let at = |t: &TeamSpec, n: &str| t.members.iter().position(|m| m.name == n).unwrap();
-        let vega = at(&new, "vega");
-        new.members[vega].delegates_to = vec!["quill".into()];
-        let text = card(&old, &new).unwrap();
-        for want in ["➕ quill — writes", "✏️ vega — hands work to: quill", "➖ forge leaves"] {
-            assert!(text.contains(want), "{text}");
-        }
-        assert!(!text.contains("scout"));
-
-        assert_eq!(apply(ws, &agents, &old, &new).unwrap(), ["forge"]);
-        let now = load_agents(&ws.join("agents")).unwrap();
-        let vega = now.iter().find(|a| a.file.name == "vega").unwrap();
-        assert_eq!(
-            (vega.file.max_steps, vega.file.model.as_str(), vega.file.basic_tools),
-            (99, "syn:special", false)
-        );
-        assert_eq!(vega.file.delegates_to, ["quill"]);
-        assert_eq!(now.iter().find(|a| a.file.name == "scout").unwrap().soul, "Written by the owner.\n");
-        assert!(now.iter().any(|a| a.file.name == "quill"));
-    }
 
     #[test]
     fn a_new_bot_finds_its_agent() {

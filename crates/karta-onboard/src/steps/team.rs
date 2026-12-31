@@ -1,10 +1,13 @@
 //! Step 6: one agent, or a team generated from your description.
 
-use karta_core::config::load_agents;
+use karta_core::SecretStore;
+use karta_core::config::{AgentDef, load_agents};
+use karta_core::secret::parse_handle;
+use karta_scheduler::Scheduler;
 
 use super::TOOL_NAMES;
-use crate::team::{self, TeamSpec};
-use crate::{Onboard, ui};
+use crate::team::{self, MemberSpec, TeamSpec};
+use crate::{Onboard, change, ui};
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     let ws = ob.cfg.workspace_dir();
@@ -18,10 +21,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        let i = ui::select("What now?", &["Keep them".into(), "Design a new team".into()], 0)?;
-        if i == 0 {
-            return Ok(());
-        }
+        let i = ui::select("What now?", &["Keep them".into(), "Change the team (describe it)".into()], 0)?;
+        return if i == 0 { Ok(()) } else { change(ob, &existing).await };
     }
     let i = ui::select(
         "One agent, or a team?",
@@ -44,9 +45,77 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Change a team that works, without replacing anyone who stays.
+async fn change(ob: &Onboard, agents: &[AgentDef]) -> anyhow::Result<()> {
+    let (ws, state) = (ob.cfg.workspace_dir(), ob.paths.state_dir());
+    let old = change::describe(agents);
+    let owner = std::fs::read_to_string(ws.join("memory").join("USER.md")).unwrap_or_default();
+    let (p, model) = (ob.provider().await?, ob.cfg.models.resolve("main"));
+    loop {
+        ui::info("For example: add someone who writes my newsletter. Enter alone leaves the team as it is.");
+        let wish = ui::input_allow_empty("What should change?")?;
+        if wish.trim().is_empty() {
+            return Ok(());
+        }
+        println!("  Working out the changes…");
+        let new = match change::propose(&p, &model, &old, &owner, wish.trim(), &state).await {
+            Ok(new) => new,
+            Err(e) => {
+                ui::warn(&format!("that didn't work: {e:#}"));
+                continue;
+            }
+        };
+        let Some(text) = change::diff(&old, &new) else {
+            ui::info("I found nothing to change. Try saying it differently.");
+            continue;
+        };
+        println!("\n{text}\n");
+        let have = ob.vault()?.list().await?;
+        let has_bot = |m: &MemberSpec| {
+            let own = agents.iter().find(|a| a.file.name == m.name);
+            let own = own.and_then(|a| a.file.telegram_bot.as_deref()).and_then(parse_handle);
+            let default = format!("telegram/{}", m.name);
+            have.iter().any(|h| h.name == own.unwrap_or(&default))
+        };
+        // Before the first bot is made, any agent can be the lead: it gets that bot.
+        let lead_works = old.members.iter().any(|m| m.lead && has_bot(m));
+        let blocked = new.members.iter().find(|m| m.lead && lead_works && !has_bot(m));
+        if let Some(m) = blocked {
+            ui::warn(&format!(
+                "{0} would become the lead, and the lead needs its own bot first. Add {0} as a member, give it a bot with `karta onboard telegram`, and then make it the lead.",
+                m.name
+            ));
+        } else if let Some(n) = crate::bots::note(new.members.iter().filter(|m| !has_bot(m)).count(), &state)
+        {
+            ui::info(&n);
+        }
+        let mut ways = vec!["Change it".to_string()];
+        ways.retain(|_| blocked.is_none());
+        ways.extend(["Say it differently".into(), "Leave the team as it is".into()]);
+        match ways[ui::select("Change the team like this?", &ways, 0)?].as_str() {
+            "Change it" => {
+                change::apply(&ws, &Scheduler::open(state.join("schedule.json")), &old, &new)?;
+                ui::ok("the team is changed");
+                if new.members.iter().any(|m| !has_bot(m)) {
+                    ui::info("`karta onboard telegram` gives the new ones their own bot.");
+                }
+                let lead = |t: &TeamSpec| t.members.iter().find(|m| m.lead).map(|m| m.name.clone());
+                if ob.cfg.telegram.group.is_some() && lead(&old) != lead(&new) {
+                    ui::info("Your group needs the new lead as an admin: `karta onboard group`.");
+                }
+                return Ok(());
+            }
+            "Say it differently" => {}
+            _ => {
+                ui::info("OK, the team stays as it is.");
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// How many members have no bot yet.
 async fn new_bots(ob: &Onboard, spec: &TeamSpec) -> anyhow::Result<usize> {
-    use karta_core::SecretStore;
     let have: Vec<String> = ob.vault()?.list().await?.into_iter().map(|m| m.name).collect();
     Ok(spec.members.iter().filter(|m| !have.contains(&format!("telegram/{}", m.name))).count())
 }
