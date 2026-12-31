@@ -195,6 +195,10 @@ struct Env {
 impl Env {
     /// Fake services and empty folders; nothing set up yet.
     async fn bare() -> Self {
+        Self::in_folder(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn in_folder(dir: tempfile::TempDir) -> Self {
         let w = Shared::default();
         let app = Router::new()
             .route("/v1/chat/completions", post(llm))
@@ -215,7 +219,6 @@ impl Env {
         tokio::spawn(async move { axum::serve(l, app).await });
         let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
-        let dir = tempfile::tempdir().unwrap();
         Env { w, dir, gateway, api }
     }
 
@@ -240,7 +243,11 @@ impl Env {
 
     /// Two agents with bots, and more lines for `[gateway]`.
     async fn with(gateway: &str) -> Self {
-        let e = Self::bare().await;
+        Self::bare().await.set_up(gateway).await
+    }
+
+    async fn set_up(self, gateway: &str) -> Self {
+        let e = self;
         let ws = e.dir.path().join("ws");
         e.cli(&["init", "--workspace", ws.to_str().unwrap()], "").await;
         for (name, value) in
@@ -1438,6 +1445,59 @@ async fn onboarding_without_questions() {
     e.say(OWNER, "ask scout");
     e.expect("scout replied").await;
     stop(karta).await;
+}
+
+/// The real thing: systemd, sudo and systemd-creds. It installs a service on
+/// this machine and removes it again, so it runs only when asked to (in CI).
+#[tokio::test]
+#[ignore = "installs a service; needs KARTA_REAL_SERVICE=1"]
+async fn a_sealed_service_answers() {
+    const UNIT: &str = "/etc/systemd/system/karta.service";
+    const CREDENTIAL: &str = "/etc/karta/vault-key.cred";
+    assert!(std::env::var_os("KARTA_REAL_SERVICE").is_some(), "set KARTA_REAL_SERVICE=1");
+    for f in [UNIT, CREDENTIAL, "/usr/local/bin/karta"] {
+        assert!(!std::path::Path::new(f).exists(), "{f}: this machine has a Karta of its own");
+    }
+    struct CleanUp;
+    impl Drop for CleanUp {
+        fn drop(&mut self) {
+            let script = format!(
+                "journalctl -u karta --no-pager | tail -40; systemctl disable --now karta; \
+                 rm -f {UNIT} {CREDENTIAL} /usr/local/bin/karta; systemctl daemon-reload"
+            );
+            let _ = std::process::Command::new("sudo").args(["sh", "-c", &script]).status();
+        }
+    }
+
+    // Not in /tmp: the service has one of its own.
+    let folder = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+    let e = Env::in_folder(folder).await.set_up("").await;
+    let config = e.home().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"))).unwrap();
+    let answers = e.dir.path().join("answers.toml");
+    std::fs::write(&answers, "system_changes = true\nseal_vault_key = true\n").unwrap();
+    let _clean_up = CleanUp;
+
+    // `service` alone seals too, as it always did.
+    let out = e.cli(&["onboard", "--non-interactive", answers.to_str().unwrap(), "service"], "").await;
+    assert!(out.contains("vault key sealed"), "{out}");
+    assert!(!e.home().join("vault.key").exists());
+    assert!(std::fs::read_to_string(UNIT).unwrap().contains("LoadCredentialEncrypted=karta-vault-key:"));
+    e.say(OWNER, "hello");
+    e.expect("echo: hello").await;
+
+    // As after a reboot: only the sealed key is left.
+    let restart = Command::new("sudo").args(["systemctl", "restart", "karta"]).status().await.unwrap();
+    assert!(restart.success());
+    e.say(OWNER, "still there?");
+    e.expect("echo: still there?").await;
+
+    // Installing it again keeps the sealed key.
+    let out = e.cli(&["onboard", "--non-interactive", answers.to_str().unwrap(), "service"], "").await;
+    assert!(out.contains("karta is running") && out.contains("sealed already"), "{out}");
+    e.say(OWNER, "and now?");
+    e.expect("echo: and now?").await;
 }
 
 /// Run `karta <args>` in a terminal next to a service that runs, with sudo and
