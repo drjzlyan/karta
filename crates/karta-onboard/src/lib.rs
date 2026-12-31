@@ -7,13 +7,15 @@
 
 pub mod bots;
 pub mod doctor;
+pub mod loaded;
 pub mod steps;
 pub mod team;
 pub mod ui;
 pub mod unattended;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -29,6 +31,7 @@ use secrecy::SecretString;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
     System,
+    Browser,
     Workspace,
     Provider,
     Models,
@@ -40,11 +43,14 @@ pub enum Step {
     Link,
     Verify,
     Service,
+    /// Last: afterwards everything that needs the vault needs sudo.
+    Seal,
 }
 
 impl Step {
-    pub const ALL: [Step; 12] = [
+    pub const ALL: [Step; 14] = [
         Step::System,
+        Step::Browser,
         Step::Workspace,
         Step::Provider,
         Step::Models,
@@ -56,11 +62,13 @@ impl Step {
         Step::Link,
         Step::Verify,
         Step::Service,
+        Step::Seal,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Step::System => "system",
+            Step::Browser => "browser",
             Step::Workspace => "workspace",
             Step::Provider => "provider",
             Step::Models => "models",
@@ -72,12 +80,14 @@ impl Step {
             Step::Link => "link",
             Step::Verify => "verify",
             Step::Service => "service",
+            Step::Seal => "seal",
         }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Step::System => "System checks",
+            Step::Browser => "Chrome for screenshots",
             Step::Workspace => "Home, vault and workspace",
             Step::Provider => "AI provider",
             Step::Models => "Choose models",
@@ -89,12 +99,16 @@ impl Step {
             Step::Link => "Link your phone",
             Step::Verify => "End-to-end test",
             Step::Service => "Always-on service",
+            Step::Seal => "Seal the vault key",
         }
     }
 
     /// Steps that read or save keys.
     fn needs_vault(self) -> bool {
-        !matches!(self, Step::System | Step::Profile | Step::Tailscale | Step::Service)
+        !matches!(
+            self,
+            Step::System | Step::Browser | Step::Profile | Step::Tailscale | Step::Service | Step::Seal
+        )
     }
 
     pub fn parse(s: &str) -> Option<Step> {
@@ -111,7 +125,17 @@ pub struct Onboard {
     pub dry_run: bool,
     /// Logs in to Tailscale when nobody can open the link.
     pub auth_key: Option<SecretString>,
+    /// Changes this machine.
     pub runner: Arc<dyn Runner>,
+    /// Only looks, so it is real in a dry run too.
+    pub reader: Arc<dyn Runner>,
+    /// How long a started service gets before it is looked at, and looked at
+    /// again. Together more than its RestartSec.
+    waits: [Duration; 2],
+    /// What the running service has read; `None` if there is none.
+    loaded: Arc<Mutex<Option<loaded::Loaded>>>,
+    /// The owner agreed to stopping the service for a moment.
+    may_pause: Arc<AtomicBool>,
 }
 
 impl Onboard {
@@ -122,7 +146,17 @@ impl Onboard {
             KartaConfig::new(&paths.home)
         };
         let runner: Arc<dyn Runner> = if dry_run { Arc::new(DryRunner) } else { Arc::new(SystemRunner) };
-        Ok(Self { paths, cfg, dry_run, auth_key: None, runner })
+        Ok(Self {
+            paths,
+            cfg,
+            dry_run,
+            auth_key: None,
+            runner,
+            reader: Arc::new(SystemRunner),
+            waits: [Duration::from_secs(3), Duration::from_secs(10)],
+            loaded: Default::default(),
+            may_pause: Default::default(),
+        })
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -147,12 +181,12 @@ impl Onboard {
     /// Read-only commands always run for real, even in dry-run mode.
     pub async fn probe(&self, program: &str, args: &[&str]) -> Option<Output> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        SystemRunner.run(program, &args, Duration::from_secs(15)).await.ok()
+        self.reader.run(program, &args, Duration::from_secs(15)).await.ok()
     }
 
     /// Tailscale wrapper for read-only queries (always real).
     pub fn ts_read(&self) -> Tailscale<Arc<dyn Runner>> {
-        Tailscale::with_runner(Arc::new(SystemRunner) as Arc<dyn Runner>)
+        Tailscale::with_runner(self.reader.clone())
     }
 
     /// Tailscale wrapper for changes (dry-run aware).
@@ -286,7 +320,10 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         return rerun_with_sudo(&only, dry_run);
     }
     let mut ob = Onboard::new(paths, dry_run)?;
-    let mut steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
+    let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
+    if steps::service_active(&ob).await {
+        ob.loaded_now().await;
+    }
     println!(
         "Karta onboarding{}. You can stop at any time and re-run a single step later with `karta onboard <step>`.",
         if dry_run {
@@ -295,27 +332,39 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
             ""
         }
     );
+    let result = walk(&mut ob, steps).await;
+    // Also after a failure: what the steps before it saved is saved.
+    let restart = ob.restart_if_needed().await;
+    result?;
+    restart?;
+    println!("\nDone. Run `karta doctor` any time to re-check the setup.");
+    Ok(())
+}
+
+async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
     let mut i = 0;
     while let Some(&step) = steps.get(i) {
         let total = steps.len();
         ui::heading(i + 1, total, step.title());
         let r = match step {
-            Step::System => steps::system::run(&mut ob).await,
-            Step::Workspace => steps::workspace::run(&mut ob).await,
-            Step::Provider => steps::provider::run(&mut ob).await,
-            Step::Models => steps::models::run(&mut ob).await,
-            Step::Profile => steps::profile::run(&mut ob).await,
+            Step::System => steps::system::run(ob).await,
+            Step::Browser => steps::browser::run(ob).await,
+            Step::Workspace => steps::workspace::run(ob).await,
+            Step::Provider => steps::provider::run(ob).await,
+            Step::Models => steps::models::run(ob).await,
+            Step::Profile => steps::profile::run(ob).await,
             // These need models; the others can be done first.
-            Step::Team | Step::Verify | Step::Service if ob.cfg.models.ready().is_err() => {
+            Step::Team | Step::Verify | Step::Service | Step::Seal if ob.cfg.models.ready().is_err() => {
                 ob.cfg.models.ready()
             }
-            Step::Team => steps::team::run(&mut ob).await,
-            Step::Tailscale => steps::tailscale::run(&mut ob).await,
-            Step::Telegram => steps::telegram::run(&mut ob).await,
-            Step::Group => steps::group::run(&mut ob).await,
-            Step::Link => steps::link::run(&mut ob).await,
-            Step::Verify => steps::verify::run(&mut ob).await,
-            Step::Service => steps::service::run(&mut ob).await,
+            Step::Team => steps::team::run(ob).await,
+            Step::Tailscale => steps::tailscale::run(ob).await,
+            Step::Telegram => steps::telegram::run(ob).await,
+            Step::Group => steps::group::run(ob).await,
+            Step::Link => steps::link::run(ob).await,
+            Step::Verify => steps::verify::run(ob).await,
+            Step::Service => steps::service::run(ob).await,
+            Step::Seal => steps::seal::run(ob).await,
         };
         hand_back(&ob.paths);
         if let Err(e) = r {
@@ -338,7 +387,6 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
         }
         i += 1;
     }
-    println!("\nDone. Run `karta doctor` any time to re-check the setup.");
     Ok(())
 }
 
@@ -397,5 +445,15 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(etc.join("index.html")).unwrap(), "root's");
         assert!(!ws.join(".karta-hello").exists());
+    }
+
+    #[test]
+    fn names_of_steps_keep_working() {
+        for (name, step) in [("browser", Step::Browser), ("seal", Step::Seal), ("synthetic", Step::Provider)]
+        {
+            assert_eq!(Step::parse(name), Some(step));
+        }
+        assert!(Step::ALL.iter().all(|s| Step::parse(s.name()) == Some(*s)));
+        assert_eq!(Step::ALL.last(), Some(&Step::Seal), "later steps would need sudo");
     }
 }

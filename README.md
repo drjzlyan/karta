@@ -31,9 +31,11 @@ sudo systemctl restart karta
 
 If you installed from source, the program is `~/.cargo/bin/karta` instead. Your agents, keys and memory stay as they are.
 
-`onboard` asks for everything: AI provider and its key, models, a few words about you, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, and the systemd service. Run a single step again with `karta onboard <step>`:
+`onboard` asks for everything: AI provider and its key, models, a few words about you, one agent or a team made from your description, Tailscale, a Telegram bot per agent, an optional group with all of them, linking your phone, an end-to-end test, the systemd service, and sealing the vault key. Run a single step again with `karta onboard <step>`:
 
-`system` `workspace` `synthetic` `models` `profile` `team` `tailscale` `telegram` `group` `link` `verify` `service`
+`system` `browser` `workspace` `provider` `models` `profile` `team` `tailscale` `telegram` `group` `link` `verify` `service` `seal`
+
+`seal` lets only the service and root open your keys. It comes last because `karta onboard` needs sudo afterwards. If Karta is running, setup asks for a restart only when something has changed.
 
 `--dry-run` prints system commands instead of running them. Your answers are still saved.
 

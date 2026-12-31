@@ -1440,6 +1440,88 @@ async fn onboarding_without_questions() {
     stop(karta).await;
 }
 
+/// Run `karta <args>` in a terminal next to a service that runs, with sudo and
+/// systemctl played by scripts. `answers`: question → keys; everything else
+/// gets Enter. Returns the screen, and what was done with sudo.
+async fn wizard(e: &Env, args: &[&str], answers: &[(&str, &str)]) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL)] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(bin.join("active"), "").unwrap();
+    std::fs::write(bin.join("sudo.log"), "").unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.args(args).env("KARTA_HOME", e.home()).env("STUBS", &bin).env("TERM", "xterm");
+    cmd.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    let term = rexpect::process::PtyProcess::new(cmd).unwrap();
+    let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = output.clone();
+    std::thread::spawn(move || {
+        let mut b = [0; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
+            sink.lock().unwrap().extend_from_slice(&b[..n]);
+        }
+    });
+    let mut press = |keys: &str| std::io::Write::write_all(&mut keyboard, keys.as_bytes()).unwrap();
+    let (mut all, mut answered) = (String::new(), 0);
+    let start = Instant::now();
+    while matches!(term.status(), Some(rexpect::process::wait::WaitStatus::StillAlive)) {
+        assert!(start.elapsed() < Duration::from_secs(40), "stuck. Screen:\n{}", plain(&all));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        if now != all {
+            all = now;
+            continue;
+        }
+        if let Some(q) = open_question(&plain(&all[answered..])) {
+            let keys = answers.iter().find(|(k, _)| q.contains(k)).map(|(_, a)| *a).unwrap_or_default();
+            answered = all.len();
+            press(keys);
+            if keys != "n" && keys != "y" {
+                press("\r");
+            }
+        }
+    }
+    let screen = plain(&String::from_utf8_lossy(&output.lock().unwrap()));
+    (screen, std::fs::read_to_string(bin.join("sudo.log")).unwrap())
+}
+
+#[tokio::test]
+async fn the_wizard_restarts_only_for_a_change() {
+    const RESTART: &str = "Karta must restart to use this";
+    let e = Env::new().await;
+    let restarts = |sudo: &str| sudo.matches("systemctl restart karta").count();
+
+    // Karta reads this again by itself.
+    let (screen, sudo) = wizard(&e, &["onboard", "profile"], &[("call you", "Kim")]).await;
+    assert!(screen.contains("Done.") && !screen.contains(RESTART) && restarts(&sudo) == 0, "{screen}");
+
+    let models = e.home().join("config.toml");
+    let one = std::fs::read_to_string(&models).unwrap();
+    let start = one.find("[models]").unwrap();
+    let one = format!(
+        "{}[models]\nmain = \"hf:a/b\"\nsmall = \"hf:a/b\"\nvision = \"hf:a/b\"\nbackground = \"hf:a/b\"\nembedding = \"none\"\n",
+        &one[..start]
+    );
+    std::fs::write(&models, one).unwrap();
+    let (screen, sudo) = wizard(&e, &["onboard", "models"], &[]).await;
+    assert!(screen.contains("Done.") && !screen.contains(RESTART) && restarts(&sudo) == 0, "{screen}");
+
+    let other = [("Model for all tasks", "\x1b[B")];
+    let (screen, sudo) = wizard(&e, &["onboard", "models"], &[other[0], (RESTART, "n")]).await;
+    assert!(screen.contains("sudo systemctl restart karta") && restarts(&sudo) == 0, "{screen}");
+    let (screen, sudo) = wizard(&e, &["onboard", "models"], &other).await;
+    assert!(screen.contains("runs with the new settings") && restarts(&sudo) == 1, "{screen}");
+
+    // Two steps that need it stopped: one question, and no restart at the end.
+    let (screen, sudo) = wizard(&e, &["onboard", "group", "link"], &[("Set up a Telegram group", "y")]).await;
+    assert!(!screen.contains(RESTART) && restarts(&sudo) == 0, "{screen}");
+}
+
 /// Setup stops the service while it uses the bots itself. Leaving it half-way
 /// must not leave the bots silent.
 #[tokio::test]

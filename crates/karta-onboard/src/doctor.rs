@@ -115,7 +115,7 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
         karta_tools::find_browser().is_some(),
         Level::Warn,
         "Chrome or Chromium",
-        "`karta onboard system` (screenshots and browser tools)",
+        "`karta onboard browser` (screenshots and browser tools)",
     );
 
     let agents = match load_agents(&cfg.agents_dir()) {
@@ -316,7 +316,7 @@ fn plain_key(home: &std::path::Path, can_seal: bool) -> Option<Check> {
     (can_seal && home.join("vault.key").is_file()).then(|| Check {
         level: Level::Warn,
         what: "the vault key is a plain file on this machine".into(),
-        fix: "`karta onboard service` can seal it".into(),
+        fix: "`karta onboard seal` seals it".into(),
     })
 }
 
