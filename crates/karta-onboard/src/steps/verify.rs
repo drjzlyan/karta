@@ -98,6 +98,8 @@ async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Ori
 
     // 3. Preview.
     let dir = ob.cfg.workspace_dir().join("projects").join("karta-hello");
+    // Agents can write here, also a link that leads somewhere else.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)?;
     std::fs::write(
         dir.join("index.html"),

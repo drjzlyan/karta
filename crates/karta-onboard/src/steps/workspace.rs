@@ -1,10 +1,15 @@
 //! Step 2: ~/.karta, the vault key and the workspace folders.
 
-use karta_core::config::expand_tilde;
+use karta_core::config::{OLD_WORKSPACE, expand_tilde};
 
 use crate::{Onboard, ui};
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
+    if !ob.paths.config_file().exists() && expand_tilde(OLD_WORKSPACE).join("agents").is_dir() {
+        ui::info(&format!(
+            "{OLD_WORKSPACE} has agents from an earlier install. To use them, enter that folder."
+        ));
+    }
     let ws = ui::input("Workspace folder (where agents work)", &ob.cfg.workspace)?;
     ob.cfg.workspace = ws;
     create(ob)

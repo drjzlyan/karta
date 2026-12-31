@@ -7,10 +7,13 @@ use super::which;
 use crate::{Onboard, ui};
 
 pub fn unit(user: &str, home: &str, workspace: &str, exec: &str, sealed: bool) -> String {
+    // One path if the workspace is the Karta folder or in it.
+    let beside = !std::path::Path::new(workspace).starts_with(home);
+    let more = if beside { format!(" -{workspace}") } else { String::new() };
     format!(
         "[Unit]\nDescription=Karta always-on agent\nAfter=network-online.target tailscaled.service\nWants=network-online.target\n\n\
          [Service]\nUser={user}\nEnvironment=KARTA_HOME={home}\n{cred}ExecStart={exec} run\nRestart=always\nRestartSec=5\nTimeoutStopSec=30\n\
-         NoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={home} -{workspace}\nPrivateTmp=yes\nUMask=0077\n\n\
+         NoNewPrivileges=yes\nProtectSystem=strict\nReadWritePaths={home}{more}\nPrivateTmp=yes\nUMask=0077\n\n\
          [Install]\nWantedBy=multi-user.target\n",
         cred = if sealed {
             format!("LoadCredentialEncrypted=karta-vault-key:{}\n", karta_vault::SEALED_KEY_PATH)
@@ -114,6 +117,12 @@ mod tests {
         let u = super::unit("kim", "/home/d/.karta", "/home/d/karta-workspace", "/usr/local/bin/karta", true);
         assert!(u.contains("LoadCredentialEncrypted=karta-vault-key:/etc/karta/vault-key.cred"));
         assert!(u.contains("ReadWritePaths=/home/d/.karta -/home/d/karta-workspace"));
+        for ws in ["/home/d/.karta", "/home/d/.karta/work"] {
+            assert!(
+                super::unit("d", "/home/d/.karta", ws, "/k", false)
+                    .contains("ReadWritePaths=/home/d/.karta\n")
+            );
+        }
         assert!(!super::unit("d", "/h", "/w", "/k", false).contains("LoadCredential"));
     }
 }

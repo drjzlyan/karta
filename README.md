@@ -96,7 +96,7 @@ There you can see and change agents (character, model, tools, skills, checklist,
 - **Schedule**: reminders and recurring tasks. Put a checklist in `agents/<name>/HEARTBEAT.md` and set `heartbeat_minutes` to have an agent look at it regularly.
 
 ```toml
-# <workspace>/mcp.toml
+# ~/.karta/mcp.toml
 [servers.github]
 url = "https://api.githubcopilot.com/mcp/"
 auth = "secret://github"     # the key needs the scope "github"
@@ -106,11 +106,15 @@ approve = "writes"           # writes (default) | always | never
 ## Where things are
 
 ```
-~/.karta/                config.toml, vault.enc, state/ (memory.db, audit.jsonl, turns.jsonl)
-~/karta-workspace/       agents/<name>/{agent.toml,SOUL.md}, skills/, memory/USER.md, mcp.toml, projects/
+~/.karta/
+  config.toml, sites.toml, vault.enc
+  state/                 memory.db, audit.jsonl, turns.jsonl
+  agents/<name>/         agent.toml, SOUL.md
+  skills/, memory/USER.md, mcp.toml
+  projects/              where your agents work
 ```
 
-Back up both folders. If you sealed the vault key with `systemd-creds`, it only opens on that machine: keep the original keys somewhere else too.
+Back up this folder. Agents and their commands get only `projects/` and `skills/` of it. Installs from before v0.1.0-rc.10 keep the last three lines in `~/karta-workspace/`: back up both. If you sealed the vault key with `systemd-creds`, it only opens on that machine: keep the original keys somewhere else too.
 
 ## Safety, and its limits
 

@@ -522,4 +522,33 @@ mod tests {
         assert!(ok && out.contains("child"), "{out}");
         assert!(out.contains("Seccomp:\t2"), "{out}");
     }
+
+    /// A new install has the vault, the agents and their projects in one folder.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_folder_hides_the_vault_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join(".karta");
+        let (ws, skills) = (home.join("projects"), home.join("skills"));
+        let hidden = ["vault.key", "config.toml", "sites.toml", "agents/main/SOUL.md"];
+        for f in hidden.into_iter().chain(["skills/s/SKILL.md", "projects/p/a.txt"]) {
+            std::fs::create_dir_all(home.join(f).parent().unwrap()).unwrap();
+            std::fs::write(home.join(f), "k").unwrap();
+        }
+        let sb = detect_sandbox(&home.join("state"), std::slice::from_ref(&skills), Network::Shared);
+        if !sb.isolated() {
+            assert!(std::env::var_os("KARTA_REQUIRE_SANDBOX").is_none(), "bubblewrap must work here");
+            return;
+        }
+        let works = async |script: String| {
+            let limit = Duration::from_secs(20);
+            run(sb.as_ref(), &script, &ws, &ws, &BTreeMap::new(), limit, None).await.unwrap().status.success()
+        };
+        for f in hidden {
+            assert!(!works(format!("cat {}/{f}", home.display())).await, "{f}");
+            assert!(!works(format!("cat ../{f}")).await, "../{f}");
+        }
+        assert!(works("cat p/a.txt ../skills/s/SKILL.md && touch p/b.txt".into()).await);
+        assert!(!works("touch ../skills/s/x".into()).await);
+    }
 }

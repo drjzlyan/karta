@@ -44,8 +44,9 @@ enum Cmd {
     },
     /// Without questions: create ~/.karta, the vault key, the workspace and one agent.
     Init {
-        #[arg(long, default_value = "~/karta-workspace")]
-        workspace: String,
+        /// Where agents, skills, memory and projects go. Default: the Karta folder itself.
+        #[arg(long)]
+        workspace: Option<String>,
     },
     /// Run every agent's Telegram bot (the always-on service).
     Run,
@@ -182,7 +183,7 @@ async fn main() -> anyhow::Result<()> {
 /// Returns false when the command worked but found problems.
 async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
     match cmd {
-        Cmd::Init { workspace } => init(&paths, &workspace),
+        Cmd::Init { workspace } => init(&paths, workspace),
         Cmd::Run => {
             if daemon::run(paths).await? {
                 // Start over in place: the same process for systemd, and a newly
@@ -294,14 +295,15 @@ async fn dispatch(paths: KartaPaths, cmd: Cmd) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn init(paths: &KartaPaths, workspace: &str) -> anyhow::Result<()> {
+fn init(paths: &KartaPaths, workspace: Option<String>) -> anyhow::Result<()> {
     std::fs::create_dir_all(&paths.home)?;
     let cfg_path = paths.config_file();
     let cfg = if cfg_path.exists() {
         println!("• config exists: {}", cfg_path.display());
         KartaConfig::load(&cfg_path)?
     } else {
-        let cfg = KartaConfig { workspace: workspace.to_string(), ..Default::default() };
+        let mut cfg = KartaConfig::new(&paths.home);
+        cfg.workspace = workspace.unwrap_or(cfg.workspace);
         cfg.save(&cfg_path)?;
         println!("• wrote {}", cfg_path.display());
         cfg

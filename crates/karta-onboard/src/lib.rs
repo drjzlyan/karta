@@ -12,6 +12,7 @@ pub mod team;
 pub mod ui;
 pub mod unattended;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -118,7 +119,7 @@ impl Onboard {
         let cfg = if paths.config_file().exists() {
             KartaConfig::load(&paths.config_file())?
         } else {
-            KartaConfig::default()
+            KartaConfig::new(&paths.home)
         };
         let runner: Arc<dyn Runner> = if dry_run { Arc::new(DryRunner) } else { Arc::new(SystemRunner) };
         Ok(Self { paths, cfg, dry_run, auth_key: None, runner })
@@ -187,33 +188,46 @@ impl Onboard {
 pub fn hand_back(paths: &KartaPaths) {
     let id = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n != 0);
     let (Some(uid), Some(gid)) = (id("SUDO_UID"), id("SUDO_GID")) else { return };
-    let mut roots = vec![paths.home.clone()];
-    if let Ok(cfg) = KartaConfig::load(&paths.config_file()) {
-        let ws = cfg.workspace_dir();
-        give(&ws, uid, gid);
-        give(&ws.join("projects"), uid, gid);
-        give(&ws.join("mcp.toml"), uid, gid);
-        roots.extend(
-            ["agents", "retired-agents", "skills", "memory", "projects/karta-hello"].map(|d| ws.join(d)),
-        );
-    }
-    while let Some(p) = roots.pop() {
+    let ws = KartaConfig::load(&paths.config_file()).ok().map(|cfg| cfg.workspace_dir());
+    for p in to_hand_back(&paths.home, ws.as_deref()) {
         give(&p, uid, gid);
+    }
+}
+
+/// `workspace` is `None` if config.toml can't be read. It may be `home` itself,
+/// or inside it.
+fn to_hand_back(home: &Path, workspace: Option<&Path>) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![home.to_path_buf()];
+    let mut skip = Vec::new();
+    if let Some(ws) = workspace {
+        found.extend(["", "projects", "mcp.toml", "team.toml"].map(|f| ws.join(f)));
+        folders.extend(["agents", "retired-agents", "skills", "memory"].map(|d| ws.join(d)));
+        // An agent could have put a link to any other folder here.
+        let page = ws.join("projects/karta-hello");
+        folders.extend(page.symlink_metadata().is_ok_and(|m| m.is_dir()).then_some(page));
+        skip.extend([ws, home].iter().filter_map(|d| d.join("projects").canonicalize().ok()));
+    }
+    while let Some(p) = folders.pop() {
         let Ok(dir) = std::fs::read_dir(&p) else { continue };
+        found.push(p);
         for e in dir.flatten() {
+            let path = e.path();
             // `file_type` doesn't follow links, so this stays inside.
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                roots.push(e.path());
-            } else {
-                give(&e.path(), uid, gid);
-            }
+            let inside = e.file_type().is_ok_and(|t| t.is_dir())
+                && match workspace {
+                    Some(_) => !path.canonicalize().is_ok_and(|p| skip.contains(&p)),
+                    None => e.file_name() != "projects",
+                };
+            if inside { folders.push(path) } else { found.push(path) }
         }
     }
+    found
 }
 
 /// Change the owner of one root-owned file. Links are not followed, and a file
 /// with a second name elsewhere is left alone.
-fn give(p: &std::path::Path, uid: u32, gid: u32) {
+fn give(p: &Path, uid: u32, gid: u32) {
     use std::os::unix::fs::MetadataExt;
     let Ok(m) = std::fs::symlink_metadata(p) else { return };
     if m.uid() == 0
@@ -307,4 +321,55 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::R
     }
     println!("\nDone. Run `karta doctor` any time to re-check the setup.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projects_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let fill = |ws: &Path| {
+            for f in ["agents/main/agent.toml", "projects/shop/index.html", "projects/karta-hello/index.html"]
+            {
+                std::fs::create_dir_all(ws.join(f).parent().unwrap()).unwrap();
+                std::fs::write(ws.join(f), "x").unwrap();
+            }
+        };
+        let (inside, beside, link) = (home.join("work"), root.join("ws"), root.join("link"));
+        for ws in [&home, &inside, &beside] {
+            fill(ws);
+        }
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        std::fs::write(home.join("config.toml"), "").unwrap();
+
+        for ws in [&home, &inside, &beside, &link] {
+            let all = to_hand_back(&home, Some(ws));
+            let has = |p: PathBuf| {
+                all.iter().any(|a| a.canonicalize().is_ok_and(|a| a == p.canonicalize().unwrap()))
+            };
+            assert!(has(home.join("config.toml")));
+            for f in ["", "agents/main/agent.toml", "projects", "projects/karta-hello/index.html"] {
+                assert!(has(ws.join(f)), "{} has no {f:?}: {all:?}", ws.display());
+            }
+            assert!(!has(ws.join("projects/shop")), "{}: {all:?}", ws.display());
+        }
+
+        // config.toml can't be read: it isn't known which folder it is.
+        let all = to_hand_back(&home, None);
+        assert!(all.contains(&home.join("config.toml")) && all.contains(&home.join("projects")));
+        assert!(!all.iter().any(|p| p.ends_with("shop")), "{all:?}");
+
+        // Agents can write in projects/, also a link to a folder of root's.
+        let page = home.join("projects/karta-hello");
+        std::fs::remove_dir_all(&page).unwrap();
+        let etc = root.join("etc");
+        std::fs::create_dir(&etc).unwrap();
+        std::fs::write(etc.join("shadow"), "").unwrap();
+        std::os::unix::fs::symlink(&etc, &page).unwrap();
+        assert!(!to_hand_back(&home, Some(&home)).iter().any(|p| p.ends_with("shadow")));
+    }
 }

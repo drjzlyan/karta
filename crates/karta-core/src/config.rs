@@ -5,9 +5,9 @@
 //!   config.toml        global settings (provider, models, telegram owners)
 //!   vault.enc          encrypted secrets
 //!   vault.key          vault key in dev; on Ubuntu it comes from systemd-creds
-//! <workspace> (default ~/karta-workspace)/
+//! <workspace> (default $KARTA_HOME; ~/karta-workspace in older installs)/
 //!   agents/<name>/agent.toml + SOUL.md
-//!   projects/          where agents do their work
+//!   projects/          where agents do their work, the only folder they can write to
 //! ```
 
 use std::collections::BTreeMap;
@@ -304,7 +304,8 @@ impl AutomationConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KartaConfig {
-    #[serde(default = "default_workspace")]
+    /// Filled in by [`KartaConfig::load`] if the file doesn't name it.
+    #[serde(default)]
     pub workspace: String,
     #[serde(default)]
     pub provider: ProviderConfig,
@@ -320,14 +321,28 @@ pub struct KartaConfig {
     pub network: NetworkConfig,
 }
 
-fn default_workspace() -> String {
-    "~/karta-workspace".into()
+/// The workspace folder of installs from before everything was in one folder.
+pub const OLD_WORKSPACE: &str = "~/karta-workspace";
+
+/// `path` as the owner would write it: with `~/` if it is in `user_home`.
+fn as_written(path: &Path, user_home: &Path) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    match path.strip_prefix(user_home) {
+        Ok(rest) if rest != Path::new("") => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    }
+}
+
+/// The workspace of an install in `home` whose config.toml doesn't name it.
+fn missing_workspace(home: &Path, user_home: &Path) -> String {
+    let old = OLD_WORKSPACE.trim_start_matches("~/");
+    if user_home.join(old).is_dir() { OLD_WORKSPACE.into() } else { as_written(home, user_home) }
 }
 
 impl Default for KartaConfig {
     fn default() -> Self {
         Self {
-            workspace: default_workspace(),
+            workspace: "~/.karta".into(),
             provider: ProviderConfig::default(),
             models: ModelsConfig::default(),
             telegram: TelegramConfig::default(),
@@ -339,9 +354,18 @@ impl Default for KartaConfig {
 }
 
 impl KartaConfig {
+    /// The settings of a new install in `home`: everything is in that folder.
+    pub fn new(home: &Path) -> Self {
+        Self { workspace: as_written(home, &home_dir()), ..Default::default() }
+    }
+
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let raw = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+        let mut cfg: Self = toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        if cfg.workspace.trim().is_empty() {
+            cfg.workspace = missing_workspace(path.parent().unwrap_or(Path::new(".")), &home_dir());
+        }
+        Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -515,6 +539,30 @@ mod tests {
         assert_eq!(of("[automation]\nsleep_at = \"04:00\"\n"), quarter, "from before there was this");
         assert_eq!(of("[automation]\nlearn_after_minutes = 0\n"), None);
         assert_eq!(of("[automation]\nsleep_at = \"\"\n"), None, "the owner turned learning off");
+    }
+
+    #[test]
+    fn a_new_install_is_one_folder() {
+        assert_eq!(KartaConfig::new(Path::new("/srv/k")).workspace, "/srv/k");
+        let user = Path::new("/home/kim");
+        assert_eq!(as_written(Path::new("/home/kim/.karta"), user), "~/.karta");
+        assert_eq!(as_written(user, user), "/home/kim");
+        assert_eq!(as_written(Path::new("/home/kimono/k"), user), "/home/kimono/k");
+    }
+
+    #[test]
+    fn an_old_install_stays_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let (user, home) = (dir.path(), dir.path().join(".karta"));
+        assert_eq!(missing_workspace(&home, user), "~/.karta");
+        std::fs::create_dir(user.join("karta-workspace")).unwrap();
+        assert_eq!(missing_workspace(&home, user), "~/karta-workspace");
+        // A file that names the folder is right, whatever else exists.
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "workspace = \"/srv/agents\"\n").unwrap();
+        assert_eq!(KartaConfig::load(&file).unwrap().workspace, "/srv/agents");
+        std::fs::write(&file, "").unwrap();
+        assert!(!KartaConfig::load(&file).unwrap().workspace.is_empty());
     }
 
     #[test]

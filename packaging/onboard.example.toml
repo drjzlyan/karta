@@ -6,7 +6,8 @@
 # Keys never go in this file. Name an environment variable or a file instead:
 #   { env = "NAME" }   or   { file = "/run/secrets/name" }
 
-workspace = "~/karta-workspace"
+# Where agents, skills, memory and projects go. This is the default.
+# workspace = "~/.karta"
 
 # Yes to every change to this machine: missing packages, Tailscale, the
 # firewall rule, the systemd service. They use sudo, which must not ask for a
