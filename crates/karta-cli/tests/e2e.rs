@@ -1169,6 +1169,26 @@ async fn the_list_does_what_is_chosen() {
     assert!(screen.contains("saved; change it any time") && !not_wanted().contains("profile"), "{screen}");
     drop(term);
 
+    // A change that fails leaves everything as it was, also for the next step.
+    let config = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    term.until("What next?", &[]).await;
+    term.answer(&[("", "\x1b[A")]);
+    term.until("What do you want to change?", &[]).await;
+    term.answer(&[("", &DOWN.repeat(3))]);
+    let screen = term.until("What next?", &[("Workspace folder", "/dev/null/no")]).await;
+    assert!(screen.contains("workspace step failed"), "{screen}");
+    assert_eq!(std::fs::read_to_string(e.home().join("config.toml")).unwrap(), config);
+    // One without agents: they come first again.
+    let other = e.dir.path().join("other").display().to_string();
+    term.answer(&[("", "\x1b[A")]);
+    term.until("What do you want to change?", &[]).await;
+    term.answer(&[("", &DOWN.repeat(3))]);
+    term.until("Agent name", &[("Workspace folder", &other)]).await;
+    drop(term);
+    std::fs::write(e.home().join("config.toml"), config).unwrap();
+    let _ = std::fs::remove_file(e.home().join("state/restart-needed"));
+
     // What is done can be changed, with all the questions of that step.
     let mut term = Term::open(&e, &stubs, &["onboard"]);
     term.until("What next?", &[]).await;

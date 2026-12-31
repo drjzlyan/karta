@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
 use karta_channels::telegram::make_bot;
 use karta_core::SecretStore;
 use karta_core::config::load_agents;
@@ -239,9 +240,17 @@ async fn rest(ob: &mut Onboard) -> anyhow::Result<()> {
         }
     }
     loop {
+        ob.reload();
+        // A change may have taken away what the agents need, like the models
+        // of another provider. Then the rest has to wait.
+        if needs_part_one(ob).await {
+            part_one(ob).await?;
+        }
         let rows = rows(ob).await;
         println!();
-        if rows.open.is_empty() {
+        if rows.open.is_empty() && karta_vault::needs_sudo(&ob.paths.home) {
+            println!("Everything that can be seen without sudo is set up.");
+        } else if rows.open.is_empty() {
             println!("Everything is set up.");
         } else {
             println!("Your agents work already. What is still open makes them more useful:");
@@ -251,14 +260,34 @@ async fn rest(ob: &mut Onboard) -> anyhow::Result<()> {
         match all[ui::select("What next?", &labels, 0)?].1 {
             Choice::Later => break,
             Choice::AllOpen => all_open(ob).await?,
-            Choice::One(item) => {
-                NotWanted::load(&ob.paths).set(&ob.paths, item.name(), false)?;
-                set_up(ob, item).await;
-            }
+            Choice::One(item) => set_up(ob, item).await,
             Choice::Change => change(ob).await?,
         }
     }
     println!("\n`karta onboard` goes on here, and `karta doctor` checks the setup.");
+    Ok(())
+}
+
+/// Not the checks of the machine and the service: Karta works without them.
+async fn needs_part_one(ob: &Onboard) -> bool {
+    for s in PART_ONE {
+        if !matches!(s, Step::System | Step::Service) && state(ob, s).await.is_open() {
+            return true;
+        }
+    }
+    false
+}
+
+/// A step that Karta led through is over. Is it done, too?
+pub(crate) async fn finished(ob: &Onboard, step: Step) -> anyhow::Result<()> {
+    // The next one would only wait for a phone that can't come.
+    if matches!(step, Step::Tailscale | Step::Link) && !ob.dry_run && state(ob, step).await.is_open() {
+        anyhow::bail!("the step “{}” is still open", step.title());
+    }
+    // Who does it wants it.
+    for i in Item::ALL.into_iter().filter(|i| i.steps().contains(&step)) {
+        NotWanted::load(&ob.paths).set(&ob.paths, i.name(), false)?;
+    }
     Ok(())
 }
 
@@ -311,10 +340,11 @@ async fn with_keys(ob: &Onboard, steps: &[Step]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failure is only told: the list comes next, and has it again.
+/// A failure is only told: the list comes next.
 async fn set_up(ob: &mut Onboard, item: Item) {
     if let Err(e) = try_to_set_up(ob, item).await {
         ui::warn(&format!("{} isn't finished: {e:#}", item.title()));
+        ob.reload();
     }
 }
 
@@ -330,10 +360,12 @@ async fn try_to_set_up(ob: &mut Onboard, item: Item) -> anyhow::Result<()> {
         if item == Item::Phone {
             println!("\n━━ {} ━━", s.title());
         }
-        do_step(ob, s).await?;
-        // The test at the end would only wait for a phone that can't come.
-        if item == Item::Phone && !ob.dry_run && state(ob, s).await.is_open() {
-            anyhow::bail!("the step “{}” is still open", s.title());
+        let r = do_step(ob, s).await;
+        // This one isn't in the list, as it leaves no trace.
+        if s == Step::Verify {
+            r.context("`karta onboard verify` repeats the test")?;
+        } else {
+            r?;
         }
     }
     Ok(())
