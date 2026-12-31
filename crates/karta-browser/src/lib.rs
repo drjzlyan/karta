@@ -101,7 +101,7 @@ impl Browsers {
 
     async fn launch(&self, agent: &str, kind: Kind) -> anyhow::Result<Session> {
         let bin = karta_tools::find_browser()
-            .context("Chrome or Chromium is not installed (`karta onboard system` can install it)")?;
+            .context("Chrome or Chromium is not installed (`karta onboard browser` can install it)")?;
         // Agent names have no dot, so this can't be another agent's.
         let profile = self.profiles.join(match kind {
             Kind::Web => agent.to_string(),

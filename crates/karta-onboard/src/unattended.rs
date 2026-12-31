@@ -164,17 +164,27 @@ struct Plan {
     fresh: Vec<MemberSpec>,
 }
 
+const NEEDS_PERSON: [Step; 3] = [Step::Group, Step::Link, Step::Verify];
+
+fn steps_to_do(only: Vec<Step>, seal: bool) -> Vec<Step> {
+    if only.is_empty() {
+        return Step::ALL.into_iter().filter(|s| !NEEDS_PERSON.contains(s)).collect();
+    }
+    let mut steps = only;
+    // `service` alone sealed the key before that was a step of its own.
+    if seal && steps.contains(&Step::Service) && !steps.contains(&Step::Seal) {
+        steps.push(Step::Seal);
+    }
+    steps
+}
+
 pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
     let answers = parse(&text).with_context(|| format!("{}", file.display()))?;
-    let needs_person = [Step::Group, Step::Link, Step::Verify];
-    if let Some(s) = only.iter().find(|s| needs_person.contains(s)) {
+    if let Some(s) = only.iter().find(|s| NEEDS_PERSON.contains(s)) {
         bail!("the step `{0}` needs you and your phone; run `karta onboard {0}`", s.name());
     }
-    let steps: Vec<Step> = match only.is_empty() {
-        true => Step::ALL.into_iter().filter(|s| !needs_person.contains(s)).collect(),
-        false => only,
-    };
+    let steps = steps_to_do(only, answers.seal_vault_key);
     if karta_vault::needs_sudo(&paths.home) && steps.iter().any(|s| s.needs_vault()) {
         bail!(
             "your keys are sealed, so this needs sudo. sudo drops environment variables; name them with --preserve-env=NAME"
@@ -189,34 +199,48 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, file: &Path)
         }
     };
 
+    if steps::service_active(&ob).await {
+        ob.note_what_runs().await;
+    }
     let mut todo = Vec::new();
     let total = steps.len();
     for (i, step) in steps.iter().enumerate() {
         ui::heading(i + 1, total, step.title());
-        if *step == Step::Service {
+        if *step == Step::Seal {
             // It may seal the vault key, and then only root can look.
-            todo = left(&ob, &steps).await?;
+            todo = left(&ob).await?;
         }
         let r = match step {
             Step::System => steps::system::run(&mut ob).await,
+            Step::Browser => steps::browser::run(&mut ob).await,
             Step::Workspace => workspace(&mut ob, &plan),
             Step::Provider => provider(&mut ob, &plan).await,
             Step::Models => models(&mut ob, &plan).await,
             Step::Profile => profile(&ob, &plan.answers.profile),
-            Step::Team | Step::Service if ob.cfg.models.ready().is_err() => ob.cfg.models.ready(),
+            Step::Team | Step::Service | Step::Seal if ob.cfg.models.ready().is_err() => {
+                ob.cfg.models.ready()
+            }
             Step::Team => team(&ob, &plan).await,
             Step::Tailscale => tailscale(&mut ob, &plan).await,
             Step::Telegram => telegram(&mut ob, &plan).await,
             Step::Service => steps::service::run(&mut ob).await,
+            Step::Seal => steps::seal::run(&mut ob).await,
             Step::Group | Step::Link | Step::Verify => unreachable!("refused above"),
         };
+        ob.mark_if_needed().await;
         hand_back(&ob.paths);
+        if r.is_err() && ob.needs_restart().await {
+            ui::warn("Karta still runs with the settings from before. Running this again restarts it.");
+        }
         r.with_context(|| {
             format!("stopped at step `{}`; run this again after fixing it. What is done stays", step.name())
         })?;
     }
-    if !steps.contains(&Step::Service) {
-        todo = left(&ob, &steps).await?;
+    if !steps.contains(&Step::Seal) {
+        todo = left(&ob).await?;
+    }
+    if ob.restart_if_needed().await? {
+        todo.push("restart Karta: `sudo systemctl restart karta`".into());
     }
     println!("\nDone. Left for you:");
     for l in todo {
@@ -388,7 +412,8 @@ async fn check(ob: &mut Onboard, mut a: Answers, steps: &[Step]) -> Result<Plan,
         bad.push("system_changes = true: sealing the vault key changes this machine".into());
     }
     let root = std::env::var("USER").is_ok_and(|u| u == "root");
-    let changes = [Step::System, Step::Tailscale, Step::Service].into_iter().any(doing);
+    let changes =
+        [Step::System, Step::Browser, Step::Tailscale, Step::Service, Step::Seal].into_iter().any(doing);
     if a.system_changes && changes && !root && !ob.dry_run {
         let free = ob.probe("sudo", &["-n", "true"]).await.is_some_and(|o| o.success);
         if !free {
@@ -555,10 +580,15 @@ async fn telegram(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
 }
 
 /// What only a person can do.
-async fn left(ob: &Onboard, steps: &[Step]) -> anyhow::Result<Vec<String>> {
+async fn left(ob: &Onboard) -> anyhow::Result<Vec<String>> {
     let mut l = Vec::new();
-    let have: Vec<String> = ob.vault()?.list().await?.into_iter().map(|m| m.name).collect();
-    let agents = load_agents(&ob.cfg.agents_dir())?;
+    // Sealed: this user can't look, and then the bots were there before.
+    let closed = karta_vault::needs_sudo(&ob.paths.home);
+    let have: Vec<String> = match closed {
+        true => vec![],
+        false => ob.vault()?.list().await?.into_iter().map(|m| m.name).collect(),
+    };
+    let agents = if closed { vec![] } else { load_agents(&ob.cfg.agents_dir())? };
     let (with, without): (Vec<_>, Vec<_>) =
         agents.iter().partition(|a| have.contains(&format!("telegram/{}", a.file.name)));
     let names = |list: &[&karta_core::config::AgentDef]| {
@@ -586,9 +616,6 @@ async fn left(ob: &Onboard, steps: &[Step]) -> anyhow::Result<Vec<String>> {
         );
     } else if ob.cfg.gateway.allowed_logins.is_empty() {
         l.push("link your phone, for previews and key pages: `karta onboard link`".into());
-    }
-    if !steps.contains(&Step::Service) {
-        l.push("restart Karta if it is running: `sudo systemctl restart karta`".into());
     }
     if tailnet {
         l.push("try everything end to end: `karta onboard verify`".into());
@@ -619,6 +646,17 @@ mod tests {
         assert!(parse("workspce = \"x\"").err().unwrap().to_string().contains("workspce"));
     }
 
+    #[test]
+    fn sealing_comes_last_and_with_the_service() {
+        let all = steps_to_do(vec![], false);
+        assert_eq!(all.last(), Some(&Step::Seal));
+        assert!(all.contains(&Step::Browser) && !all.contains(&Step::Verify));
+        assert_eq!(steps_to_do(vec![Step::Service], false), [Step::Service]);
+        assert_eq!(steps_to_do(vec![Step::Service], true), [Step::Service, Step::Seal]);
+        assert_eq!(steps_to_do(vec![Step::Service, Step::Seal], true), [Step::Service, Step::Seal]);
+        assert_eq!(steps_to_do(vec![Step::Models], true), [Step::Models]);
+    }
+
     #[tokio::test]
     async fn without_tailscale_that_is_what_is_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -626,13 +664,13 @@ mod tests {
         let mut ob = Onboard::new(KartaPaths::at(dir.path()), true).unwrap();
         ob.cfg.workspace = dir.path().display().to_string();
         std::fs::create_dir_all(ob.cfg.agents_dir()).unwrap();
-        let list = left(&ob, &[]).await.unwrap().join("\n");
+        let list = left(&ob).await.unwrap().join("\n");
         assert!(
             list.contains("`karta onboard tailscale link`") && !list.contains("onboard verify"),
             "{list}"
         );
         ob.cfg.gateway.public_host = Some("box.tail1.ts.net".into());
-        let list = left(&ob, &[]).await.unwrap().join("\n");
+        let list = left(&ob).await.unwrap().join("\n");
         assert!(list.contains("`karta onboard link`") && list.contains("onboard verify"), "{list}");
     }
 }

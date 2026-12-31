@@ -1,11 +1,13 @@
 //! One module per wizard step.
 
+pub mod browser;
 pub mod firewall;
 pub mod group;
 pub mod link;
 pub mod models;
 pub mod profile;
 pub mod provider;
+pub mod seal;
 pub mod service;
 pub mod system;
 pub mod tailscale;
@@ -15,6 +17,7 @@ pub mod verify;
 pub mod workspace;
 
 use std::io::Write;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -115,9 +118,15 @@ pub async fn pause_service(ob: &Onboard) -> anyhow::Result<bool> {
     if !service_active(ob).await {
         return Ok(false);
     }
-    ui::warn("The karta service is running; this step needs it stopped for a moment.");
-    if !ui::confirm("Stop it now (sudo systemctl stop karta)?", true)? {
-        anyhow::bail!("can't continue while the service is running");
+    if ob.may_pause.load(Ordering::Relaxed) {
+        ui::info("Stopping the karta service for this step too.");
+    } else {
+        ui::warn("The karta service is running; this step needs it stopped for a moment.");
+        ui::info("Tasks in progress stop too.");
+        if !ui::confirm("Stop it now (sudo systemctl stop karta)?", true)? {
+            anyhow::bail!("can't continue while the service is running");
+        }
+        ob.may_pause.store(true, Ordering::Relaxed);
     }
     resume_when_interrupted()?;
     *PAUSED.lock().expect("lock") = Some(ob.clone());
@@ -129,6 +138,7 @@ pub async fn resume_service(ob: &Onboard, was_running: bool) -> anyhow::Result<(
     if was_running {
         start_service(ob).await?;
         PAUSED.lock().expect("lock").take();
+        ob.loaded_now().await;
         ui::ok("service started again");
     }
     Ok(())

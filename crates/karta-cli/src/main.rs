@@ -33,7 +33,8 @@ struct Cli {
 enum Cmd {
     /// Set everything up: key, models, team, Tailscale, Telegram, service.
     Onboard {
-        /// Only these steps: system workspace provider models team tailscale telegram link verify service
+        /// Only these steps: system browser workspace provider models profile team
+        /// tailscale telegram group link verify service seal
         steps: Vec<String>,
         /// Print system commands instead of running them (answers are still saved).
         #[arg(long)]

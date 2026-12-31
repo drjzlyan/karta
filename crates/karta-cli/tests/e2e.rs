@@ -195,6 +195,10 @@ struct Env {
 impl Env {
     /// Fake services and empty folders; nothing set up yet.
     async fn bare() -> Self {
+        Self::in_folder(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn in_folder(dir: tempfile::TempDir) -> Self {
         let w = Shared::default();
         let app = Router::new()
             .route("/v1/chat/completions", post(llm))
@@ -215,7 +219,6 @@ impl Env {
         tokio::spawn(async move { axum::serve(l, app).await });
         let gateway = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
 
-        let dir = tempfile::tempdir().unwrap();
         Env { w, dir, gateway, api }
     }
 
@@ -240,7 +243,11 @@ impl Env {
 
     /// Two agents with bots, and more lines for `[gateway]`.
     async fn with(gateway: &str) -> Self {
-        let e = Self::bare().await;
+        Self::bare().await.set_up(gateway).await
+    }
+
+    async fn set_up(self, gateway: &str) -> Self {
+        let e = self;
         let ws = e.dir.path().join("ws");
         e.cli(&["init", "--workspace", ws.to_str().unwrap()], "").await;
         for (name, value) in
@@ -1438,6 +1445,146 @@ async fn onboarding_without_questions() {
     e.say(OWNER, "ask scout");
     e.expect("scout replied").await;
     stop(karta).await;
+}
+
+/// The real thing: systemd, sudo and systemd-creds. It installs a service on
+/// this machine and removes it again, so it runs only when asked to (in CI).
+#[tokio::test]
+#[ignore = "installs a service; needs KARTA_REAL_SERVICE=1"]
+async fn a_sealed_service_answers() {
+    const UNIT: &str = "/etc/systemd/system/karta.service";
+    const CREDENTIAL: &str = "/etc/karta/vault-key.cred";
+    assert!(std::env::var_os("KARTA_REAL_SERVICE").is_some(), "set KARTA_REAL_SERVICE=1");
+    for f in [UNIT, CREDENTIAL, "/usr/local/bin/karta"] {
+        assert!(!std::path::Path::new(f).exists(), "{f}: this machine has a Karta of its own");
+    }
+    struct CleanUp;
+    impl Drop for CleanUp {
+        fn drop(&mut self) {
+            let script = format!(
+                "journalctl -u karta --no-pager | tail -40; systemctl disable --now karta; \
+                 rm -f {UNIT} {CREDENTIAL} /usr/local/bin/karta; systemctl daemon-reload"
+            );
+            let _ = std::process::Command::new("sudo").args(["sh", "-c", &script]).status();
+        }
+    }
+
+    // Not in /tmp: the service has one of its own.
+    let folder = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+    let e = Env::in_folder(folder).await.set_up("").await;
+    let config = e.home().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"))).unwrap();
+    let answers = e.dir.path().join("answers.toml");
+    std::fs::write(&answers, "system_changes = true\nseal_vault_key = true\n").unwrap();
+    let _clean_up = CleanUp;
+
+    // `service` alone seals too, as it always did.
+    let out = e.cli(&["onboard", "--non-interactive", answers.to_str().unwrap(), "service"], "").await;
+    assert!(out.contains("vault key sealed"), "{out}");
+    assert!(!e.home().join("vault.key").exists());
+    assert!(std::fs::read_to_string(UNIT).unwrap().contains("LoadCredentialEncrypted=karta-vault-key:"));
+    e.say(OWNER, "hello");
+    e.expect("echo: hello").await;
+
+    // As after a reboot: only the sealed key is left.
+    let restart = Command::new("sudo").args(["systemctl", "restart", "karta"]).status().await.unwrap();
+    assert!(restart.success());
+    e.say(OWNER, "still there?");
+    e.expect("echo: still there?").await;
+
+    // Installing it again keeps the sealed key.
+    let out = e.cli(&["onboard", "--non-interactive", answers.to_str().unwrap(), "service"], "").await;
+    assert!(out.contains("karta is running") && out.contains("sealed already"), "{out}");
+    e.say(OWNER, "and now?");
+    e.expect("echo: and now?").await;
+}
+
+/// Run `karta <args>` in a terminal next to a service that runs, with sudo and
+/// systemctl played by scripts. `answers`: question → keys; everything else
+/// gets Enter. Returns the screen, and what was done with sudo.
+async fn wizard(e: &Env, args: &[&str], answers: &[(&str, &str)]) -> (String, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL)] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(bin.join("active"), "").unwrap();
+    std::fs::write(bin.join("sudo.log"), "").unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.args(args).env("KARTA_HOME", e.home()).env("STUBS", &bin).env("TERM", "xterm");
+    cmd.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    let term = rexpect::process::PtyProcess::new(cmd).unwrap();
+    let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let sink = output.clone();
+    std::thread::spawn(move || {
+        let mut b = [0; 4096];
+        while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
+            sink.lock().unwrap().extend_from_slice(&b[..n]);
+        }
+    });
+    let mut press = |keys: &str| std::io::Write::write_all(&mut keyboard, keys.as_bytes()).unwrap();
+    let (mut all, mut answered) = (String::new(), 0);
+    let start = Instant::now();
+    while matches!(term.status(), Some(rexpect::process::wait::WaitStatus::StillAlive)) {
+        assert!(start.elapsed() < Duration::from_secs(40), "stuck. Screen:\n{}", plain(&all));
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        if now != all {
+            all = now;
+            continue;
+        }
+        if let Some(q) = open_question(&plain(&all[answered..])) {
+            let keys = answers.iter().find(|(k, _)| q.contains(k)).map(|(_, a)| *a).unwrap_or_default();
+            answered = all.len();
+            press(keys);
+            if keys != "n" && keys != "y" {
+                press("\r");
+            }
+        }
+    }
+    let screen = plain(&String::from_utf8_lossy(&output.lock().unwrap()));
+    (screen, std::fs::read_to_string(bin.join("sudo.log")).unwrap())
+}
+
+#[tokio::test]
+async fn the_wizard_restarts_only_for_a_change() {
+    const RESTART: &str = "Karta must restart to use this";
+    let e = Env::new().await;
+    let restarts = |sudo: &str| sudo.matches("systemctl restart karta").count();
+
+    // Karta reads this again by itself.
+    let (screen, sudo) = wizard(&e, &["onboard", "profile"], &[("call you", "Kim")]).await;
+    assert!(screen.contains("Done.") && !screen.contains(RESTART) && restarts(&sudo) == 0, "{screen}");
+
+    let models = e.home().join("config.toml");
+    let one = std::fs::read_to_string(&models).unwrap();
+    let start = one.find("[models]").unwrap();
+    let one = format!(
+        "{}[models]\nmain = \"hf:a/b\"\nsmall = \"hf:a/b\"\nvision = \"hf:a/b\"\nbackground = \"hf:a/b\"\nembedding = \"none\"\n",
+        &one[..start]
+    );
+    std::fs::write(&models, one).unwrap();
+    let (screen, sudo) = wizard(&e, &["onboard", "models"], &[]).await;
+    assert!(screen.contains("Done.") && !screen.contains(RESTART) && restarts(&sudo) == 0, "{screen}");
+
+    let other = [("Model for all tasks", "\x1b[B")];
+    let (screen, sudo) = wizard(&e, &["onboard", "models"], &[other[0], (RESTART, "n")]).await;
+    assert!(screen.contains("sudo systemctl restart karta") && restarts(&sudo) == 0, "{screen}");
+    // The next run still knows, whatever it is about; and Karta forgets it at its start.
+    assert!(e.home().join("state/restart-needed").exists());
+    let (screen, sudo) = wizard(&e, &["onboard", "profile"], &[]).await;
+    assert!(screen.contains(RESTART) && restarts(&sudo) == 1, "{screen}");
+    assert!(!e.home().join("state/restart-needed").exists());
+    let (screen, sudo) = wizard(&e, &["onboard", "models"], &other).await;
+    assert!(screen.contains("runs with the new settings") && restarts(&sudo) == 1, "{screen}");
+
+    // Two steps that need it stopped: one question, and no restart at the end.
+    let (screen, sudo) = wizard(&e, &["onboard", "group", "link"], &[("Set up a Telegram group", "y")]).await;
+    assert!(!screen.contains(RESTART) && restarts(&sudo) == 0, "{screen}");
 }
 
 /// Setup stops the service while it uses the bots itself. Leaving it half-way
