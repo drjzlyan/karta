@@ -410,6 +410,8 @@ fn tool_names() -> Vec<String> {
 fn workspace(ob: &mut Onboard, p: &Plan) -> anyhow::Result<()> {
     if let Some(w) = &p.answers.workspace {
         ob.cfg.workspace = w.clone();
+    } else {
+        steps::workspace::say_if_old(ob);
     }
     steps::workspace::create(ob)
 }

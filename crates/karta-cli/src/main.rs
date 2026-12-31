@@ -302,6 +302,9 @@ fn init(paths: &KartaPaths, workspace: Option<String>) -> anyhow::Result<()> {
         println!("• config exists: {}", cfg_path.display());
         KartaConfig::load(&cfg_path)?
     } else {
+        if workspace.is_none() {
+            karta_onboard::steps::workspace::say_if_old(&karta_onboard::Onboard::new(paths.clone(), false)?);
+        }
         let mut cfg = KartaConfig::new(&paths.home);
         cfg.workspace = workspace.unwrap_or(cfg.workspace);
         cfg.save(&cfg_path)?;

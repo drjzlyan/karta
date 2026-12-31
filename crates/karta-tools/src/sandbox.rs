@@ -3,9 +3,10 @@
 //! - Linux with a working `bwrap`: [`Bubblewrap`]. Commands run in fresh
 //!   namespaces with no capabilities, a read-only system, the workspace as the
 //!   only writable directory, a private `/tmp`, and a seccomp filter that blocks
-//!   kernel interfaces no build tool needs. `~/.karta` (vault, config) is not
-//!   mounted, so commands can't see it. They have no network of their own: all
-//!   they reach is Karta's proxy, which asks the owner about new sites.
+//!   kernel interfaces no build tool needs. Of `~/.karta`, only `projects/` and
+//!   `skills/` are mounted, so commands can't see the vault or the config. They
+//!   have no network of their own: all they reach is Karta's proxy, which asks
+//!   the owner about new sites.
 //! - Anywhere else: [`Unconfined`]. It only sets the working directory, so
 //!   callers must ask for approval before every command.
 
