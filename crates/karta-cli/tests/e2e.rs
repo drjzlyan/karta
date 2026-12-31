@@ -1568,7 +1568,10 @@ async fn the_wizard_changes_a_team_without_replacing_it() {
     let ask = [("What now?", down), ("What should change?", "drop scout, add a writer")];
 
     let leave = [ask[0], ask[1], ("Change the team like this?", &format!("{down}{down}"))];
+    let before = std::fs::read_to_string(&schedule).unwrap();
     let (screen, _) = wizard(&e, &["onboard", "team"], &leave).await;
+    assert_eq!(std::fs::read_to_string(&schedule).unwrap(), before);
+    assert_eq!(read("agents/main/SOUL.md"), "Written by the owner.\n");
     assert!(screen.contains("➕ quill") && screen.contains("➖ scout leaves"), "{screen}");
     assert!(
         screen.contains("the team stays as it is") && !screen.contains("One agent, or a team"),
@@ -1576,8 +1579,12 @@ async fn the_wizard_changes_a_team_without_replacing_it() {
     );
     assert_eq!(read("agents/main/agent.toml"), lead);
     assert!(ws.join("agents/scout").exists() && !ws.join("agents/quill").exists());
+    // Enter alone: nothing is asked of the model.
+    let (screen, _) = wizard(&e, &["onboard", "team"], &[ask[0]]).await;
+    assert!(screen.contains("Done.") && !screen.contains("Working out"), "{screen}");
 
     let (screen, sudo) = wizard(&e, &["onboard", "team"], &ask).await;
+    assert!(screen.contains("`karta onboard telegram` gives the new ones"), "{screen}");
     assert!(screen.contains("the team is changed") && sudo.contains("systemctl restart karta"), "{screen}");
     assert_eq!(read("agents/main/SOUL.md"), "Written by the owner.\n");
     let now = read("agents/main/agent.toml");

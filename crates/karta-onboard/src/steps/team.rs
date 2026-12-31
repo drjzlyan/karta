@@ -52,15 +52,22 @@ async fn change(ob: &Onboard, agents: &[AgentDef]) -> anyhow::Result<()> {
     let owner = std::fs::read_to_string(ws.join("memory").join("USER.md")).unwrap_or_default();
     let (p, model) = (ob.provider().await?, ob.cfg.models.resolve("main"));
     loop {
-        let wish = ui::input("What should change? For example: add someone who writes my newsletter", "")?;
+        ui::info("For example: add someone who writes my newsletter. Enter alone leaves the team as it is.");
+        let wish = ui::input_allow_empty("What should change?")?;
+        if wish.trim().is_empty() {
+            return Ok(());
+        }
         println!("  Working out the changes…");
-        let new = change::propose(&p, &model, &old, &owner, &wish, &state).await?;
-        let Some(text) = change::diff(&old, &new) else {
-            ui::info("I found nothing to change.");
-            if ui::confirm("Say it differently?", true)? {
+        let new = match change::propose(&p, &model, &old, &owner, wish.trim(), &state).await {
+            Ok(new) => new,
+            Err(e) => {
+                ui::warn(&format!("that didn't work: {e:#}"));
                 continue;
             }
-            return Ok(());
+        };
+        let Some(text) = change::diff(&old, &new) else {
+            ui::info("I found nothing to change. Try saying it differently.");
+            continue;
         };
         println!("\n{text}\n");
         let have = ob.vault()?.list().await?;
@@ -70,12 +77,12 @@ async fn change(ob: &Onboard, agents: &[AgentDef]) -> anyhow::Result<()> {
             let default = format!("telegram/{}", m.name);
             have.iter().any(|h| h.name == own.unwrap_or(&default))
         };
-        // The lead there is may still be without one: that step comes later.
-        let same_lead = |m: &MemberSpec| old.members.iter().any(|o| o.lead && o.name == m.name);
-        let blocked = new.members.iter().find(|m| m.lead && !same_lead(m) && !has_bot(m));
+        // Before the first bot is made, any agent can be the lead: it gets that bot.
+        let lead_works = old.members.iter().any(|m| m.lead && has_bot(m));
+        let blocked = new.members.iter().find(|m| m.lead && lead_works && !has_bot(m));
         if let Some(m) = blocked {
             ui::warn(&format!(
-                "{} would become the lead, and the lead needs its own bot first (`karta onboard telegram`)",
+                "{0} would become the lead, and the lead needs its own bot first. Add {0} as a member, give it a bot with `karta onboard telegram`, and then make it the lead.",
                 m.name
             ));
         } else if let Some(n) = crate::bots::note(new.members.iter().filter(|m| !has_bot(m)).count(), &state)
@@ -89,6 +96,13 @@ async fn change(ob: &Onboard, agents: &[AgentDef]) -> anyhow::Result<()> {
             "Change it" => {
                 change::apply(&ws, &Scheduler::open(state.join("schedule.json")), &old, &new)?;
                 ui::ok("the team is changed");
+                if new.members.iter().any(|m| !has_bot(m)) {
+                    ui::info("`karta onboard telegram` gives the new ones their own bot.");
+                }
+                let lead = |t: &TeamSpec| t.members.iter().find(|m| m.lead).map(|m| m.name.clone());
+                if ob.cfg.telegram.group.is_some() && lead(&old) != lead(&new) {
+                    ui::info("Your group needs the new lead as an admin: `karta onboard group`.");
+                }
                 return Ok(());
             }
             "Say it differently" => {}

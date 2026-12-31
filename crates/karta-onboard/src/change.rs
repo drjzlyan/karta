@@ -162,6 +162,10 @@ pub fn apply(ws: &Path, scheduler: &Scheduler, old: &TeamSpec, new: &TeamSpec) -
 
 /// Take an agent off the team. Its folder is kept in `retired-agents/`.
 pub fn retire_agent(workspace: &Path, scheduler: &Scheduler, name: &str) -> anyhow::Result<()> {
+    // First, or tasks could stay behind for an agent that is gone.
+    for t in scheduler.list(name)? {
+        scheduler.cancel(name, &t.id)?;
+    }
     let agents = workspace.join("agents");
     let retired = workspace.join("retired-agents");
     std::fs::create_dir_all(&retired)?;
@@ -171,9 +175,6 @@ pub fn retire_agent(workspace: &Path, scheduler: &Scheduler, name: &str) -> anyh
             other.file.delegates_to.retain(|d| d != name);
             other.save()?;
         }
-    }
-    for t in scheduler.list(name)? {
-        scheduler.cancel(name, &t.id)?;
     }
     Ok(())
 }
@@ -237,7 +238,10 @@ mod tests {
         apply(ws, &scheduler, &old, &new).unwrap();
         assert!(scheduler.all().unwrap().is_empty() && ws.join("retired-agents").is_dir());
         // The proposal was for the team from before.
+        std::fs::write(ws.join("agents/quill/SOUL.md"), "Changed in the console.\n").unwrap();
         let again = apply(ws, &scheduler, &old, &new).unwrap_err().to_string();
+        let quill = std::fs::read_to_string(ws.join("agents/quill/SOUL.md")).unwrap();
+        assert_eq!(quill, "Changed in the console.\n", "nothing was written");
         assert!(again.contains("changed somewhere else"), "{again}");
         let now = load_agents(&ws.join("agents")).unwrap();
         let vega = now.iter().find(|a| a.file.name == "vega").unwrap();
