@@ -40,7 +40,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sandbox_works(ob: &Onboard) -> bool {
+pub(crate) fn sandbox_works(ob: &Onboard) -> bool {
     let network = karta_tools::sandbox::Network::from_config(&ob.cfg.network);
     network.is_ok_and(|n| karta_tools::detect_sandbox(&ob.paths.state_dir(), &[], n).isolated())
 }

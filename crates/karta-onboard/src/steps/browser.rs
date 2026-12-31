@@ -7,10 +7,15 @@ use crate::{Onboard, ui};
 
 const CHROME_DEB: &str = "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb";
 
+/// It can't start inside the hardened service.
+pub fn is_snap(browser: &std::path::Path) -> bool {
+    browser.starts_with("/snap") || std::fs::canonicalize(browser).is_ok_and(|p| p.ends_with("snap"))
+}
+
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     if let Some(b) = karta_tools::find_browser() {
         ui::ok(&format!("browser: {}", b.display()));
-        if b.starts_with("/snap") || std::fs::canonicalize(&b).is_ok_and(|p| p.ends_with("snap")) {
+        if is_snap(&b) {
             ui::warn(
                 "this is the snap build, which can't start inside the hardened service. Google Chrome's .deb works.",
             );

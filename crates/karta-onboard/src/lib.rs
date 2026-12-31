@@ -9,6 +9,7 @@ pub mod bots;
 pub mod change;
 pub mod doctor;
 pub mod loaded;
+pub mod status;
 pub mod steps;
 pub mod team;
 pub mod ui;
