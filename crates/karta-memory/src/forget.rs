@@ -24,6 +24,9 @@ pub struct Traces {
     pub messages: Vec<Episode>,
     /// What only the copies made before upgrades still have.
     pub copies: usize,
+    /// Chats with a summary that has the words. A list wouldn't help: the
+    /// summaries are removed anyway, as they could say it in other words.
+    pub summaries: usize,
     pub words: Vec<String>,
 }
 
@@ -35,7 +38,7 @@ const EXCERPT: usize = 120;
 
 impl Traces {
     pub fn is_empty(&self) -> bool {
-        self.facts.is_empty() && self.messages.is_empty() && self.copies == 0
+        self.facts.is_empty() && self.messages.is_empty() && self.copies == 0 && self.summaries == 0
     }
 
     /// "2 memories and 1 message"
@@ -49,6 +52,7 @@ impl Traces {
             n(self.facts.len(), "memory", "memories"),
             n(self.messages.len(), "message", "messages"),
             n(self.copies, "old entry in Karta's copies", "old entries in Karta's copies"),
+            n(self.summaries, "summary of a chat", "summaries of chats"),
         ];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" and ")
     }
@@ -58,9 +62,13 @@ impl Traces {
         let (facts, others_facts) =
             self.facts.into_iter().partition(|f| f.agent.is_empty() || f.agent == agent);
         let (messages, others_messages) = self.messages.into_iter().partition(|m| m.agent == agent);
-        let others =
-            Self { facts: others_facts, messages: others_messages, copies: 0, words: self.words.clone() };
-        (Self { facts, messages, copies: self.copies, words: self.words }, others)
+        let others = Self {
+            facts: others_facts,
+            messages: others_messages,
+            words: self.words.clone(),
+            ..Default::default()
+        };
+        (Self { facts, messages, ..self }, others)
     }
 
     /// Changes with any of the texts.
@@ -130,7 +138,13 @@ impl Traces {
         let copies = (self.copies > 0).then(|| {
             format!("{} more with these words, only in Karta's copies from before an upgrade", self.copies)
         });
-        facts.chain(messages).chain(copies).collect()
+        let summaries = match self.summaries {
+            0 => None,
+            1 => Some("A summary of a chat has".to_string()),
+            n => Some(format!("{n} summaries of chats have")),
+        };
+        let summaries = summaries.map(|s| format!("{s} these words. All saved summaries are removed"));
+        facts.chain(messages).chain(copies).chain(summaries).collect()
     }
 }
 
@@ -306,10 +320,13 @@ impl Store {
             }
         }
         messages.sort_by_key(|m| m.id);
-        let mut t = Traces { facts, messages, copies: 0, words: names.to_vec() };
+        let mut t = Traces { facts, messages, words: names.to_vec(), ..Default::default() };
+        t.summaries = summaries_with(&self.db, &words)?;
         for copy in self.copies() {
-            let (facts, messages) = named_in_copy(&Connection::open(&copy)?, &words)
-                .with_context(|| format!("reading the copy {}", copy.display()))?;
+            let db = Connection::open(&copy)?;
+            let (facts, messages) =
+                named_in_copy(&db, &words).with_context(|| format!("reading the copy {}", copy.display()))?;
+            t.summaries += summaries_with(&db, &words)?;
             t.copies += facts.iter().filter(|k| !t.facts.iter().any(|f| (f.id, f.created) == **k)).count();
             t.copies += messages.iter().filter(|k| !t.messages.iter().any(|m| (m.id, m.ts) == **k)).count();
         }
@@ -343,6 +360,8 @@ impl Store {
             tx.execute("DELETE FROM sources WHERE episode=?", [m.id])?;
             passages::forget(&tx, m.id)?;
         }
+        // Each could say it in other words.
+        tx.execute("DELETE FROM summaries", [])?;
         tx.execute(
             "INSERT INTO state VALUES('forgets', '1') ON CONFLICT(key) DO UPDATE SET value = value + 1",
             [],
@@ -399,6 +418,16 @@ impl Store {
     }
 }
 
+/// How many summaries have one of `words`. Older copies have none.
+fn summaries_with(db: &Connection, words: &[Words]) -> anyhow::Result<usize> {
+    if words.is_empty() || !db.table_exists(None, "summaries")? {
+        return Ok(0);
+    }
+    let mut st = db.prepare("SELECT text FROM summaries")?;
+    let texts = st.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(texts.iter().map(|t| plain(t)).filter(|t| words.iter().any(|w| w.are_in(t))).count())
+}
+
 /// The number and second of a row. They stay when its text changes.
 type Key = (i64, i64);
 
@@ -438,7 +467,11 @@ fn remove_from_copy(path: &Path, t: &Traces) -> anyhow::Result<()> {
     let (mut facts, mut messages) = named_in_copy(&db, &parse(&t.words)?)?;
     facts.extend(t.facts.iter().map(|f| (f.id, f.created)));
     messages.extend(t.messages.iter().map(|m| (m.id, m.ts)));
+    let summaries = db.table_exists(None, "summaries")?;
     let tx = db.transaction()?;
+    if summaries {
+        tx.execute("DELETE FROM summaries", [])?;
+    }
     for (id, created) in facts {
         if tx.execute("DELETE FROM facts WHERE id=? AND created=?", [id, created])? > 0 {
             forget_links(&tx, id)?;
@@ -471,7 +504,7 @@ mod tests {
     use std::path::Path;
     use std::time::{Duration, SystemTime};
 
-    use karta_core::hooks::Said;
+    use karta_core::hooks::{Said, Summary};
     use karta_core::llm::Role;
     use rusqlite::Connection;
 
@@ -683,7 +716,8 @@ mod tests {
         assert_eq!(s.forgets().unwrap(), 0);
         s.remove(&t).unwrap();
         assert_eq!(s.forgets().unwrap(), 1);
-        let chat: Vec<String> = s.recent("a", CHAT, 30, 0).unwrap().into_iter().map(|m| m.content).collect();
+        let chat: Vec<String> =
+            s.recent("a", CHAT, 30, 0).unwrap().into_iter().map(|(_, m)| m.content).collect();
         assert_eq!(chat, ["Good morning to you", REMOVED, REMOVED, "Thanks, see you tomorrow"]);
         assert_eq!(s.outside("a", CHAT).unwrap().as_deref(), Some("a.com"));
         assert!(s.owner_said("a", CHAT, "The code there is 5093").unwrap().is_none());
@@ -780,6 +814,64 @@ mod tests {
         assert!(now(&s).only(&[id], &ids[..1], &shown.mark()).is_err());
         s.edit(id, "The code 5093 is Joris's", 3.0, false).unwrap();
         assert!(now(&s).only(&[id], &ids, &shown.mark()).is_err(), "it says something else now");
+    }
+
+    fn summary(text: &str, upto: i64) -> Summary {
+        Summary { text: text.into(), upto, outside: None }
+    }
+
+    #[test]
+    fn forgetting_removes_all_summaries() {
+        let (d, mut s) = store();
+        let id = unit(&mut s);
+        assert!(
+            s.save_summary("a", CHAT, &summary("The locker opens with fifty-ninety-three", 3), 0, 0).unwrap()
+        );
+        assert!(s.save_summary("b", "telegram:2", &summary("Talked about a violin", 2), 0, 0).unwrap());
+        // As a copy made before a later upgrade will be.
+        let copy = d.path().join("memory.v3.db");
+        s.db.execute("VACUUM INTO ?", [copy.to_str().unwrap()]).unwrap();
+        let t = s.traces(&[id], &[]).unwrap();
+        s.remove(&t).unwrap();
+        assert_eq!(s.summary("a", CHAT).unwrap(), None);
+        assert_eq!(s.summary("b", "telegram:2").unwrap(), None);
+        // From a turn that began before.
+        assert!(!s.save_summary("a", CHAT, &summary("5093", 4), 0, 0).unwrap());
+        assert!(s.save_summary("a", CHAT, &summary("fine", 4), 1, 0).unwrap());
+        assert!(s.clean().unwrap());
+        for word in ["fifty-ninety", "violin", "5093"] {
+            assert_eq!(in_files(d.path(), word), Vec::<String>::new(), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_word_only_in_a_summary_is_a_trace() {
+        let (_d, mut s) = store();
+        owner(&mut s, "a", "What does the page say?");
+        s.save_summary("a", CHAT, &summary("The page says 5093", 1), 0, 0).unwrap();
+        let find = |s: &Store| s.traces(&[], &words(&["5093"])).unwrap();
+        let (own, others) = find(&s).split("a");
+        assert!(!own.is_empty() && others.is_empty());
+        assert_eq!((own.summaries, own.count().as_str()), (1, "1 summary of a chat"));
+        assert_eq!(
+            own.list(None).unwrap(),
+            "1. A summary of a chat has these words. All saved summaries are removed"
+        );
+        s.save_summary("b", CHAT, &summary("5093!", 1), 0, 0).unwrap();
+        assert_eq!(find(&s).count(), "2 summaries of chats");
+        let t = find(&s);
+        s.remove(&t).unwrap();
+        assert!(find(&s).is_empty());
+        assert!(s.traces(&[], &words(&["page"])).unwrap().summaries == 0);
+    }
+
+    #[test]
+    fn an_older_program_forgot_something() {
+        let (_d, mut s) = store();
+        owner(&mut s, "a", "hello");
+        s.save_summary("a", CHAT, &summary("x", 1), 0, 0).unwrap();
+        s.db.execute("INSERT INTO state VALUES('forgets', '1')", []).unwrap();
+        assert_eq!(s.summary("a", CHAT).unwrap(), None);
     }
 
     #[test]

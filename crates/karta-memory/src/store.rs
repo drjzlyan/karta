@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::Context;
 use karta_core::Clock;
-use karta_core::hooks::Said;
+use karta_core::hooks::{Said, Summary};
 use karta_core::llm::{Message, Role};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -76,6 +76,11 @@ CREATE TABLE passages(
   model TEXT, embedding BLOB);
 CREATE INDEX passages_episode ON passages(episode);
 CREATE INDEX passages_model ON passages(model);
+", "
+-- what stands for the older part of a chat; forgets: how often something was forgotten when it was made
+CREATE TABLE summaries(
+  agent TEXT NOT NULL, conversation TEXT NOT NULL, text TEXT NOT NULL, upto INTEGER NOT NULL,
+  outside TEXT, forgets INTEGER NOT NULL, PRIMARY KEY(agent, conversation));
 "];
 
 /// A chat is loaded again with messages of this many seconds, at most.
@@ -392,6 +397,12 @@ fn migrate(db: &mut Connection, path: &Path, existed: bool) -> anyhow::Result<()
     Ok(())
 }
 
+/// A message and its number, from `id, role, text`.
+fn numbered(r: &rusqlite::Row) -> rusqlite::Result<(i64, Message)> {
+    let (role, text): (String, String) = (r.get(1)?, r.get(2)?);
+    Ok((r.get(0)?, if role == "user" { Message::user(text) } else { Message::assistant(text) }))
+}
+
 fn backup(path: &Path, version: usize) -> std::path::PathBuf {
     path.with_extension(format!("v{version}.db"))
 }
@@ -465,7 +476,7 @@ impl Store {
 
     // ---- episodes ---------------------------------------------------------
 
-    pub fn add_episode(&mut self, agent: &str, conv: &str, said: Said<'_>) -> anyhow::Result<()> {
+    pub fn add_episode(&mut self, agent: &str, conv: &str, said: Said<'_>) -> anyhow::Result<i64> {
         let text = said.text;
         let role = if said.role == Role::User { "user" } else { "assistant" };
         let t = self.now();
@@ -474,28 +485,69 @@ impl Store {
             "INSERT INTO episodes(ts, agent, conversation, role, text, typed, outside) VALUES(?,?,?,?,?,?,?)",
             params![t, agent, conv, role, text, said.typed, said.outside.unwrap_or_default()],
         )?;
-        tx.execute("INSERT INTO episodes_fts(rowid, text) VALUES(last_insert_rowid(), ?)", [text])?;
+        let id = tx.last_insert_rowid();
+        tx.execute("INSERT INTO episodes_fts(rowid, text) VALUES(?, ?)", params![id, text])?;
         tx.commit()?;
-        Ok(())
+        Ok(id)
     }
 
     /// The end of a conversation (after the last `/reset`), starting with a
-    /// user message.
-    pub fn recent(&self, agent: &str, conv: &str, max: usize, since: i64) -> anyhow::Result<Vec<Message>> {
+    /// user message. Each with its number.
+    pub fn recent(
+        &self,
+        agent: &str,
+        conv: &str,
+        max: usize,
+        since: i64,
+    ) -> anyhow::Result<Vec<(i64, Message)>> {
         let mut q = self.db.prepare_cached(
-            "SELECT role, text FROM episodes WHERE agent=?1 AND conversation=?2 AND ts>=?4
+            "SELECT id, role, text FROM episodes WHERE agent=?1 AND conversation=?2 AND ts>=?4
              AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)
              ORDER BY id DESC LIMIT ?3",
         )?;
-        let mut rows: Vec<(String, String)> = q
-            .query_map(params![agent, conv, max as i64, since], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
+        let mut rows: Vec<(i64, Message)> =
+            q.query_map(params![agent, conv, max as i64, since], numbered)?.collect::<Result<_, _>>()?;
         rows.reverse();
-        Ok(rows
-            .into_iter()
-            .skip_while(|(role, _)| role != "user")
-            .map(|(role, text)| if role == "user" { Message::user(text) } else { Message::assistant(text) })
-            .collect())
+        Ok(rows.into_iter().skip_while(|(_, m)| m.role != Role::User).collect())
+    }
+
+    /// Everything said in a conversation after the message `upto`.
+    pub fn after(&self, agent: &str, conv: &str, upto: i64) -> anyhow::Result<Vec<(i64, Message)>> {
+        let mut q = self.db.prepare_cached(
+            "SELECT id, role, text FROM episodes WHERE agent=?1 AND conversation=?2 AND id>?3
+             AND id > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0) ORDER BY id",
+        )?;
+        Ok(q.query_map(params![agent, conv, upto], numbered)?.collect::<Result<_, _>>()?)
+    }
+
+    /// Keep the summary of a conversation instead of the last one. `false` if
+    /// something was forgotten since there were `forgets`, or the conversation
+    /// was reset since `cleared`: then it may have what must be gone.
+    pub fn save_summary(
+        &self,
+        agent: &str,
+        conv: &str,
+        s: &Summary,
+        forgets: u64,
+        cleared: i64,
+    ) -> anyhow::Result<bool> {
+        let n = self.db.execute(
+            "INSERT OR REPLACE INTO summaries(agent, conversation, text, upto, outside, forgets)
+             SELECT ?1, ?2, ?3, ?4, ?6, ?5 WHERE ?5 = COALESCE((SELECT CAST(value AS INTEGER) FROM state WHERE key='forgets'), 0)
+             AND ?7 = COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0) AND ?4 > ?7",
+            params![agent, conv, s.text, s.upto, forgets as i64, s.outside, cleared],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The summary of a conversation. An older version of Karta doesn't remove
+    /// it when something is forgotten, or on `/reset`.
+    pub fn summary(&self, agent: &str, conv: &str) -> anyhow::Result<Option<Summary>> {
+        let sql = "SELECT text, upto, outside FROM summaries WHERE agent=?1 AND conversation=?2
+             AND forgets = COALESCE((SELECT CAST(value AS INTEGER) FROM state WHERE key='forgets'), 0)
+             AND upto > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)";
+        let row = |r: &rusqlite::Row| Ok(Summary { text: r.get(0)?, upto: r.get(1)?, outside: r.get(2)? });
+        Ok(self.db.query_row(sql, [agent, conv], row).optional()?)
     }
 
     /// Where outside text in a conversation came from, since the last `/reset`.
@@ -510,7 +562,12 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(found.map(|from| from.unwrap_or_else(|| "earlier messages".into())))
+        // Karta may have stopped before the answer to that text was saved.
+        let summarized = || Ok::<_, anyhow::Error>(self.summary(agent, conv)?.and_then(|s| s.outside));
+        match found {
+            Some(from) => Ok(Some(from.unwrap_or_else(|| "earlier messages".into()))),
+            None => summarized(),
+        }
     }
 
     /// The message in which the owner typed this, if it is one of their last
@@ -528,12 +585,22 @@ impl Store {
             .map(|(id, t)| (id, t.chars().count())))
     }
 
-    pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<()> {
-        self.db.execute(
+    /// Returns [`Store::cleared`] from now on.
+    pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
             "INSERT OR REPLACE INTO cleared SELECT ?1, ?2, COALESCE(MAX(id), 0) FROM episodes",
             params![agent, conv],
         )?;
-        Ok(())
+        tx.execute("DELETE FROM summaries WHERE agent=? AND conversation=?", [agent, conv])?;
+        tx.commit()?;
+        self.cleared(agent, conv)
+    }
+
+    /// The last message before the last reset of a conversation.
+    pub fn cleared(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
+        let sql = "SELECT COALESCE((SELECT upto FROM cleared WHERE agent=? AND conversation=?), 0)";
+        Ok(self.db.query_row(sql, [agent, conv], |r| r.get(0))?)
     }
 
     /// As [`Store::with_words`].
@@ -549,6 +616,7 @@ impl Store {
         self.with_words(query, &crate::said::Scope { agent: agent.into(), open, days: None }, limit)
     }
 
+    #[cfg(test)]
     pub fn last_episode(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
         let sql = "SELECT COALESCE(MAX(id), 0) FROM episodes WHERE agent=? AND conversation=?";
         Ok(self.db.query_row(sql, [agent, conv], |r| r.get(0))?)
@@ -1561,6 +1629,36 @@ mod tests {
         s.clear("a", "c").unwrap();
         assert!(s.recent("a", "c", 10, 0).unwrap().is_empty());
         assert_eq!(s.search_episodes("a", "three", 5, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_summary_is_kept_until_the_next() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || Store::open(&d.path().join("memory.db")).unwrap();
+        let mut s = open();
+        for text in ["one", "two", "three", "four", "five"] {
+            s.add_episode("a", "c", Said { role: Role::User, text, typed: None, outside: None }).unwrap();
+        }
+        let of = |text: &str, upto| Summary { text: text.into(), upto, outside: None };
+        assert!(s.save_summary("a", "c", &of("first", 2), 0, 0).unwrap());
+        assert_eq!(open().summary("a", "c").unwrap(), Some(of("first", 2)));
+        assert!(s.save_summary("a", "c", &of("second", 4), 0, 0).unwrap());
+        assert_eq!(s.summary("a", "c").unwrap(), Some(of("second", 4)));
+        assert_eq!((s.summary("b", "c").unwrap(), s.summary("a", "d").unwrap()), (None, None));
+        let later: Vec<_> =
+            s.after("a", "c", 3).unwrap().into_iter().map(|(id, m)| (id, m.content)).collect();
+        assert_eq!(later, [(4, "four".to_string()), (5, "five".to_string())]);
+
+        assert_eq!(s.clear("a", "c").unwrap(), 5);
+        assert_eq!(s.summary("a", "c").unwrap(), None);
+        assert!(s.after("a", "c", 0).unwrap().is_empty());
+        // From a turn that was still running, also if its answer came later.
+        for upto in [5, 6] {
+            assert!(!s.save_summary("a", "c", &of("old", upto), 0, 0).unwrap());
+        }
+        assert!(s.save_summary("a", "c", &of("new", 6), 0, 5).unwrap());
+        s.clear("a", "c").unwrap();
+        assert_eq!(s.summary("a", "c").unwrap(), None);
     }
 
     #[test]

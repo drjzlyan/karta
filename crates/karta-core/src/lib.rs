@@ -19,6 +19,8 @@ mod prompt;
 pub mod secret;
 pub mod seen;
 pub mod team;
+mod too_long;
+pub use too_long::too_long;
 pub mod tool;
 
 pub use agent::{Agent, AgentSpec, Incoming};

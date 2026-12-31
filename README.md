@@ -78,6 +78,7 @@ There you can see and change agents (character, model, tools, skills, checklist,
 
 - It edits the same files listed below, so your editor works just as well. If an agent changed a text while you had it open, saving is refused instead of overwriting it.
 - Changes to `config.toml` and `agent.toml` need a restart; the console offers one. Everything else applies from the next message.
+- A long chat goes on after a restart: Karta saves the summary of its older part. What commands and web pages answered since then is read again if needed.
 - Keys can be replaced but never shown. You get a Telegram message about every sign-in.
 
 ## What it can do
@@ -136,7 +137,7 @@ Back up this folder. Agents and their commands get only `projects/` and `skills/
 - **Memories remember where they come from.** Once an agent has read outside text, what it learns in that conversation from then on counts as from outside, until you send `/reset`. (Chats from before you upgraded count as that too, until one `/reset`, and again when the agent looks up messages from back then. A teammate that has read outside text brings the mark back with its answer.) The exception is what you typed yourself: the agent has to quote you, and Karta checks that you really wrote it. A fact from outside never replaces one of yours, stays with that agent until you share it in the console, and is shown to the agent as unconfirmed. A fooled agent could still attach your real words to a wrong fact, or drop one of yours, so the console shows the quote. What you said in the chat stays. Text you paste counts as yours; messages you forward don't.
 - A task scheduled after reading outside text is shown to you, with a button to cancel it.
 - Before the first start after an upgrade changes the memory database, Karta keeps a copy next to it (like `memory.v1.db`) for 30 days.
-- **Forgetting is complete.** Ask an agent to forget something, or press Forget in the console, and Karta lists everything that belongs to it: the memories, their older versions, and the messages of all agents. After your yes, it is removed from the database, its search, the copies made before upgrades and all open chats. Whole messages go. Profiles, project files, schedules and the log of approvals are not changed, but you are told if they mention it. Telegram keeps its own messages, and your AI provider has what was sent to it. What only hints at the thing, without the words you or the agent named, can stay.
+- **Forgetting is complete.** Ask an agent to forget something, or press Forget in the console, and Karta lists everything that belongs to it: the memories, their older versions, and the messages of all agents. After your yes, it is removed from the database, its search, the copies made before upgrades and all open chats. Whole messages go. Profiles, project files, schedules and the log of approvals are not changed, but you are told if they mention it. Telegram keeps its own messages, and your AI provider has what was sent to it. What only hints at the thing, without the words you or the agent named, can stay. The saved summaries of all long chats go too, as they could say it in other words.
 
 To report a security problem, see [SECURITY.md](SECURITY.md).
 

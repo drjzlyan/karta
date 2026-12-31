@@ -358,7 +358,7 @@ mod tests {
         );
         // As a real chat: outside text marks what follows, until a reset.
         assert_eq!(m.outside("main", PRIVATE).await, None);
-        assert_eq!(m.recent("main", PRIVATE).await.len(), 1);
+        assert_eq!(m.recent("main", PRIVATE).await.messages.len(), 1);
 
         // Nothing new to learn from, so nothing can fail.
         let quiet = parse("== 2026-07-07 08:00 heartbeat:1\nmate: anything?\n").unwrap();

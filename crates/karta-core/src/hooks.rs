@@ -21,6 +21,26 @@ pub struct Said<'a> {
     pub outside: Option<&'a str>,
 }
 
+/// What stands for the older part of a long conversation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub text: String,
+    /// The number of the last message it covers.
+    pub upto: i64,
+    /// Where outside text in the conversation came from, if there is any.
+    pub outside: Option<String>,
+}
+
+/// A conversation as it was before a restart. Each message has its number.
+#[derive(Debug, Clone, Default)]
+pub struct Restored {
+    pub summary: Option<Summary>,
+    /// What was said since the summary.
+    pub messages: Vec<(i64, Message)>,
+    /// The last message before the last reset.
+    pub cleared: i64,
+}
+
 /// What memory adds to the system prompt.
 #[derive(Debug, Clone, Default)]
 pub struct Recalled {
@@ -35,16 +55,18 @@ pub trait MemoryHook: Send + Sync {
     /// Text for the system prompt: who the owner is, and what's relevant to
     /// `text`, a new message in this conversation that isn't recorded yet.
     async fn context(&self, agent: &str, conversation: &str, text: &str) -> Recalled;
-    /// Store one message in episodic memory.
-    async fn record(&self, agent: &str, conversation: &str, said: Said<'_>);
-    /// Recent messages of a conversation, so a restart doesn't lose the thread.
-    async fn recent(&self, agent: &str, conversation: &str) -> Vec<Message>;
+    /// Store one message in episodic memory. Returns its number.
+    async fn record(&self, agent: &str, conversation: &str, said: Said<'_>) -> Option<i64>;
+    /// A conversation, so a restart doesn't lose the thread.
+    async fn recent(&self, agent: &str, conversation: &str) -> Restored;
     /// Where outside text in this conversation came from, if there is any.
     async fn outside(&self, agent: &str, conversation: &str) -> Option<String>;
-    /// The owner cleared the conversation; don't reload it.
-    async fn cleared(&self, agent: &str, conversation: &str);
-    /// The agent no longer has the messages before the last one word for word.
-    async fn summarized(&self, _agent: &str, _conversation: &str) {}
+    /// The owner cleared the conversation; don't reload it. Returns the last
+    /// message that is gone.
+    async fn cleared(&self, agent: &str, conversation: &str) -> i64;
+    /// The agent has only this summary of the messages it covers. It was made
+    /// from a chat loaded when there were `forgets`, after the reset `cleared`.
+    async fn summarized(&self, _agent: &str, _conv: &str, _s: &Summary, _forgets: u64, _cleared: i64) {}
     /// Goes up each time the owner has something forgotten. A chat loaded
     /// before that may still have it.
     async fn forgets(&self) -> u64 {
