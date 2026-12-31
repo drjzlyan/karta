@@ -47,6 +47,12 @@ pub struct Notice {
 #[async_trait]
 pub trait Notifier: Send + Sync {
     async fn notify(&self, origin: &Origin, notice: Notice) -> anyhow::Result<()>;
+
+    /// Like `notify`, and says whether the photo arrived too.
+    async fn show(&self, origin: &Origin, notice: Notice) -> anyhow::Result<bool> {
+        let photo = notice.photo.is_some();
+        self.notify(origin, notice).await.map(|()| photo)
+    }
 }
 
 /// Prints notices to stderr (used by `karta chat` and tests).

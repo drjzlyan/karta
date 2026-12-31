@@ -1861,14 +1861,16 @@ async fn without_tailscale_no_message_has_a_dead_link() {
 
     e.say(OWNER, "show the page");
     let (_, text, kb) = e.expect("👀 Shop").await;
-    assert!(text.contains(setup) && !kb.to_string().contains("Open preview"), "{text} {kb}");
+    assert!(text.contains(setup) && !format!("{text}{kb}").contains("Open preview"), "{text} {kb}");
+    // This Telegram takes no photos, so the agent must not think that one arrived.
+    e.expect("got no screenshot").await;
 
     e.say(OWNER, "/previews");
     e.expect("No previews are running").await;
     let port = e.show_the_server().await;
     let local = format!("http://127.0.0.1:{port}/");
     let (_, text, _) = e.expect("👀 Shop server").await;
-    assert!(text.contains(&local), "{text}");
+    assert!(text.contains(&local) && !text.contains("Open preview"), "{text}");
     e.say(OWNER, "/previews");
     let (_, text, _) = e.expect("• Shop server").await;
     assert!(text.contains(&local) && text.contains("only on the machine"), "{text}");
@@ -1884,11 +1886,24 @@ async fn without_tailscale_no_message_has_a_dead_link() {
     let (_, text, kb) = e.expect("Tailscale isn't set up yet").await;
     assert!(!text.contains("open the link") && kb.is_null(), "{text} {kb}");
 
+    // Two agents without a bot.
+    e.say(OWNER, "/agent new kit fixes things");
+    e.expect("kit joined the team").await;
+    let start = Instant::now();
+    while e.log().matches("karta is running").count() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(20), "no restart:\n{}", e.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     // A new bot needs only Telegram.
-    e.say(OWNER, "/team");
+    e.say(OWNER, "/team bot scout");
     let (_, text, kb) = e.expect("scout has no bot yet").await;
     assert!(text.contains("karta onboard telegram"), "{text}");
     assert!(kb.as_array().unwrap().len() == 1 && kb[0].as_array().unwrap().len() == 1, "{kb}");
+    // One for nobody in particular: its token must not end up in this chat.
+    e.create_bot(OWNER, "https://t.me/newbot/k_bot/other_bot?name=Other", 5);
+    let (_, text, _) = e.expect("I can't tell which agent").await;
+    assert!(text.contains("karta onboard telegram") && !text.contains("/team bot"), "{text}");
     e.create_bot(OWNER, kb[0][0]["url"].as_str().unwrap(), 4);
     e.expect("scout has its own bot now").await;
 

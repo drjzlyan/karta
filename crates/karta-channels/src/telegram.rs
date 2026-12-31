@@ -164,7 +164,8 @@ fn shorten(s: &str, max: usize) -> String {
     format!("{head}\n\n⚠️ …[{} characters NOT shown here]…\n\n{tail}", total - max)
 }
 
-async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<()> {
+/// Returns whether a photo arrived.
+async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<bool> {
     let mut text = n.text.clone();
     let kb = keyboard(&n.buttons, &mut text);
     if let Some(photo) = &n.photo {
@@ -182,7 +183,7 @@ async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<()> 
             req = req.reply_markup(kb);
         }
         if req.await.is_ok() {
-            return Ok(());
+            return Ok(true);
         }
         // Photo failed (size, format): fall through to a plain message.
     }
@@ -191,7 +192,7 @@ async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<()> 
         req = req.reply_markup(kb);
     }
     req.await?;
-    Ok(())
+    Ok(false)
 }
 
 /// Posts tool notices into the origin chat via the member's bot, falling back
@@ -215,10 +216,14 @@ impl TelegramNotifier {
 #[async_trait]
 impl Notifier for TelegramNotifier {
     async fn notify(&self, origin: &Origin, n: Notice) -> anyhow::Result<()> {
+        self.show(origin, n).await.map(drop)
+    }
+
+    async fn show(&self, origin: &Origin, n: Notice) -> anyhow::Result<bool> {
         let chat = ChatId(origin.chat.parse::<i64>()?);
         let e = match &self.bot {
             Some(bot) => match send_notice(bot, chat, &n).await {
-                Ok(()) => return Ok(()),
+                Ok(photo) => return Ok(photo),
                 Err(e) => e,
             },
             None => anyhow::anyhow!("{} has no bot", origin.agent),
@@ -264,7 +269,7 @@ impl Approver for TelegramApprover {
         for o in ask_whom(owners.into_iter().collect(), action.private.as_ref().map(|p| p.chat.as_str())) {
             let chat = ChatId(o as i64);
             let ok = match send_notice(&self.bot, chat, &notice).await {
-                Ok(()) => true,
+                Ok(_) => true,
                 Err(e) => match &self.fallback {
                     Some(lead) => {
                         warn!("approval via member bot failed ({e}); using lead bot");

@@ -378,7 +378,7 @@ impl Daemon {
             Ok(url) => Notice {
                 text: format!(
                     "{name} has no bot yet. Tap the button and confirm the name; I do the rest. If you have a token \
-                     from @BotFather, {how}{}",
+                     from @BotFather, don't send it here, {how}{}",
                     self.too_many_bots()
                 ),
                 buttons: vec![vec![Button::Url { label: format!("Create {name}'s bot"), url }]],
@@ -432,11 +432,14 @@ impl Daemon {
             .filter(|a| !self.members.get(&a.file.name).is_some_and(|m| m.has_bot))
             .collect();
         let Some(agent) = known.or_else(|| meant_for(&new, &without)).cloned() else {
-            let text = format!(
-                "You created @{}, but I can't tell which agent it is for. Send /team bot and the agent's name, and use its \
-                 token from @BotFather there.",
-                new.username
-            );
+            let how = match self.rt.config.gateway.owner_base() {
+                Some(_) => "Send /team bot and the agent's name, and use its token from @BotFather there.",
+                None => {
+                    "Run on the machine: karta onboard telegram. Its token from @BotFather goes in there, not in this chat."
+                }
+            };
+            let text =
+                format!("You created @{}, but I can't tell which agent it is for. {how}", new.username);
             return self.reply(&origin, &text).await;
         };
         let renewed = known.is_some();
