@@ -26,7 +26,7 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 check() {
   echo "$1"
-  rm -rf "$dir/bin"
+  rm -rf "${dir:?}/bin"
   env -u KARTA_VERSION -u KARTA_URL HOME="$dir" KARTA_BIN="$dir/bin" sh -c "$1" || fail "the command failed"
   # A failed download can hide behind the pipe, so look at the result.
   [ -x "$dir/bin/karta" ] || fail "nothing was installed"
