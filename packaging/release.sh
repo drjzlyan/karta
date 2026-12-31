@@ -112,5 +112,6 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 gh release download "$tag" -D "$dir"
 (cd "$dir" && [ "$(ls karta-*.tar.gz | wc -l)" -eq 4 ] && shasum -a 256 -c karta-*.sha256)
+packaging/check-install.sh --strict
 say "$tag is out"
 gh release view "$tag" --json url -q .url

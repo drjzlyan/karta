@@ -1,6 +1,7 @@
 #!/bin/sh
-# Installs karta: curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | sh
-# KARTA_VERSION=v0.1.0 picks a version, KARTA_BIN=/some/dir a folder.
+# Installs karta. The command is in the README: https://github.com/drjzlyan/karta#install
+# KARTA_VERSION=v0.1.0-rc.9 picks a version (without it, the newest full release),
+# KARTA_BIN=/some/dir a folder.
 set -eu
 
 main() {
@@ -23,7 +24,11 @@ main() {
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT
   echo "Downloading $file"
-  curl -fsSL "$base/$file" -o "$dir/$file" || fail "download failed: $base/$file"
+  if ! curl -fsSL "$base/$file" -o "$dir/$file"; then
+    [ "$base" != "$repo/latest/download" ] ||
+      fail "found no full release; copy the command from https://github.com/drjzlyan/karta#install"
+    fail "download failed: $base/$file"
+  fi
   curl -fsSL "$base/$file.sha256" -o "$dir/$file.sha256" || fail "no checksum for $file"
   cd "$dir"
   if command -v sha256sum >/dev/null; then sha256sum -c "$file.sha256" >/dev/null || fail "checksum does not match"
