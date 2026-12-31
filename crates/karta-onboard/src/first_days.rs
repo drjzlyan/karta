@@ -92,7 +92,10 @@ pub async fn reminder(ob: &Onboard) -> Option<Notice> {
     // It starts programs, and waits for them.
     let works = tokio::task::spawn_blocking(move || system::sandbox_works(&looks)).await.unwrap_or(true);
     if cfg!(target_os = "linux") && !works {
-        open.push("• The sandbox: until it works, I ask before every shell command".to_string());
+        open.push(
+            "• The sandbox (karta onboard system): until it works, I ask before every shell command"
+                .to_string(),
+        );
     }
     // One that is only down at the moment is a matter for the checkup.
     let phone = ob.cfg.gateway.tailnet_host().is_none();
