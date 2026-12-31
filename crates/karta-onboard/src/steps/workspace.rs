@@ -10,7 +10,7 @@ use crate::{Onboard, ui};
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     let old = old_agents(ob);
     if ob.guided {
-        if !crate::status::has_key(ob) {
+        if !crate::status::has_key(ob) && !ob.paths.home.join("vault.enc").exists() {
             // From now on it is a new install, which Karta greets when it starts.
             FirstDays::default().save(&ob.paths)?;
         }

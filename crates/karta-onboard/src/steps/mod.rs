@@ -112,10 +112,18 @@ async fn start_service(ob: &Onboard) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Restart it, and look twice whether it stays up.
 pub(super) async fn restart_and_watch(ob: &Onboard) -> anyhow::Result<()> {
+    restart(ob).await?;
+    watch(ob).await
+}
+
+pub(super) async fn restart(ob: &Onboard) -> anyhow::Result<()> {
     crate::hand_back(&ob.paths);
-    ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await?;
+    ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await.map(drop)
+}
+
+/// Look twice whether it stays up after a start.
+pub(super) async fn watch(ob: &Onboard) -> anyhow::Result<()> {
     if ob.dry_run {
         return Ok(());
     }
@@ -140,13 +148,15 @@ pub(super) async fn restart_and_watch(ob: &Onboard) -> anyhow::Result<()> {
 /// only its owner can stop that one.
 pub(crate) fn nobody_else_runs(ob: &Onboard) -> anyhow::Result<()> {
     let free = || std::net::TcpListener::bind(&ob.cfg.gateway.listen).is_ok();
-    for _ in 0..3 {
+    for tries in 0..3 {
         if ui::unattended() || free() {
+            if tries > 0 {
+                ob.by_hand.store(true, Ordering::Relaxed);
+            }
             return Ok(());
         }
         ui::warn(&format!("Something uses {}.", ob.cfg.gateway.listen));
         ui::info("If that is Karta in a terminal, stop it there with Ctrl+C.");
-        ob.by_hand.store(true, Ordering::Relaxed);
         ui::pause("Press Enter when it has stopped")?;
     }
     anyhow::ensure!(
@@ -154,6 +164,7 @@ pub(crate) fn nobody_else_runs(ob: &Onboard) -> anyhow::Result<()> {
         "{} is still in use. If it isn't Karta, `karta onboard system` chooses another port",
         ob.cfg.gateway.listen
     );
+    ob.by_hand.store(true, Ordering::Relaxed);
     Ok(())
 }
 

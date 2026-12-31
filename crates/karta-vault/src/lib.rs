@@ -215,8 +215,19 @@ impl FileVault {
 
     /// Open using the standard key lookup under `home`.
     pub fn open_in(home: &Path, create_key: bool) -> anyhow::Result<(Self, KeySource)> {
-        let (key, src) = load_key(home, create_key)?;
-        Ok((Self::open(home.join("vault.enc"), &key)?, src))
+        let file = home.join("vault.enc");
+        // A new key can't open it, and would hide that the right one is missing.
+        let key_there = [&home.join("vault.key"), Path::new(SEALED_KEY_PATH)].iter().any(|k| k.is_file());
+        let lost = create_key && file.exists() && !key_there;
+        let (key, src) = load_key(home, create_key && !lost).map_err(|e| match lost {
+            true => e.context(format!(
+                "{} has your keys, but the key that opens it is missing. Put `vault.key` back from a backup, \
+                 or move that file away to start with an empty vault",
+                file.display()
+            )),
+            false => e,
+        })?;
+        Ok((Self::open(file, &key)?, src))
     }
 
     fn lock_path(&self) -> PathBuf {
@@ -401,6 +412,17 @@ impl SecretStore for FileVault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lost_key_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, _) = FileVault::open_in(dir.path(), true).unwrap();
+        vault.put("a", SecretString::from("b".to_string()), vec!["shell".into()]).await.unwrap();
+        std::fs::remove_file(dir.path().join("vault.key")).unwrap();
+        let e = FileVault::open_in(dir.path(), true).err().unwrap().to_string();
+        assert!(e.contains("Put `vault.key` back"), "{e}");
+        assert!(!dir.path().join("vault.key").exists());
+    }
 
     #[tokio::test]
     async fn roundtrip_scopes_and_encryption_at_rest() {

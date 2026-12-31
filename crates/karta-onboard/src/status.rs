@@ -36,7 +36,10 @@ pub(crate) struct Machine {
 
 impl Default for Machine {
     fn default() -> Self {
-        let systemd = cfg!(target_os = "linux") && which("systemctl").is_some();
+        // Installed isn't enough: in many containers it doesn't run.
+        let systemd = cfg!(target_os = "linux")
+            && which("systemctl").is_some()
+            && Path::new("/run/systemd/system").is_dir();
         Self {
             sealed_key: karta_vault::SEALED_KEY_PATH.into(),
             systemd,
@@ -60,7 +63,10 @@ pub(crate) async fn state_on(ob: &Onboard, step: Step, m: &Machine) -> State {
             let port =
                 lead_has_bot(ob, m).await || std::net::TcpListener::bind(&ob.cfg.gateway.listen).is_ok();
             let sandbox = !cfg!(target_os = "linux") || system::sandbox_works(ob);
-            done(port && sandbox, "system checks".into())
+            // It can't work here, or the owner said no: once is enough.
+            let told = !sandbox && NotWanted::load(&ob.paths).has(SANDBOX);
+            let note = if told { ", but no sandbox: `karta onboard system`" } else { "" };
+            done(port && (sandbox || told), format!("system checks{note}"))
         }
         Step::Workspace => done(
             ob.paths.config_file().is_file() && (plain || m.sealed_key.is_file()),
@@ -129,7 +135,14 @@ async fn keys(ob: &Onboard, m: &Machine) -> Option<Vec<String>> {
     let names = async { anyhow::Ok(ob.vault()?.list().await?.into_iter().map(|m| m.name).collect()) };
     match names.await {
         Ok(names) => Some(names),
-        Err(_) if !ob.paths.home.join("vault.key").is_file() && m.sealed_key.is_file() => None,
+        // Sealed, unless the vault itself is gone too.
+        Err(_)
+            if !ob.paths.home.join("vault.key").is_file()
+                && m.sealed_key.is_file()
+                && ob.paths.home.join("vault.enc").is_file() =>
+        {
+            None
+        }
         Err(_) => Some(vec![]),
     }
 }
@@ -170,7 +183,14 @@ pub fn linked(ob: &Onboard) -> bool {
         || std::fs::read_to_string(ob.paths.state_dir().join("logins.json")).is_ok_and(|s| s.contains('@'))
 }
 
-/// What the owner said no to, by name: `service`, or an item of part two.
+pub(crate) async fn lead_works(ob: &Onboard) -> bool {
+    lead_has_bot(ob, &Machine::default()).await
+}
+
+/// In `setup.json`: the owner knows that there is no working sandbox.
+pub(crate) const SANDBOX: &str = "sandbox";
+
+/// What the owner said no to, by name: `service`, `sandbox`, or an item of part two.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct NotWanted {
     #[serde(default)]

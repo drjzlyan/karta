@@ -100,7 +100,7 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
         let username = me.username().to_string();
         configure(&bot, a).await;
         ui::ok(&format!("{} → @{username}", a.file.name));
-        if a.file.telegram_bot.is_none() {
+        if a.file.telegram_bot.as_deref().and_then(parse_handle).is_none() {
             // Karta looks for the bot under the name in this file.
             let mut a = a.clone();
             a.file.telegram_bot = Some(karta_core::secret::handle(&secret));
@@ -310,19 +310,22 @@ async fn pair(ob: &Onboard, lead: &(AgentDef, Bot, String)) -> anyhow::Result<u6
     Ok(owner)
 }
 
-/// Everyone says hello. The lead comes first in `bots`, and has done so.
+/// Everyone says hello. The lead comes first in `bots`.
 async fn greet(bots: &[(AgentDef, Bot, String)], owner: u64) {
-    // A bot can only message you after you press Start on it.
-    let others = &bots[1..];
+    // A bot can only message you after you press Start on it. The lead's may be
+    // a new one, with an owner who paired with the one before.
+    let chat = ChatId(owner as i64);
+    let lead_can = bots[0].1.send_chat_action(chat, ChatAction::Typing).await.is_ok();
+    let others = &bots[usize::from(lead_can)..];
     if !others.is_empty() {
-        println!("\n  Now press Start on each teammate so they can message you directly:");
+        println!("\n  Now press Start on each of these so they can message you directly:");
         for (a, bot, user) in others {
             println!("  {}:", capitalize(&a.file.name));
             ui::qr(&format!("https://t.me/{user}?start=hi"));
             let mut offset = 0;
             let deadline = Instant::now() + Duration::from_secs(5 * 60);
             // Already started in an earlier run: this only succeeds then.
-            let mut started = bot.send_chat_action(ChatId(owner as i64), ChatAction::Typing).await.is_ok();
+            let mut started = bot.send_chat_action(chat, ChatAction::Typing).await.is_ok();
             while !started && Instant::now() < deadline {
                 for u in poll(bot, &mut offset).await {
                     if let UpdateKind::Message(m) = u.kind

@@ -48,6 +48,11 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     ui::info(&format!("Then Karta runs all the time, also after a restart. It is copied to {PROGRAM}, and"));
     ui::info(&format!("the service is {UNIT_PATH}."));
     let yes = ui::allow("Install and start Karta as a service (sudo)?")?;
+    let runs = super::service_active(ob).await;
+    if !yes && runs {
+        ui::info("OK, the service stays as it is.");
+        return Ok(());
+    }
     if !ui::unattended() {
         NotWanted::load(&ob.paths).set(&ob.paths, "service", !yes)?;
     }
@@ -55,10 +60,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         ui::info(&format!("Not installed. What it would be is in {}", save_unit(ob, &text)?.display()));
         return Ok(());
     }
-    if !super::service_active(ob).await {
+    if !runs {
         super::nobody_else_runs(ob)?;
-        // It is started here, and not by hand anymore.
-        ob.by_hand.store(false, Ordering::Relaxed);
     }
     let current = std::env::current_exe()?.display().to_string();
     if current != PROGRAM {
@@ -72,10 +75,14 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
 /// Karta is only said to run if it still does after a while.
 async fn start(ob: &Onboard) -> anyhow::Result<()> {
     ui::info("Checking for a few seconds that it stays up…");
-    let started = super::restart_and_watch(ob).await;
+    super::restart(ob).await?;
     ob.loaded_now().await;
-    match started {
-        Ok(()) => ui::ok("karta is running and will start on boot. Logs: journalctl -u karta -f"),
+    match super::watch(ob).await {
+        Ok(()) => {
+            // Not by hand anymore.
+            ob.by_hand.store(false, Ordering::Relaxed);
+            ui::ok("karta is running and will start on boot. Logs: journalctl -u karta -f");
+        }
         // An answer file may leave out the bots, and then Karta can't run yet.
         Err(_) if ui::unattended() => ui::warn("the service didn't stay up; check `journalctl -u karta -e`"),
         Err(e) => {
@@ -129,6 +136,28 @@ mod tests {
             let stdout = format!("MainPID={pid}\nActiveState={state}\n");
             Ok(Output { success: true, stdout, stderr: String::new() })
         }
+    }
+
+    /// sudo says no.
+    struct Refuses;
+
+    #[async_trait::async_trait]
+    impl Runner for Refuses {
+        async fn run(&self, _: &str, _: &[String], _: Duration) -> anyhow::Result<Output> {
+            Ok(Output { success: false, stdout: String::new(), stderr: "not allowed".into() })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_fails_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ob = Onboard::new(KartaPaths::at(dir.path()), false).unwrap();
+        (ob.runner, ob.reader, ob.waits) = (Arc::new(Refuses), Arc::new(Refuses), [Duration::ZERO; 2]);
+        let mark = ob.paths.state_dir().join("restart-needed");
+        std::fs::create_dir_all(ob.paths.state_dir()).unwrap();
+        std::fs::write(&mark, "").unwrap();
+        let e = start(&ob).await.unwrap_err().to_string();
+        assert!(e.contains("not allowed") && mark.exists(), "{e}");
     }
 
     #[tokio::test]

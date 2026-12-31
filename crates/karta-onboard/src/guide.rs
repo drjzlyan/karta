@@ -106,8 +106,9 @@ impl Item {
 
 pub(crate) async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     ob.guided = true;
+    let start = chrono::Utc::now();
     if part_one(ob).await? || FirstDays::waiting(&ob.paths) {
-        ending(ob).await;
+        ending(ob, start).await;
     }
     rest(ob).await
 }
@@ -142,8 +143,9 @@ async fn part_one(ob: &mut Onboard) -> anyhow::Result<bool> {
     Ok(news)
 }
 
-/// The way to the first chat.
-async fn ending(ob: &Onboard) {
+/// The way to the first chat. The service may have been up long enough to have
+/// written already, but not before `start`.
+async fn ending(ob: &Onboard, start: chrono::DateTime<chrono::Utc>) {
     let Some(lead) = status::lead(ob) else { return };
     let name = capitalize(&lead.file.name);
     let link = username(ob, &lead).await.map(|u| format!(": https://t.me/{u}")).unwrap_or_default();
@@ -158,15 +160,18 @@ async fn ending(ob: &Onboard) {
         return;
     }
     let mut tries = 40;
-    while waiting && tries > 0 && FirstDays::waiting(&ob.paths) {
+    while tries > 0 && FirstDays::waiting(&ob.paths) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         tries -= 1;
     }
-    if waiting && tries > 0 {
+    let welcomed = FirstDays::load(&ob.paths).and_then(|f| f.welcomed);
+    if welcomed.is_some_and(|w| w >= start) {
         println!("🎉 {name} has written to you{link}");
+    } else if FirstDays::waiting(&ob.paths) {
+        ui::warn(&format!("{name} hasn't written to you yet{link}"));
+        println!("   If nothing comes in the next minutes, see `journalctl -u karta -e`.");
     } else {
-        println!("🎉 {name} is running{link}");
-        println!("   No answer there? See `journalctl -u karta -e`.");
+        println!("{name} is running{link}");
     }
 }
 
