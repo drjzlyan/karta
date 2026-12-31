@@ -141,7 +141,13 @@ impl Backups {
                     if !["400", "413", "422"].iter().any(|s| text.contains(&format!("returned {s}"))) {
                         self.state().resting.insert(model.clone(), Instant::now());
                     }
-                    wrong = Some(wrong.unwrap_or(e));
+                    // Whoever asked can do something about that one.
+                    wrong = match wrong {
+                        Some(first) if karta_core::too_long(&first) || !karta_core::too_long(&e) => {
+                            Some(first)
+                        }
+                        _ => Some(e),
+                    };
                 }
             }
         }
@@ -313,6 +319,8 @@ mod tests {
         }
         fake.breaks("m", "x returned 402: the first reason");
         assert!(ask(&b, "m").await.unwrap_err().to_string().contains("the first reason"));
+        fake.breaks("m3", "x returned 400: prompt is too long");
+        assert!(ask(&b, "m").await.unwrap_err().to_string().contains("prompt is too long"));
         fake.works("m2");
         assert_eq!(ask(&b, "m").await.unwrap(), "m2", "tried again if nothing else is left");
     }

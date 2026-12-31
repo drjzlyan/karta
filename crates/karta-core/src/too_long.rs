@@ -2,10 +2,17 @@
 //! model. There is no common code for it.
 
 /// OpenAI's code; what servers for open models say; and Claude's words.
-const WAYS: [&str; 5] =
-    ["context_length_exceeded", "context length", "context window", "prompt is too long", "too many tokens"];
+const WAYS: [&str; 7] = [
+    "context_length_exceeded",
+    "context length",
+    "context window",
+    "context limit",
+    "context size",
+    "prompt is too long",
+    "too many tokens",
+];
 
-pub(crate) fn too_long(e: &anyhow::Error) -> bool {
+pub fn too_long(e: &anyhow::Error) -> bool {
     let text = format!("{e:#}").to_lowercase();
     // A limit per minute also counts tokens.
     !text.contains("returned 429") && (text.contains("returned 413") || WAYS.iter().any(|w| text.contains(w)))
@@ -22,6 +29,8 @@ mod tests {
             "x returned 413 Payload Too Large: ",
             r#"x returned 400 Bad Request: {"error": {"code": "context_length_exceeded"}}"#,
             "x returned 400 Bad Request: This model's maximum context length is 131072 tokens",
+            "x returned 400 Bad Request: the request exceeds the available context size",
+            "x returned 400 Bad Request: input length and `max_tokens` exceed context limit: 9 + 9 > 10",
             "OpenAI failed: Your input exceeds the context window of this model",
             "x returned 400 Bad Request: prompt is too long: 210000 tokens > 200000 maximum",
         ] {

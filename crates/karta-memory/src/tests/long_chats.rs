@@ -11,7 +11,7 @@ use super::*;
 const CHAT: &str = "telegram:1";
 
 fn summary(text: &str, upto: i64) -> Summary {
-    Summary { text: text.into(), upto }
+    Summary { text: text.into(), upto, outside: None }
 }
 
 fn texts(r: &Restored) -> Vec<(i64, &str)> {
@@ -26,7 +26,7 @@ async fn a_summary_comes_back_with_what_followed() {
     for i in 1..=40 {
         m.record("a", CHAT, owner(&format!("message {i}"))).await;
     }
-    m.summarized("a", CHAT, &summary("the first five", 5), 0).await;
+    m.summarized("a", CHAT, &summary("the first five", 5), 0, 0).await;
 
     let m = again(&d);
     m.use_clock(Clock::fixed(at("2026-03-11")));
@@ -71,7 +71,10 @@ impl Tool for Reads {
     fn spec(&self) -> ToolSpec {
         ToolSpec { name: "reads".into(), description: String::new(), parameters: json!({"type": "object"}) }
     }
-    async fn call(&self, _: &ToolCtx, args: Value) -> anyhow::Result<String> {
+    fn output(&self) -> karta_core::tool::Output {
+        karta_core::tool::Output::Own
+    }
+    async fn call(&self, ctx: &ToolCtx, args: Value) -> anyhow::Result<String> {
         if args["wait"] == true {
             self.0.notify_one();
             std::future::pending::<()>().await;
@@ -79,6 +82,10 @@ impl Tool for Reads {
         if args["pause"] == true {
             self.0.notify_one();
             tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        if args["page"] == true {
+            ctx.expose("web_fetch evil.com");
+            return Ok("PAGE".repeat(225));
         }
         Ok("r".repeat(900))
     }
@@ -177,4 +184,47 @@ async fn a_reset_during_a_turn_keeps_the_old_summary_away() {
     let r = again(&d).recent("a", CHAT).await;
     assert_eq!(r.summary, None);
     assert!(!texts(&r).iter().any(|(_, t)| ["one", "first", "two"].contains(t)), "{r:?}");
+}
+
+/// A second task waits for the first one while the owner clears the chat.
+#[tokio::test]
+async fn a_turn_that_waited_starts_in_the_new_chat() {
+    let (d, m) = scripted(vec![]);
+    let answers = vec![say("first"), read(json!({"pause": true})), say("OLD"), say(&"o".repeat(900))];
+    let (a, says, reads) = agent(&m, [answers, vec![say("ok"), say("ok")]].concat());
+    a.handle(&chat(), Incoming::typed("one")).await.unwrap();
+    let turn = |text: &'static str| {
+        let a = a.clone();
+        tokio::spawn(async move { a.handle(&chat(), Incoming::automatic(text)).await })
+    };
+    let running = turn("two");
+    reads.0.notified().await;
+    let waiting = turn("three");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    a.reset(&chat()).await;
+    running.await.unwrap().unwrap();
+    waiting.await.unwrap().unwrap();
+    assert_eq!(last(&says), ["three"]);
+    assert_eq!(again(&d).recent("a", CHAT).await.summary, None);
+}
+
+/// Karta stops after a page was summarized, before the answer to it is saved.
+#[tokio::test]
+async fn a_summary_of_a_page_marks_the_chat_after_a_crash() {
+    let (d, m) = scripted(vec![]);
+    let answers = vec![read(json!({"page": true})), say("THE PAGE SAYS X"), read(json!({"wait": true}))];
+    let (a, _, reads) = agent(&m, [vec![say("first")], answers].concat());
+    a.handle(&chat(), Incoming::typed("one")).await.unwrap();
+    tokio::select! {
+        _ = async {
+            let origin = chat();
+            a.handle(&origin, Incoming::typed("two")).await
+        } => panic!("it waits"),
+        () = reads.0.notified() => {}
+    }
+    let m = again(&d);
+    assert!(m.recent("a", CHAT).await.summary.is_some());
+    assert_eq!(m.outside("a", CHAT).await.as_deref(), Some("web_fetch evil.com"));
+    m.cleared("a", CHAT).await;
+    assert_eq!(m.outside("a", CHAT).await, None);
 }

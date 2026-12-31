@@ -584,10 +584,11 @@ impl MemoryHook for Memory {
     async fn recent(&self, agent: &str, conversation: &str) -> Restored {
         let chat = (agent.to_string(), conversation.to_string());
         let db = self.db();
+        let cleared = db.cleared(agent, conversation).unwrap_or_default();
         let with_summary = || -> anyhow::Result<Option<Restored>> {
             let Some(s) = db.summary(agent, conversation)? else { return Ok(None) };
             let messages = db.after(agent, conversation, s.upto)?;
-            Ok(Some(Restored { summary: Some(s), messages }))
+            Ok(Some(Restored { summary: Some(s), messages, cleared }))
         };
         let restored = with_summary().unwrap_or_else(|e| {
             tracing::error!("could not read the summary of a conversation: {e:#}");
@@ -599,7 +600,8 @@ impl MemoryHook for Memory {
         }
         guard(&self.summarized).remove(&chat);
         let since = db.now() - store::LOADED;
-        Restored { summary: None, messages: db.recent(agent, conversation, 30, since).unwrap_or_default() }
+        let messages = db.recent(agent, conversation, 30, since).unwrap_or_default();
+        Restored { summary: None, messages, cleared }
     }
 
     async fn outside(&self, agent: &str, conversation: &str) -> Option<String> {
@@ -609,9 +611,9 @@ impl MemoryHook for Memory {
         })
     }
 
-    async fn summarized(&self, agent: &str, conversation: &str, s: &Summary, forgets: u64) {
+    async fn summarized(&self, agent: &str, conversation: &str, s: &Summary, forgets: u64, cleared: i64) {
         guard(&self.summarized).insert((agent.into(), conversation.into()), s.upto);
-        if let Err(e) = self.db().save_summary(agent, conversation, s, forgets) {
+        if let Err(e) = self.db().save_summary(agent, conversation, s, forgets, cleared) {
             tracing::error!("could not save the summary of a conversation: {e:#}");
         }
     }
@@ -623,10 +625,11 @@ impl MemoryHook for Memory {
         })
     }
 
-    async fn cleared(&self, agent: &str, conversation: &str) {
-        if let Err(e) = self.db().clear(agent, conversation) {
+    async fn cleared(&self, agent: &str, conversation: &str) -> i64 {
+        self.db().clear(agent, conversation).unwrap_or_else(|e| {
             tracing::error!("could not clear the conversation: {e:#}");
-        }
+            0
+        })
     }
 }
 
@@ -741,7 +744,14 @@ mod tests {
         m.record("a", "telegram:1", owner("my plumber is Adaeze")).await;
         m.record("a", "telegram:1", owner("who is my plumber?")).await;
         assert_eq!(find().await, "nothing found");
-        m.summarized("a", "telegram:1", &Summary { text: "Talked about trades".into(), upto: 1 }, 0).await;
+        m.summarized(
+            "a",
+            "telegram:1",
+            &Summary { text: "Talked about trades".into(), upto: 1, outside: None },
+            0,
+            0,
+        )
+        .await;
         let found = find().await;
         assert!(found.contains("Adaeze") && !found.contains("who is"), "{found}");
 

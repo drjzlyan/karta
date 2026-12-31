@@ -80,7 +80,7 @@ CREATE INDEX passages_model ON passages(model);
 -- what stands for the older part of a chat; forgets: how often something was forgotten when it was made
 CREATE TABLE summaries(
   agent TEXT NOT NULL, conversation TEXT NOT NULL, text TEXT NOT NULL, upto INTEGER NOT NULL,
-  forgets INTEGER NOT NULL, PRIMARY KEY(agent, conversation));
+  outside TEXT, forgets INTEGER NOT NULL, PRIMARY KEY(agent, conversation));
 "];
 
 /// A chat is loaded again with messages of this many seconds, at most.
@@ -522,13 +522,20 @@ impl Store {
 
     /// Keep the summary of a conversation instead of the last one. `false` if
     /// something was forgotten since there were `forgets`, or the conversation
-    /// was reset: then it may have what must be gone.
-    pub fn save_summary(&self, agent: &str, conv: &str, s: &Summary, forgets: u64) -> anyhow::Result<bool> {
+    /// was reset since `cleared`: then it may have what must be gone.
+    pub fn save_summary(
+        &self,
+        agent: &str,
+        conv: &str,
+        s: &Summary,
+        forgets: u64,
+        cleared: i64,
+    ) -> anyhow::Result<bool> {
         let n = self.db.execute(
-            "INSERT OR REPLACE INTO summaries SELECT ?1, ?2, ?3, ?4, ?5
-             WHERE ?5 = COALESCE((SELECT CAST(value AS INTEGER) FROM state WHERE key='forgets'), 0)
-             AND ?4 > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)",
-            params![agent, conv, s.text, s.upto, forgets as i64],
+            "INSERT OR REPLACE INTO summaries(agent, conversation, text, upto, outside, forgets)
+             SELECT ?1, ?2, ?3, ?4, ?6, ?5 WHERE ?5 = COALESCE((SELECT CAST(value AS INTEGER) FROM state WHERE key='forgets'), 0)
+             AND ?7 = COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0) AND ?4 > ?7",
+            params![agent, conv, s.text, s.upto, forgets as i64, s.outside, cleared],
         )?;
         Ok(n > 0)
     }
@@ -536,10 +543,10 @@ impl Store {
     /// The summary of a conversation. An older version of Karta doesn't remove
     /// it when something is forgotten, or on `/reset`.
     pub fn summary(&self, agent: &str, conv: &str) -> anyhow::Result<Option<Summary>> {
-        let sql = "SELECT text, upto FROM summaries WHERE agent=?1 AND conversation=?2
+        let sql = "SELECT text, upto, outside FROM summaries WHERE agent=?1 AND conversation=?2
              AND forgets = COALESCE((SELECT CAST(value AS INTEGER) FROM state WHERE key='forgets'), 0)
              AND upto > COALESCE((SELECT upto FROM cleared WHERE agent=?1 AND conversation=?2), 0)";
-        let row = |r: &rusqlite::Row| Ok(Summary { text: r.get(0)?, upto: r.get(1)? });
+        let row = |r: &rusqlite::Row| Ok(Summary { text: r.get(0)?, upto: r.get(1)?, outside: r.get(2)? });
         Ok(self.db.query_row(sql, [agent, conv], row).optional()?)
     }
 
@@ -555,7 +562,12 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        Ok(found.map(|from| from.unwrap_or_else(|| "earlier messages".into())))
+        // Karta may have stopped before the answer to that text was saved.
+        let summarized = || Ok::<_, anyhow::Error>(self.summary(agent, conv)?.and_then(|s| s.outside));
+        match found {
+            Some(from) => Ok(Some(from.unwrap_or_else(|| "earlier messages".into()))),
+            None => summarized(),
+        }
     }
 
     /// The message in which the owner typed this, if it is one of their last
@@ -573,7 +585,8 @@ impl Store {
             .map(|(id, t)| (id, t.chars().count())))
     }
 
-    pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<()> {
+    /// Returns [`Store::cleared`] from now on.
+    pub fn clear(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO cleared SELECT ?1, ?2, COALESCE(MAX(id), 0) FROM episodes",
@@ -581,7 +594,13 @@ impl Store {
         )?;
         tx.execute("DELETE FROM summaries WHERE agent=? AND conversation=?", [agent, conv])?;
         tx.commit()?;
-        Ok(())
+        self.cleared(agent, conv)
+    }
+
+    /// The last message before the last reset of a conversation.
+    pub fn cleared(&self, agent: &str, conv: &str) -> anyhow::Result<i64> {
+        let sql = "SELECT COALESCE((SELECT upto FROM cleared WHERE agent=? AND conversation=?), 0)";
+        Ok(self.db.query_row(sql, [agent, conv], |r| r.get(0))?)
     }
 
     /// As [`Store::with_words`].
@@ -1620,21 +1639,25 @@ mod tests {
         for text in ["one", "two", "three", "four", "five"] {
             s.add_episode("a", "c", Said { role: Role::User, text, typed: None, outside: None }).unwrap();
         }
-        let of = |text: &str, upto| Summary { text: text.into(), upto };
-        assert!(s.save_summary("a", "c", &of("first", 2), 0).unwrap());
+        let of = |text: &str, upto| Summary { text: text.into(), upto, outside: None };
+        assert!(s.save_summary("a", "c", &of("first", 2), 0, 0).unwrap());
         assert_eq!(open().summary("a", "c").unwrap(), Some(of("first", 2)));
-        assert!(s.save_summary("a", "c", &of("second", 4), 0).unwrap());
+        assert!(s.save_summary("a", "c", &of("second", 4), 0, 0).unwrap());
         assert_eq!(s.summary("a", "c").unwrap(), Some(of("second", 4)));
         assert_eq!((s.summary("b", "c").unwrap(), s.summary("a", "d").unwrap()), (None, None));
         let later: Vec<_> =
             s.after("a", "c", 3).unwrap().into_iter().map(|(id, m)| (id, m.content)).collect();
         assert_eq!(later, [(4, "four".to_string()), (5, "five".to_string())]);
 
-        s.clear("a", "c").unwrap();
+        assert_eq!(s.clear("a", "c").unwrap(), 5);
         assert_eq!(s.summary("a", "c").unwrap(), None);
         assert!(s.after("a", "c", 0).unwrap().is_empty());
-        // From a turn that was still running.
-        assert!(!s.save_summary("a", "c", &of("old", 5), 0).unwrap());
+        // From a turn that was still running, also if its answer came later.
+        for upto in [5, 6] {
+            assert!(!s.save_summary("a", "c", &of("old", upto), 0, 0).unwrap());
+        }
+        assert!(s.save_summary("a", "c", &of("new", 6), 0, 5).unwrap());
+        s.clear("a", "c").unwrap();
         assert_eq!(s.summary("a", "c").unwrap(), None);
     }
 

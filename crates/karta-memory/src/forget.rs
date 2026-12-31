@@ -817,7 +817,7 @@ mod tests {
     }
 
     fn summary(text: &str, upto: i64) -> Summary {
-        Summary { text: text.into(), upto }
+        Summary { text: text.into(), upto, outside: None }
     }
 
     #[test]
@@ -825,9 +825,9 @@ mod tests {
         let (d, mut s) = store();
         let id = unit(&mut s);
         assert!(
-            s.save_summary("a", CHAT, &summary("The locker opens with fifty-ninety-three", 3), 0).unwrap()
+            s.save_summary("a", CHAT, &summary("The locker opens with fifty-ninety-three", 3), 0, 0).unwrap()
         );
-        assert!(s.save_summary("b", "telegram:2", &summary("Talked about a violin", 2), 0).unwrap());
+        assert!(s.save_summary("b", "telegram:2", &summary("Talked about a violin", 2), 0, 0).unwrap());
         // As a copy made before a later upgrade will be.
         let copy = d.path().join("memory.v3.db");
         s.db.execute("VACUUM INTO ?", [copy.to_str().unwrap()]).unwrap();
@@ -836,8 +836,8 @@ mod tests {
         assert_eq!(s.summary("a", CHAT).unwrap(), None);
         assert_eq!(s.summary("b", "telegram:2").unwrap(), None);
         // From a turn that began before.
-        assert!(!s.save_summary("a", CHAT, &summary("5093", 4), 0).unwrap());
-        assert!(s.save_summary("a", CHAT, &summary("fine", 4), 1).unwrap());
+        assert!(!s.save_summary("a", CHAT, &summary("5093", 4), 0, 0).unwrap());
+        assert!(s.save_summary("a", CHAT, &summary("fine", 4), 1, 0).unwrap());
         assert!(s.clean().unwrap());
         for word in ["fifty-ninety", "violin", "5093"] {
             assert_eq!(in_files(d.path(), word), Vec::<String>::new(), "{word}");
@@ -848,7 +848,7 @@ mod tests {
     fn a_word_only_in_a_summary_is_a_trace() {
         let (_d, mut s) = store();
         owner(&mut s, "a", "What does the page say?");
-        s.save_summary("a", CHAT, &summary("The page says 5093", 1), 0).unwrap();
+        s.save_summary("a", CHAT, &summary("The page says 5093", 1), 0, 0).unwrap();
         let find = |s: &Store| s.traces(&[], &words(&["5093"])).unwrap();
         let (own, others) = find(&s).split("a");
         assert!(!own.is_empty() && others.is_empty());
@@ -857,7 +857,7 @@ mod tests {
             own.list(None).unwrap(),
             "1. A summary of a chat has these words. All saved summaries are removed"
         );
-        s.save_summary("b", CHAT, &summary("5093!", 1), 0).unwrap();
+        s.save_summary("b", CHAT, &summary("5093!", 1), 0, 0).unwrap();
         assert_eq!(find(&s).count(), "2 summaries of chats");
         let t = find(&s);
         s.remove(&t).unwrap();
@@ -869,7 +869,7 @@ mod tests {
     fn an_older_program_forgot_something() {
         let (_d, mut s) = store();
         owner(&mut s, "a", "hello");
-        s.save_summary("a", CHAT, &summary("x", 1), 0).unwrap();
+        s.save_summary("a", CHAT, &summary("x", 1), 0, 0).unwrap();
         s.db.execute("INSERT INTO state VALUES('forgets', '1')", []).unwrap();
         assert_eq!(s.summary("a", CHAT).unwrap(), None);
     }
