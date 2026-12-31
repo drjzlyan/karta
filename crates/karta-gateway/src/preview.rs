@@ -124,7 +124,14 @@ impl PreviewManager {
         self.stop(id).await.ok();
         // Otherwise the readiness check below would find whatever is already
         // there and publish some unrelated local service on the tailnet.
-        if tokio::net::TcpStream::connect(("127.0.0.1", dev_port)).await.is_ok() {
+        // A program that Karta is just starting can hold on to a closed port for
+        // a moment, so look again before giving up.
+        let since = Instant::now();
+        while tokio::net::TcpStream::connect(("127.0.0.1", dev_port)).await.is_ok() {
+            if since.elapsed() < Duration::from_secs(1) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
             bail!("port {dev_port} is already in use on this machine; pick another");
         }
 
@@ -382,15 +389,13 @@ mod tests {
     async fn one_port_for_everything() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().canonicalize().unwrap();
-        // Find a free local port for the "dev server".
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        // A program another test is just starting can hold on to it for a moment.
-        for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        // A port for the "dev server" that is only free a moment later.
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(held);
+        });
         let cfg = GatewayConfig { public_host: Some("box.tail1.ts.net".into()), ..Default::default() };
         let pm = PreviewManager::new(cfg, ws.clone());
         let cmd = format!("python3 -m http.server {port} --bind 127.0.0.1");
