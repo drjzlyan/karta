@@ -11,6 +11,7 @@ karta-core.workspace = true
 karta-net.workspace = true
 karta-vault.workspace = true
 karta-providers.workspace = true
+karta-scheduler.workspace = true
 karta-tools.workspace = true
 karta-tailscale.workspace = true
 karta-channels.workspace = true

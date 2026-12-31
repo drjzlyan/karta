@@ -1551,6 +1551,45 @@ async fn wizard(e: &Env, args: &[&str], answers: &[(&str, &str)]) -> (String, St
 }
 
 #[tokio::test]
+async fn the_wizard_changes_a_team_without_replacing_it() {
+    let e = Env::new().await;
+    let ws = e.dir.path().join("ws");
+    let read = |f: &str| std::fs::read_to_string(ws.join(f)).unwrap_or_default();
+    let lead = read("agents/main/agent.toml") + "max_steps = 77\nmodel = \"hf:c/d\"\n";
+    std::fs::write(ws.join("agents/main/agent.toml"), &lead).unwrap();
+    std::fs::write(ws.join("agents/main/SOUL.md"), "Written by the owner.\n").unwrap();
+    std::fs::write(ws.join("memory/USER.md"), "# About my owner\n\n- Name: Kim\n").unwrap();
+    let task = json!([{"id": "t1", "agent": "scout", "chat": "42", "prompt": "look", "cron": null,
+        "next": "2099-01-01T09:00:00+00:00", "outside": null}]);
+    let schedule = e.home().join("state/schedule.json");
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    std::fs::write(&schedule, task.to_string()).unwrap();
+    let down = "\x1b[B";
+    let ask = [("What now?", down), ("What should change?", "drop scout, add a writer")];
+
+    let leave = [ask[0], ask[1], ("Change the team like this?", &format!("{down}{down}"))];
+    let (screen, _) = wizard(&e, &["onboard", "team"], &leave).await;
+    assert!(screen.contains("➕ quill") && screen.contains("➖ scout leaves"), "{screen}");
+    assert!(
+        screen.contains("the team stays as it is") && !screen.contains("One agent, or a team"),
+        "{screen}"
+    );
+    assert_eq!(read("agents/main/agent.toml"), lead);
+    assert!(ws.join("agents/scout").exists() && !ws.join("agents/quill").exists());
+
+    let (screen, sudo) = wizard(&e, &["onboard", "team"], &ask).await;
+    assert!(screen.contains("the team is changed") && sudo.contains("systemctl restart karta"), "{screen}");
+    assert_eq!(read("agents/main/SOUL.md"), "Written by the owner.\n");
+    let now = read("agents/main/agent.toml");
+    for want in ["max_steps = 77", "\"hf:c/d\"", "secret://telegram/main", "lead = true", "quill"] {
+        assert!(now.contains(want), "no {want} in {now}");
+    }
+    assert_eq!(read("memory/USER.md"), "# About my owner\n\n- Name: Kim\n");
+    assert!(!ws.join("agents/scout").exists() && ws.join("retired-agents").is_dir());
+    assert!(!std::fs::read_to_string(&schedule).unwrap().contains("scout"), "its tasks are gone");
+}
+
+#[tokio::test]
 async fn the_wizard_restarts_only_for_a_change() {
     const RESTART: &str = "Karta must restart to use this";
     let e = Env::new().await;
