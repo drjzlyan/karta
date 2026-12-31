@@ -868,7 +868,6 @@ async fn onboarding_from_nothing_to_a_working_team() {
         ("Model for all tasks", DOWN),
         ("Model for embedding", DOWN),
         ("Token for Main", "1:lead"),
-        ("Go on now, or later", DOWN),
         ("What should your agents call you", "Kim"),
         ("How should they talk to you", "short, in English"),
         ("What should change", "add a writer"),
@@ -889,7 +888,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
             paired = true;
             e.say(OWNER, &format!("/start {}", rest.split_whitespace().next().unwrap()));
         }
-        if term.question().is_some_and(|q| q.contains("Go on now")) {
+        if term.question().is_some_and(|q| q.contains("What next?")) {
             break;
         }
         assert!(term.runs(), "{screen}");
@@ -932,12 +931,14 @@ async fn onboarding_from_nothing_to_a_working_team() {
         assert_eq!(r.send().await.unwrap().status(), 200, "{url}");
     };
     let (mut linked, mut grouped, mut created) = (false, 0, false);
+    // One item, then all others, then Enter.
+    let mut list = ["\x1b[B\x1b[B", DOWN].into_iter();
     while term.runs() {
         if !term.quiet().await {
             continue;
         }
         let screen = term.screen();
-        assert!(!screen.contains("offers it again"), "{screen}");
+        assert!(!screen.contains("isn't finished"), "{screen}");
         // What the owner does on the phone.
         let after = |mark: &str| {
             screen.split(mark).nth(1).map(|r| r.split_whitespace().next().unwrap_or_default().to_string())
@@ -980,6 +981,9 @@ async fn onboarding_from_nothing_to_a_working_team() {
         {
             stop(karta).await;
         }
+        if term.question().is_some_and(|q| q.contains("What next?")) {
+            term.answer(&[("What next?", list.next().unwrap_or_default())]);
+        }
         term.answer(&answers);
     }
     let screen = term.screen();
@@ -994,7 +998,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
         "the group is ready",
         "linked me@example.com",
         "key page works end to end",
-        "That's all for now",
+        "`karta onboard` goes on here",
     ] {
         assert!(screen.contains(want), "no {want:?} in:\n{screen}");
     }
@@ -1076,7 +1080,7 @@ async fn part_one_goes_on_where_it_stopped() {
     assert!(!screen.contains("Token for") && !screen.contains("Replace"), "{screen}");
     let code = screen.split("t.me/k_bot?start=").nth(1).unwrap().split_whitespace().next().unwrap();
     e.say(OWNER, &format!("/start {code}"));
-    let screen = term.until("Go on now", &answers).await;
+    let screen = term.until("What next?", &answers).await;
     assert!(screen.contains("Start Karta with `karta run`"), "{screen}");
     drop(term);
 
@@ -1105,7 +1109,7 @@ async fn part_one_goes_on_where_it_stopped() {
         );
     }
     let screen = Term::open(&e, &stubs, &["onboard"]).until("", &answers).await;
-    assert!(!screen.contains("Start Karta with") && screen.contains("Still open"), "{screen}");
+    assert!(!screen.contains("Start Karta with") && screen.contains("What is still open"), "{screen}");
 }
 
 #[tokio::test]
@@ -1128,9 +1132,56 @@ async fn a_full_install_is_asked_nothing() {
     let before = files();
     let mut term = Term::open(&e, &stubs, &["onboard"]);
     let screen = term.until("", &[]).await;
-    assert!(screen.contains("Everything is set up") && term.asked.is_empty(), "{screen}");
+    assert!(screen.contains("Everything is set up") && term.asked.len() == 1, "{screen}");
+    assert!(term.asked[0].contains("What next?"), "{:?}", term.asked);
     assert!(files() == before && !e.home().join("state/first-days.json").exists());
     assert!(!stubs.sudo().contains("karta"), "{}", stubs.sudo());
+}
+
+#[tokio::test]
+async fn the_list_does_what_is_chosen() {
+    const DOWN: &str = "\x1b[B";
+    let e = Env::new().await;
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    std::fs::write(e.home().join("state/owners.json"), format!("{{\"owners\": [{OWNER}]}}")).unwrap();
+    let setup = e.home().join("state/setup.json");
+    std::fs::write(&setup, r#"{"not_wanted": ["browser", "seal", "phone"]}"#).unwrap();
+    let stubs = Stubs::new(&e);
+    stubs.put("active", "");
+    let not_wanted = || std::fs::read_to_string(&setup).unwrap();
+
+    // Later, all, about you, group, …
+    let no = format!("{DOWN}{DOWN}");
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    term.until("What next?", &[]).await;
+    term.answer(&[("", DOWN)]);
+    let screen = term.until("What next?", &[("Set this up now?", &no)]).await;
+    assert!(screen.contains("━━ About you ━━") && screen.contains("━━ A Telegram group ━━"), "{screen}");
+    assert!(not_wanted().contains("profile") && not_wanted().contains("group"), "{}", not_wanted());
+    let screen = term.until("", &[]).await;
+    assert!(screen.contains("Everything is set up") && screen.contains("About you (not wanted)"), "{screen}");
+
+    // It is still there to be chosen, and then it is wanted again.
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    term.until("What next?", &[]).await;
+    term.answer(&[("", DOWN)]);
+    let screen = term.until("What next?", &[("call you", "Kim")]).await;
+    assert!(screen.contains("saved; change it any time") && !not_wanted().contains("profile"), "{screen}");
+    drop(term);
+
+    // What is done can be changed, with all the questions of that step.
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    term.until("What next?", &[]).await;
+    term.answer(&[("", "\x1b[A")]); // up from the first is the last
+    term.until("What do you want to change?", &[]).await;
+    term.answer(&[("", &DOWN.repeat(5))]);
+    let screen = term.until("What next?", &[("Model for", DOWN), ("Model id", "hf:x/y")]).await;
+    assert!(
+        screen.contains("Choose models ━━") && term.asked.iter().any(|q| q.contains("steps in")),
+        "{screen}"
+    );
+    let screen = term.until("", &[]).await;
+    assert_eq!(screen.matches("✔ Karta must restart to use this").count(), 1, "{screen}");
 }
 
 #[tokio::test]
@@ -1706,6 +1757,22 @@ async fn a_sealed_service_answers() {
     assert!(out.contains("karta is running") && out.contains("sealed already"), "{out}");
     e.say(OWNER, "and now?");
     e.expect("echo: and now?").await;
+
+    // The list needs no sudo, and only a step with keys asks for it.
+    let bin = e.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stubs = Stubs(bin);
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    let screen = term.until("What next?", &[]).await;
+    assert!(!screen.contains("sudo") && !screen.contains("━━ Step"), "{screen}");
+    assert!(screen.contains("the vault key is sealed") && !screen.contains("A bot for each"), "{screen}");
+    term.answer(&[("", "\x1b[A")]);
+    term.until("What do you want to change?", &[]).await;
+    term.answer(&[("", &"\x1b[B".repeat(4))]);
+    let screen = term.until("Run `sudo karta onboard provider` now?", &[]).await;
+    assert!(screen.contains("Your keys are sealed"), "{screen}");
+    let screen = term.until("", &[("Run `sudo", "n")]).await;
+    assert!(screen.contains("nothing was changed") && !e.home().join("vault.key").exists(), "{screen}");
 }
 
 /// Programs that play the machine, in front of the real ones.

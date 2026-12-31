@@ -185,67 +185,205 @@ async fn username(ob: &Onboard, lead: &karta_core::config::AgentDef) -> Option<S
     )
 }
 
-async fn open_items(ob: &Onboard) -> Vec<Item> {
+/// The items as they are now.
+#[derive(Debug, Default)]
+pub struct Rows {
+    pub open: Vec<Item>,
+    /// Open too, but the owner said no.
+    pub not_wanted: Vec<Item>,
+}
+
+pub async fn rows(ob: &Onboard) -> Rows {
     let no = NotWanted::load(&ob.paths);
-    let mut open = Vec::new();
+    let mut rows = Rows::default();
     for i in Item::ALL {
-        if !no.has(i.name()) && i.is_open(ob).await {
-            open.push(i);
+        if i.is_open(ob).await {
+            if no.has(i.name()) { rows.not_wanted.push(i) } else { rows.open.push(i) }
         }
     }
-    open
+    rows
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Choice {
+    Later,
+    AllOpen,
+    One(Item),
+    Change,
+}
+
+/// Leaving comes first, so that Enter alone starts nothing.
+fn choices(rows: &Rows) -> Vec<(String, Choice)> {
+    let line = |title: &str, why: &str| format!("{title:<26} {why}");
+    let mut all = vec![("Later".to_string(), Choice::Later)];
+    if rows.open.len() > 1 {
+        all.push((format!("All open ones ({})", rows.open.len()), Choice::AllOpen));
+    }
+    all.extend(rows.open.iter().map(|i| (line(i.title(), i.why()), Choice::One(*i))));
+    for i in &rows.not_wanted {
+        all.push((line(&format!("{} (not wanted)", i.title()), i.why()), Choice::One(*i)));
+    }
+    all.push(("Change something that is done…".into(), Choice::Change));
+    all
 }
 
 async fn rest(ob: &mut Onboard) -> anyhow::Result<()> {
-    let open = open_items(ob).await;
-    if open.is_empty() {
-        println!("\nEverything is set up. `karta doctor` checks it.");
-        let steps: Vec<_> = Step::ALL.iter().map(|s| s.name()).collect();
-        println!("To change something: `karta onboard <step>`, with one of: {}.", steps.join(", "));
-        return Ok(());
+    for i in Item::ALL {
+        for s in i.steps() {
+            // Agents and bots are named above, with part one.
+            if let State::Done(what) = state(ob, *s).await
+                && !matches!(i, Item::Team | Item::Bots)
+            {
+                ui::ok(&what);
+            }
+        }
     }
-    println!("\nStill open. Your agents work without these:");
-    for i in &open {
-        println!("   {:<26} {}", i.title(), i.why());
+    loop {
+        let rows = rows(ob).await;
+        println!();
+        if rows.open.is_empty() {
+            println!("Everything is set up.");
+        } else {
+            println!("Your agents work already. What is still open makes them more useful:");
+        }
+        let all = choices(&rows);
+        let labels: Vec<String> = all.iter().map(|c| c.0.clone()).collect();
+        match all[ui::select("What next?", &labels, 0)?].1 {
+            Choice::Later => break,
+            Choice::AllOpen => all_open(ob).await?,
+            Choice::One(item) => {
+                NotWanted::load(&ob.paths).set(&ob.paths, item.name(), false)?;
+                set_up(ob, item).await;
+            }
+            Choice::Change => change(ob).await?,
+        }
     }
-    println!();
-    if ui::select("Go on now, or later with `karta onboard`?", &["Later".into(), "Now".into()], 0)? == 0 {
-        return Ok(());
-    }
+    println!("\n`karta onboard` goes on here, and `karta doctor` checks the setup.");
+    Ok(())
+}
+
+async fn all_open(ob: &mut Onboard) -> anyhow::Result<()> {
     for item in Item::ALL {
         // Looked up again: a second agent makes a group possible.
-        if !open_items(ob).await.contains(&item) {
+        if !rows(ob).await.open.contains(&item) {
             continue;
         }
         println!("\n━━ {} ━━", item.title());
         ui::info(item.why());
-        if !ui::confirm("Set this up now?", true)? {
-            continue;
-        }
-        if let Err(e) = set_up(ob, item).await {
-            ui::warn(&format!("{}: {e:#}", item.title()));
-            ui::info("`karta onboard` offers it again.");
+        let ways = ["Set it up", "Not now", "I don't want this"].map(String::from);
+        match ui::select("Set this up now?", &ways, 0)? {
+            0 => set_up(ob, item).await,
+            1 => {}
+            _ => NotWanted::load(&ob.paths).set(&ob.paths, item.name(), true)?,
         }
     }
-    println!("\nThat's all for now. `karta onboard` shows what is open, `karta doctor` checks the setup.");
     Ok(())
 }
 
-async fn set_up(ob: &mut Onboard, item: Item) -> anyhow::Result<()> {
+/// Any step, with all its questions.
+async fn change(ob: &mut Onboard) -> anyhow::Result<()> {
+    let mut labels = vec!["Back".to_string()];
+    labels.extend(Step::ALL.iter().map(|s| s.title().to_string()));
+    let Some(i) = ui::select("What do you want to change?", &labels, 0)?.checked_sub(1) else {
+        return Ok(());
+    };
+    let step = Step::ALL[i];
+    ob.guided = false;
+    let result = async {
+        with_keys(ob, &[step]).await?;
+        crate::walk(ob, vec![step]).await
+    };
+    let result = result.await;
+    ob.guided = true;
+    if let Err(e) = result {
+        ui::warn(&format!("{e:#}"));
+    }
+    Ok(())
+}
+
+/// Asked before each step, not once: the key may have been sealed a moment ago.
+async fn with_keys(ob: &Onboard, steps: &[Step]) -> anyhow::Result<()> {
+    if steps.iter().any(|s| s.needs_vault()) && karta_vault::needs_sudo(&ob.paths.home) {
+        // The run with sudo doesn't know what Karta has read before.
+        ob.restart_if_needed().await?;
+        rerun_with_sudo(steps, ob.dry_run, ob.guided)?;
+    }
+    Ok(())
+}
+
+/// A failure is only told: the list comes next, and has it again.
+async fn set_up(ob: &mut Onboard, item: Item) {
+    if let Err(e) = try_to_set_up(ob, item).await {
+        ui::warn(&format!("{} isn't finished: {e:#}", item.title()));
+    }
+}
+
+async fn try_to_set_up(ob: &mut Onboard, item: Item) -> anyhow::Result<()> {
     let mut steps = Vec::new();
     for s in item.steps() {
         if item != Item::Phone || *s == Step::Verify || state(ob, *s).await.is_open() {
             steps.push(*s);
         }
     }
-    if steps.iter().any(|s| s.needs_vault()) && karta_vault::needs_sudo(&ob.paths.home) {
-        rerun_with_sudo(&steps, ob.dry_run, true)?;
-    }
+    with_keys(ob, &steps).await?;
     for s in steps {
         if item == Item::Phone {
-            println!("\n  {}", s.title());
+            println!("\n━━ {} ━━", s.title());
         }
         do_step(ob, s).await?;
+        // The test at the end would only wait for a phone that can't come.
+        if item == Item::Phone && !ob.dry_run && state(ob, s).await.is_open() {
+            anyhow::bail!("the step “{}” is still open", s.title());
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_leaves_and_what_is_not_wanted_comes_last() {
+        let rows = Rows { open: vec![Item::Phone, Item::Seal], not_wanted: vec![Item::Browser] };
+        let all: Vec<Choice> = choices(&rows).into_iter().map(|c| c.1).collect();
+        let one = Choice::One;
+        let want = [
+            Choice::Later,
+            Choice::AllOpen,
+            one(Item::Phone),
+            one(Item::Seal),
+            one(Item::Browser),
+            Choice::Change,
+        ];
+        assert_eq!(all, want);
+        assert!(choices(&rows)[4].0.contains("Chrome (not wanted)"));
+        let none: Vec<Choice> = choices(&Rows::default()).into_iter().map(|c| c.1).collect();
+        assert_eq!(none, [Choice::Later, Choice::Change]);
+    }
+
+    #[test]
+    fn only_steps_with_keys_need_sudo() {
+        let needs = |i: &Item| i.steps().iter().any(|s| s.needs_vault());
+        let with: Vec<Item> = Item::ALL.into_iter().filter(needs).collect();
+        assert_eq!(with, [Item::Phone, Item::Team, Item::Bots, Item::Group]);
+        assert_eq!(Item::ALL.last(), Some(&Item::Seal));
+    }
+
+    #[tokio::test]
+    async fn a_group_needs_two_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let ob = Onboard::new(karta_core::config::KartaPaths::at(dir.path()), true).unwrap();
+        let add = |name: &str| {
+            crate::team::write_member(&crate::team::only_member(name, "helps"), dir.path()).unwrap()
+        };
+        add("milo");
+        let open = rows(&ob).await.open;
+        assert!(open.contains(&Item::Team) && !open.contains(&Item::Group), "{open:?}");
+        add("scout");
+        NotWanted::default().set(&ob.paths, "profile", true).unwrap();
+        let now = rows(&ob).await;
+        assert!(!now.open.contains(&Item::Team) && now.open.contains(&Item::Group), "{now:?}");
+        assert_eq!(now.not_wanted, [Item::Profile]);
+    }
 }

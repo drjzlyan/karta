@@ -356,7 +356,9 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, go_on: bool)
     }
     result?;
     restart?;
-    if !all {
+    if go_on {
+        println!("\nDone. More: `karta onboard`");
+    } else if !all {
         println!("\nDone. Run `karta doctor` any time to re-check the setup.");
     }
     Ok(())
@@ -389,7 +391,7 @@ pub(crate) async fn do_step(ob: &mut Onboard, step: Step) -> anyhow::Result<()> 
     r
 }
 
-async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
+pub(crate) async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
     let mut i = 0;
     while let Some(&step) = steps.get(i) {
         let total = steps.len();
