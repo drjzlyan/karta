@@ -7,6 +7,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 
+use karta_core::config::KartaPaths;
+use karta_vault::{KeySource, load_key};
+
 use super::which;
 use crate::{Onboard, ui};
 
@@ -20,6 +23,19 @@ impl Default for Places {
     fn default() -> Self {
         Self { credential: karta_vault::SEALED_KEY_PATH.into(), unit: super::service::UNIT_PATH.into() }
     }
+}
+
+/// Where the service writes which key it opened the vault with.
+fn record(paths: &KartaPaths) -> PathBuf {
+    paths.state_dir().join("vault-key-from")
+}
+
+/// For the service, at each start. That it runs doesn't tell: in some
+/// containers systemd starts it without the sealed key, and says nothing.
+pub fn record_key_source(paths: &KartaPaths) {
+    let sealed = matches!(load_key(&paths.home, false), Ok((_, KeySource::SystemdCredential(_))));
+    let _ = std::fs::create_dir_all(paths.state_dir())
+        .and_then(|()| std::fs::write(record(paths), if sealed { "sealed" } else { "file" }));
 }
 
 const QUICK: Duration = Duration::from_secs(30);
@@ -162,11 +178,22 @@ async fn install_unit(ob: &Onboard, at: &Places, text: &str) -> anyhow::Result<(
     super::service::install_unit(ob, &at.unit, text).await
 }
 
-/// Restart the service with this unit, and see that it stays up. It takes the
-/// sealed key before the plain file, so then the sealed one opens the vault.
+/// Restart the service with this unit, and see that it stays up and opened the
+/// vault with the sealed key, not with the plain one that is still there.
 async fn start_with(ob: &Onboard, at: &Places, unit: &str) -> anyhow::Result<()> {
     install_unit(ob, at, unit).await?;
-    restart_and_watch(ob).await
+    if ob.dry_run {
+        return restart_and_watch(ob).await;
+    }
+    let record = record(&ob.paths);
+    let _ = std::fs::remove_file(&record);
+    anyhow::ensure!(!record.exists(), "{} can't be removed", record.display());
+    restart_and_watch(ob).await?;
+    match std::fs::read_to_string(&record) {
+        Ok(from) if from == "sealed" => Ok(()),
+        Ok(_) => bail!("systemd did not give it the sealed key, which happens in some containers"),
+        Err(_) => bail!("it doesn't say which key it uses; is it an older version?"),
+    }
 }
 
 async fn restart_and_watch(ob: &Onboard) -> anyhow::Result<()> {
@@ -213,7 +240,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
-    use karta_core::config::KartaPaths;
     use karta_tailscale::{Output, Runner};
 
     use super::*;
@@ -227,6 +253,10 @@ mod tests {
         /// What encrypting writes instead of the key.
         breaks_the_key: bool,
         no_sync: bool,
+        /// systemd starts the service without the sealed key.
+        withholds_the_key: bool,
+        /// The unit and the service's record, once the world is there.
+        files: Mutex<(PathBuf, PathBuf)>,
     }
 
     #[async_trait]
@@ -254,6 +284,12 @@ mod tests {
                 ["systemctl", "show", ..] => {
                     let mut s = self.states.lock().unwrap();
                     stdout = if s.len() > 1 { s.remove(0) } else { s[0] }.into();
+                }
+                ["systemctl", "restart", _] => {
+                    let (unit, record) = self.files.lock().unwrap().clone();
+                    let named = std::fs::read_to_string(unit)?.contains("LoadCredentialEncrypted");
+                    std::fs::create_dir_all(record.parent().unwrap())?;
+                    std::fs::write(record, if named && !self.withholds_the_key { "sealed" } else { "file" })?;
                 }
                 ["systemctl", ..] => {}
                 _ => panic!("unexpected: {a:?}"),
@@ -287,6 +323,7 @@ mod tests {
             Places { credential: dir.path().join("etc/vault.cred"), unit: dir.path().join("karta.service") };
         let unit = super::super::service::unit("kim", &home.display().to_string(), "/w", "/k", false);
         std::fs::write(&at.unit, &unit).unwrap();
+        *machine.files.lock().unwrap() = (at.unit.clone(), record(&ob.paths));
         World { _dir: dir, ob, at, machine, unit }
     }
 
@@ -340,6 +377,14 @@ mod tests {
                 "it runs again as before: {done:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_service_that_runs_with_the_plain_key_proves_nothing() {
+        let w = world(Machine { withholds_the_key: true, states: vec![UP].into(), ..Default::default() });
+        let e = seal(&w.ob, &w.at).await.unwrap_err().to_string();
+        assert!(e.contains("did not give it the sealed key"), "{e}");
+        assert!(w.key() && !w.at.credential.exists() && w.unit_now() == w.unit);
     }
 
     #[tokio::test]
