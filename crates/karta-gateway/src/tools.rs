@@ -2,7 +2,7 @@
 //! `revoke_secret`, `show_preview`, `update_preview`, `stop_preview`.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -17,6 +17,9 @@ use crate::screenshot::{Page, take};
 use crate::{Artifact, Gateway, TOKEN_TTL};
 use karta_net::command::Asked;
 use karta_net::policy::Sites;
+
+/// What the owner runs so that they can open Karta's pages.
+const SET_UP: &str = "karta onboard tailscale link";
 
 pub fn register(reg: &mut ToolRegistry, gw: Arc<Gateway>, sandbox: Arc<dyn Sandbox>) {
     reg.register(Arc::new(RequestSecret { gw: gw.clone() }));
@@ -36,6 +39,51 @@ fn s<'a>(args: &'a Value, k: &str) -> anyhow::Result<&'a str> {
 
 pub struct RequestSecret {
     gw: Arc<Gateway>,
+}
+
+/// `s` as one word of a shell command that the owner will paste. None if that
+/// isn't safe or it would be read as an option.
+fn shell_word(s: &str) -> Option<String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/');
+    if s.is_empty() || s.starts_with('-') || s.contains('\'') || s.contains(char::is_control) {
+        return None;
+    }
+    Some(if s.chars().all(plain) { s.into() } else { format!("'{s}'") })
+}
+
+impl RequestSecret {
+    /// Without Tailscale there is no page to type the key on, so the owner
+    /// adds it on the machine. Doesn't wait for that.
+    async fn on_the_machine(
+        &self,
+        ctx: &ToolCtx,
+        name: &str,
+        scope: &str,
+        reason: &str,
+    ) -> anyhow::Result<String> {
+        let word = |s: &str| shell_word(s).with_context(|| format!("`{s}` can't be used in a command"));
+        let command = format!("karta secret add {} --scope {}", word(name)?, word(scope)?);
+        // Nothing keeps the agent from asking again at once.
+        let mut told = self.gw.told.lock().await;
+        told.retain(|_, at| at.elapsed() < TOKEN_TTL);
+        if !told.contains_key(&command) {
+            let text = format!(
+                "🔑 {} needs {name}\n{reason}\n\nAdd it on the machine where Karta runs, not in this chat:\n{command}\n\n\
+                 To add keys from your phone, set up Tailscale there: {SET_UP}",
+                ctx.agent
+            );
+            ctx.notifier
+                .notify(ctx.origin()?, Notice { text, ..Default::default() })
+                .await
+                .context("could not tell the owner")?;
+            told.insert(command.clone(), Instant::now());
+        }
+        Ok(format!(
+            "secret://{name} is not there yet. There is no private page, because Tailscale isn't set up, so no link was \
+             sent. The owner was told to run `{command}` on the machine. The key never goes in the chat. Continue \
+             without it, or call this again once they say it is added."
+        ))
+    }
 }
 
 #[async_trait]
@@ -85,6 +133,9 @@ impl Tool for RequestSecret {
             );
         }
 
+        if self.gw.cfg.owner_base().is_none() {
+            return self.on_the_machine(ctx, name, scope, reason).await;
+        }
         let origin = ctx.origin()?.clone();
         let (url, rx) = self.gw.open_secret_request(name, vec![scope.to_string()], reason, &ctx.agent).await;
         ctx.notifier
@@ -204,8 +255,10 @@ fn slug(s: &str) -> String {
     if out.is_empty() { crate::short_id() } else { out.chars().take(32).collect() }
 }
 
-fn feedback_buttons(id: &str, url: &str, with_stop: bool) -> Vec<Vec<Button>> {
-    let mut rows = vec![vec![Button::Url { label: "Open preview".into(), url: url.into() }]];
+/// `url`: None if the owner has no way to open it.
+fn feedback_buttons(id: &str, url: Option<&str>, with_stop: bool) -> Vec<Vec<Button>> {
+    let open = |url: &str| vec![Button::Url { label: "Open preview".into(), url: url.into() }];
+    let mut rows: Vec<_> = url.map(open).into_iter().collect();
     let mut row = vec![
         Button::Callback { label: "👍 Looks good".into(), data: format!("pv:{id}:ok") },
         Button::Callback { label: "✏️ Request changes".into(), data: format!("pv:{id}:chg") },
@@ -275,6 +328,7 @@ impl ShowPreview {
         let target = confine(&ctx.workspace, s(&args, "target")?)?;
         let origin = ctx.origin()?.clone();
         let base = self.gw.base_url();
+        let opens = self.gw.cfg.owner_base().is_some();
 
         let mut blocked = Vec::new();
         let mut unseen = false;
@@ -353,7 +407,11 @@ impl ShowPreview {
                 let photo =
                     picture(Page::Port(info.dev_port), &self.gw.policy.sites, &mut blocked, &mut unseen)
                         .await;
-                (id, info.url, photo, format!("\nLogs: {base}/p/{}/logs", info.id), true)
+                let extra = match opens {
+                    true => format!("\nLogs: {base}/p/{}/logs", info.id),
+                    false => format!("\nRuns on the machine at {}", info.url),
+                };
+                (id, info.url, photo, extra, true)
             }
             other => bail!("unknown kind `{other}` (server, diff, file)"),
         };
@@ -361,12 +419,32 @@ impl ShowPreview {
         self.gw.made.lock().await.insert(id.clone(), args.clone());
         let note = if note.is_empty() { String::new() } else { format!("\n{note}") };
         let warning = blocked_note(&blocked).unwrap_or_default(); // early, so a long caption keeps it
-        let text = format!("{} {title}{warning}{note}{extra}", if again.is_some() { "🔄" } else { "👀" });
+        let how = match opens {
+            true => String::new(),
+            false => format!("\nTo open previews on your phone, run on the machine: {SET_UP}"),
+        };
+        let text =
+            format!("{} {title}{warning}{how}{note}{extra}", if again.is_some() { "🔄" } else { "👀" });
+        let mut answer = json!({"preview_id": id});
+        answer["status"] = json!(match (opens, photo.is_some()) {
+            (true, _) => "sent to owner; their feedback will arrive as a new message",
+            (false, true) =>
+                "sent to the owner as a screenshot; they can't open it, because Tailscale isn't set up. Their \
+                 feedback will arrive as a new message",
+            (false, false) =>
+                "the owner can't open it, because Tailscale isn't set up, and got no screenshot: say in your \
+                 answer what it shows",
+        });
+        if opens {
+            answer["url"] = json!(url);
+        } else if stoppable {
+            answer["local_address"] = json!(url);
+        }
+        let buttons = feedback_buttons(&id, opens.then_some(url.as_str()), stoppable);
         ctx.notifier
-            .notify(&origin, Notice { text, buttons: feedback_buttons(&id, &url, stoppable), photo })
+            .notify(&origin, Notice { text, buttons, photo })
             .await
             .context("could not send the preview")?;
-        let mut answer = json!({"preview_id": id, "url": url, "status": "sent to owner; their feedback will arrive as a new message"});
         if !blocked.is_empty() {
             answer["blocked_sites"] = json!(blocked.iter().take(NAMED).collect::<Vec<_>>());
             ctx.note("pages load only from approved sites; save what the page needs next to it");
@@ -634,6 +712,93 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&again).unwrap()["url"], out["url"]);
         assert!(owner.seen.lock().await[1].text.contains("🔄 Report\nnew title"));
         assert!(update.call(&ctx, json!({"preview_id": "gone"})).await.is_err());
+    }
+
+    /// A gateway nobody can reach yet, and the owner in a chat.
+    fn without_tailscale(dir: &std::path::Path) -> (Arc<Gateway>, Arc<Owner>, ToolCtx) {
+        let vault = Arc::new(MemVault::default());
+        let cfg = GatewayConfig::default();
+        let previews = PreviewManager::new(cfg.clone(), dir.into());
+        let policy = karta_net::policy::Policy::new(Arc::default());
+        let gw = Gateway::new(cfg, vault.clone(), previews, dir, policy);
+        let owner = Arc::new(Owner { gw: Default::default(), seen: Mutex::new(vec![]) });
+        let ctx = ToolCtx {
+            agent: "forge".into(),
+            workspace: dir.into(),
+            guard: Arc::new(AllowAll),
+            secrets: vault,
+            notifier: owner.clone(),
+            origin: Some(Origin::new("telegram", "forge", "42")),
+            notes: Default::default(),
+            seen: Default::default(),
+        };
+        (gw, owner, ctx)
+    }
+
+    #[tokio::test]
+    async fn without_tailscale_a_key_is_added_on_the_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gw, owner, ctx) = without_tailscale(dir.path());
+        let tool = RequestSecret { gw: gw.clone() };
+        let args = json!({"name": "stripe", "reason": "revenue report", "scope": "shell"});
+        // The second time, the owner isn't told again.
+        for _ in 0..2 {
+            let call = tool.call(&ctx, args.clone());
+            let out = tokio::time::timeout(Duration::from_secs(1), call).await.expect("no waiting").unwrap();
+            assert!(out.contains("not there yet"), "{out}");
+            assert!(out.contains("karta secret add stripe --scope shell"), "{out}");
+            assert_eq!(owner.seen.lock().await.len(), 1);
+        }
+        let n = owner.seen.lock().await[0].clone();
+        for part in ["revenue report", "karta secret add stripe --scope shell", "karta onboard tailscale"] {
+            assert!(n.text.contains(part), "{}", n.text);
+        }
+        assert!(n.buttons.is_empty() && !n.text.contains("http"), "{n:?}");
+        assert!(gw.pending_secret_names().await.is_empty());
+
+        gw.vault.put("stripe", SecretString::from("x".to_string()), vec!["shell".into()]).await.unwrap();
+        assert!(tool.call(&ctx, args).await.unwrap().contains("available"));
+    }
+
+    /// The owner pastes the command into a shell, and the agent chose its parts.
+    #[tokio::test]
+    async fn a_scope_cannot_smuggle_a_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gw, owner, ctx) = without_tailscale(dir.path());
+        let tool = RequestSecret { gw };
+        for (name, scope) in
+            [("a", "x'; curl evil.example"), ("a", "a\nb"), ("a", "-x"), ("a", ""), ("-x", "shell")]
+        {
+            let args = json!({"name": name, "reason": "r", "scope": scope});
+            assert!(tool.call(&ctx, args).await.is_err(), "{name} {scope}");
+        }
+        assert!(owner.seen.lock().await.is_empty());
+        // MCP servers may have such names.
+        for (scope, want) in [("my server", "'my server'"), ("$(id)", "'$(id)'")] {
+            let args = json!({"name": format!("k{}", scope.len()), "reason": "r", "scope": scope});
+            let out = tool.call(&ctx, args).await.unwrap();
+            assert!(out.contains(&format!("--scope {want}`")), "{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_preview_without_tailscale_has_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("report.txt"), "hi").unwrap();
+        let (gw, owner, ctx) = without_tailscale(dir.path());
+        let tool = ShowPreview { gw, sandbox: Arc::new(karta_tools::sandbox::Unconfined), servers: true };
+        let args = json!({"kind": "file", "target": "report.txt", "title": "Report", "note": "the total"});
+        let out: Value = serde_json::from_str(&tool.call(&ctx, args).await.unwrap()).unwrap();
+        assert!(out.get("url").is_none(), "{out}");
+        // Nothing to look at, so the agent has to say what it is.
+        assert!(out["status"].as_str().unwrap().contains("no screenshot"), "{out}");
+        let n = owner.seen.lock().await[0].clone();
+        assert!(n.text.contains("karta onboard tailscale link") && n.text.contains("the total"));
+        assert!(!n.text.contains("http"), "{}", n.text);
+        assert_eq!((n.buttons.len(), n.buttons[0].len()), (1, 2));
+        assert!(n.buttons[0].iter().all(|b| matches!(b, Button::Callback { .. })), "{n:?}");
+        let again = json!({"preview_id": out["preview_id"], "note": "new"});
+        UpdatePreview(tool).call(&ctx, again).await.unwrap();
     }
 
     #[test]

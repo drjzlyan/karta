@@ -89,7 +89,7 @@ There you can see and change agents (character, model, tools, skills, checklist,
 
 - **Files and shell** in `projects/`, inside a bubblewrap sandbox.
 - **Previews**: dev servers, diffs and files, as a private link with a screenshot.
-- **Keys**: it asks with a one-time page on your tailnet. Keys are never typed into Telegram and the model only sees `secret://name`.
+- **Keys**: it asks with a one-time page on your tailnet. Keys are never typed into Telegram and the model only sees `secret://name`. Without Tailscale, you add them on the machine with `karta secret add`.
 - **Web**: search, fetch, and a real browser that stays logged in.
 - **Skills**: standard `SKILL.md` folders in `skills/`. Agents write new ones when they work something out, and can find ones other people published (skills.sh); you approve each.
 - **AI providers**: Synthetic, OpenAI, Claude, or any server that speaks OpenAI's chat completions (`kind = "openai-compatible"` and `base_url` in `config.toml`). Change it with `karta onboard provider models` or in the console. You then choose from that provider's models. OpenAI and Claude bill by use, and their web searches cost extra. Claude Opus 5.6 needs 30-day data retention at Anthropic.

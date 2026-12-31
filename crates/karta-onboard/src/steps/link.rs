@@ -7,7 +7,7 @@ use super::{local_gateway, with_service_paused};
 use crate::{Onboard, ui};
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
-    if ob.cfg.gateway.public_host.is_none() {
+    if ob.cfg.gateway.tailnet_host().is_none() {
         anyhow::bail!("set up Tailscale first (`karta onboard tailscale`)");
     }
     with_service_paused(ob, link).await

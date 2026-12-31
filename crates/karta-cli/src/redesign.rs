@@ -324,6 +324,10 @@ impl Daemon {
         let secret = agent.file.telegram_bot.as_deref().and_then(parse_handle).map(String::from);
         let secret = secret.unwrap_or_else(|| format!("telegram/{name}"));
         let reason = format!("The token @BotFather gave you for {name}");
+        // Without Tailscale, the owner can't open the page for a token.
+        if self.rt.config.gateway.owner_base().is_none() {
+            return Some(self.offer_bot_without_page(&name).await);
+        }
         let (url, saved) = self
             .rt
             .gateway
@@ -349,12 +353,7 @@ impl Daemon {
                 (how, vec![paste("Add the token")])
             }
         };
-        if bots::left(&self.rt.paths.state_dir()) == 0 {
-            text.push_str(&format!(
-                "\n\nYou created {} bots in the last day, so Telegram may ask you to wait until tomorrow.",
-                bots::PER_DAY
-            ));
-        }
+        text.push_str(&self.too_many_bots());
         let d = self.clone();
         self.in_background(origin, async move {
             // Not used in time: the owner can ask again.
@@ -370,6 +369,37 @@ impl Daemon {
             Ok(Some(has_a_bot(&name)))
         });
         Some(Notice { text, buttons, photo: None })
+    }
+
+    /// Telegram tells us when the owner has created the bot (see `adopt_bot`).
+    async fn offer_bot_without_page(&self, name: &str) -> Notice {
+        let how = "run on the machine: karta onboard telegram";
+        match self.creation_link(name, &team::suggest_username(name)).await {
+            Ok(url) => Notice {
+                text: format!(
+                    "{name} has no bot yet. Tap the button and confirm the name; I do the rest. If you have a token \
+                     from @BotFather, {how}{}",
+                    self.too_many_bots()
+                ),
+                buttons: vec![vec![Button::Url { label: format!("Create {name}'s bot"), url }]],
+                photo: None,
+            },
+            Err(e) => {
+                tracing::warn!("can't create bots from here: {e:#}");
+                let text = format!("{name} has no bot yet. To give it one, {how}");
+                Notice { text, ..Default::default() }
+            }
+        }
+    }
+
+    fn too_many_bots(&self) -> String {
+        if bots::left(&self.rt.paths.state_dir()) > 0 {
+            return String::new();
+        }
+        format!(
+            "\n\nYou created {} bots in the last day, so Telegram may ask you to wait until tomorrow.",
+            bots::PER_DAY
+        )
     }
 
     async fn creation_link(&self, name: &str, username: &str) -> anyhow::Result<String> {

@@ -216,10 +216,21 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
+    /// `public_host`, unless it is missing or empty.
+    pub fn tailnet_host(&self) -> Option<&str> {
+        self.public_host.as_deref().filter(|h| !h.is_empty())
+    }
+
+    /// Where the owner can open Karta's pages. None: nowhere yet, because
+    /// Tailscale isn't set up.
+    pub fn owner_base(&self) -> Option<String> {
+        (self.tailnet_host().is_some() || !self.require_tailscale_identity).then(|| self.public_base())
+    }
+
     /// Base URL people open: the tailnet URL once onboarded, else the local one.
     pub fn public_base(&self) -> String {
-        match &self.public_host {
-            Some(h) if !h.is_empty() => format!("https://{h}:{}", self.public_port),
+        match self.tailnet_host() {
+            Some(h) => format!("https://{h}:{}", self.public_port),
             _ => format!("http://{}", self.listen),
         }
     }
@@ -461,6 +472,19 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_need_a_tailnet_name() {
+        let on =
+            |host: Option<&str>| GatewayConfig { public_host: host.map(String::from), ..Default::default() };
+        assert_eq!(on(None).owner_base(), None);
+        assert_eq!(on(Some("")).owner_base(), None);
+        let base = on(Some("box.tail1.ts.net")).owner_base();
+        assert_eq!(base.as_deref(), Some("https://box.tail1.ts.net:8080"));
+        // Local development: the local address works.
+        let dev = GatewayConfig { require_tailscale_identity: false, ..on(None) };
+        assert_eq!(dev.owner_base().as_deref(), Some("http://127.0.0.1:18080"));
+    }
 
     #[test]
     fn every_role_has_the_owners_list() {

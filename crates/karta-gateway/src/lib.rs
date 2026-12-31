@@ -68,6 +68,8 @@ pub struct Gateway {
     state_dir: PathBuf,
     logins: Mutex<BTreeSet<String>>,
     secret_requests: Mutex<HashMap<String, SecretRequest>>,
+    /// Commands for adding a key that the owner was sent, and when.
+    told: Mutex<HashMap<String, Instant>>,
     link_tokens: Mutex<HashMap<String, Instant>>,
     artifacts: Mutex<HashMap<String, Artifact>>,
     /// How each preview was made, so it can be refreshed.
@@ -108,6 +110,7 @@ impl Gateway {
             state_dir,
             logins: Mutex::new(logins),
             secret_requests: Mutex::new(HashMap::new()),
+            told: Mutex::new(HashMap::new()),
             link_tokens: Mutex::new(HashMap::new()),
             artifacts: Mutex::new(HashMap::new()),
             made: Mutex::new(HashMap::new()),

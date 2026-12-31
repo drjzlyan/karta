@@ -484,13 +484,15 @@ impl CommandHandler for Commands {
                 }
             }
             "previews" => {
+                let opens = d.rt.config.gateway.owner_base().is_some();
+                let only = if opens { "" } else { " (opens only on the machine)" };
                 let list: Vec<String> =
                     d.rt.gateway
                         .previews
                         .list()
                         .await
                         .iter()
-                        .map(|p| format!("• {} — {}", p.title, p.url))
+                        .map(|p| format!("• {} — {}{only}", p.title, p.url))
                         .collect();
                 or(list.join("\n"), "No previews are running.")
             }
@@ -518,11 +520,13 @@ impl CommandHandler for Commands {
                 if origin.chat.starts_with('-') {
                     "Send me /console in our private chat.".to_string()
                 } else {
+                    let gateway = &d.rt.config.gateway;
                     match karta_console::sign_in_link(&d.rt.paths, &d.rt.config) {
                         Ok(url) => {
                             buttons.push(vec![Button::Url { label: "Open the console".into(), url }]);
                             "Your console link. It works once, on a linked device, for 10 minutes.".into()
                         }
+                        Err(_) if gateway.owner_base().is_none() => karta_console::NEEDS_TAILSCALE.into(),
                         Err(e) => format!("I couldn't make a link: {e:#}"),
                     }
                 }
@@ -535,14 +539,14 @@ impl CommandHandler for Commands {
                     let checks = doctor::checks(&d.rt.paths).await;
                     let bad: Vec<String> =
                         checks.iter().filter(|c| c.level != Level::Ok).map(doctor::Check::line).collect();
-                    if d.rt.config.gateway.public_host.is_some() {
+                    let mut state =
+                        if bad.is_empty() { "Everything looks good.".into() } else { bad.join("\n") };
+                    if d.rt.config.gateway.tailnet_host().is_some() {
                         let url = d.rt.gateway.open_link_token().await;
                         buttons.push(vec![Button::Url { label: "Link this device".into(), url }]);
+                        state.push_str("\n\nTo let a phone or laptop open previews and add keys, open the link on it (works once, 10 min).");
                     }
-                    let state = if bad.is_empty() { "Everything looks good.".into() } else { bad.join("\n") };
-                    format!(
-                        "{state}\n\nTo let a phone or laptop open previews and add keys, open the link on it (works once, 10 min)."
-                    )
+                    state
                 }
             }
             _ => return None,

@@ -31,6 +31,11 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         .await?;
     ui::ok(&format!("{model} answered: {}", r.message.content.trim()));
 
+    // The rest needs a phone that can open Karta's pages.
+    if ob.cfg.gateway.owner_base().is_none() {
+        anyhow::bail!("set up Tailscale first (`karta onboard tailscale`)");
+    }
+
     // Telegram lead + owner.
     let agents = load_agents(&ob.cfg.agents_dir())?;
     let lead =

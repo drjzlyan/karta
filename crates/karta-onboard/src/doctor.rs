@@ -143,6 +143,9 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
         }
         Ok(vault) => {
             r.add(true, Level::Fail, "vault opens", "");
+            let can_seal = cfg!(target_os = "linux")
+                && ["systemctl", "systemd-creds"].iter().all(|p| which(p).is_some());
+            r.0.extend(plain_key(&paths.home, can_seal));
             provider(&mut r, &ob).await;
             for a in &agents {
                 let name = &a.file.name;
@@ -308,9 +311,27 @@ async fn provider(r: &mut Report, ob: &Onboard) {
     }
 }
 
+/// The key that opens the vault lies next to it, and could be sealed.
+fn plain_key(home: &std::path::Path, can_seal: bool) -> Option<Check> {
+    (can_seal && home.join("vault.key").is_file()).then(|| Check {
+        level: Level::Warn,
+        what: "the vault key is a plain file on this machine".into(),
+        fix: "`karta onboard service` can seal it".into(),
+    })
+}
+
 async fn tailscale(r: &mut Report, ob: &Onboard) {
     let fix = "`karta onboard tailscale`";
     let g = &ob.cfg.gateway;
+    if g.tailnet_host().is_none() {
+        r.add(
+            false,
+            Level::Warn,
+            "Tailscale isn't set up yet: no previews, key page or console on your phone",
+            "`karta onboard tailscale link`",
+        );
+        return;
+    }
     let ts = ob.ts_read();
     let st = match ts.status().await {
         Ok(s) => s,
@@ -383,6 +404,26 @@ pub async fn run(paths: &KartaPaths) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn without_tailscale_there_is_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let ob = Onboard::new(KartaPaths::at(dir.path()), true).unwrap();
+        let mut r = Report::default();
+        tailscale(&mut r, &ob).await;
+        assert_eq!(r.0.len(), 1);
+        assert_eq!(r.0[0].level, Level::Warn);
+        assert!(r.0[0].line().contains("Tailscale isn't set up yet"), "{}", r.0[0].line());
+    }
+
+    #[test]
+    fn an_open_vault_key_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(plain_key(dir.path(), true), None);
+        std::fs::write(dir.path().join("vault.key"), "k").unwrap();
+        assert_eq!(plain_key(dir.path(), true).unwrap().level, Level::Warn);
+        assert_eq!(plain_key(dir.path(), false), None, "nothing the owner could do");
+    }
 
     #[tokio::test]
     async fn missing_config_is_reported_not_a_crash() {
