@@ -1139,6 +1139,47 @@ async fn a_full_install_is_asked_nothing() {
 }
 
 #[tokio::test]
+async fn reminders_come_and_stop() {
+    const OPEN: &str = "Still open in my setup";
+    let e = Env::without_tailscale().await;
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    std::fs::write(e.home().join("state/owners.json"), format!("{{\"owners\": [{OWNER}]}}")).unwrap();
+    let file = e.home().join("state/first-days.json");
+    let days_ago = |n: i64| (chrono::Utc::now() - chrono::Duration::days(n)).to_rfc3339();
+    let run = async |n: &str| {
+        let karta = e.start();
+        e.say(OWNER, n);
+        e.expect(&format!("echo: {n}")).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        karta
+    };
+    let quiet = || !e.w.lock().unwrap().sent.iter().any(|(_, t, _)| t.contains(OPEN));
+
+    // An install from before the reminders.
+    stop(run("one").await).await;
+    assert!(quiet());
+
+    std::fs::write(&file, json!({"welcomed": days_ago(2)}).to_string()).unwrap();
+    let karta = run("two").await;
+    let (_, text, _) = e.expect(OPEN).await;
+    assert!(text.contains("Tailscale and your phone") && !text.contains("http"), "{text}");
+    stop(karta).await;
+    stop(run("three").await).await;
+    assert!(quiet(), "only once");
+
+    std::fs::write(&file, json!({"welcomed": days_ago(8), "reminded": 1}).to_string()).unwrap();
+    let karta = run("four").await;
+    let (_, _, kb) = e.expect(OPEN).await;
+    e.press(kb[0][0]["callback_data"].as_str().unwrap());
+    let start = Instant::now();
+    while !std::fs::read_to_string(&file).unwrap().contains("\"stop\":true") {
+        assert!(start.elapsed() < Duration::from_secs(10), "{}", e.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    stop(karta).await;
+}
+
+#[tokio::test]
 async fn the_list_does_what_is_chosen() {
     const DOWN: &str = "\x1b[B";
     let e = Env::new().await;

@@ -17,6 +17,7 @@ use karta_core::secret::parse_handle;
 use karta_core::team::HandoffWatcher;
 use karta_core::{Agent, Incoming, Origin, SecretStore, Situation};
 use karta_memory::Changes;
+use karta_onboard::Onboard;
 use karta_onboard::doctor::{self, Level};
 use karta_onboard::first_days::{self, FirstDays};
 use karta_scheduler::{Fire, Task};
@@ -87,6 +88,33 @@ impl Daemon {
             } else {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
+        }
+    }
+
+    /// Say three times in the first month what is open, unless told to stop.
+    async fn remind_of_setup(self: Arc<Self>) {
+        loop {
+            // Read each time: the wizard and the button write there too.
+            let due = FirstDays::load(&self.rt.paths).and_then(|f| f.due(chrono::Utc::now()));
+            if let Some(reminded) = due {
+                let arrived = match Onboard::new(self.rt.paths.clone(), true) {
+                    Ok(ob) => match first_days::reminder(&ob).await {
+                        Some(notice) => self.notify_owners(notice).await,
+                        None => true,
+                    },
+                    // Someone is editing config.toml.
+                    Err(_) => false,
+                };
+                // Again, as the button may have been pressed in the meantime.
+                let now = FirstDays::load(&self.rt.paths).filter(|_| arrived);
+                if let Some(f) = now
+                    && let Err(e) = (FirstDays { reminded, ..f }).save(&self.rt.paths)
+                {
+                    // Better none than the same one every ten minutes.
+                    return error!("could not note that the owner was reminded: {e:#}");
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
         }
     }
 
@@ -577,6 +605,11 @@ impl CommandHandler for Commands {
         if let Some(answer) = self.0.get()?.rt.memory.pressed(data) {
             return Some(answer);
         }
+        match first_days::stop_pressed(&self.0.get()?.rt.paths, data) {
+            Ok(false) => {}
+            Ok(true) => return Some("OK. `karta doctor` still lists what is open.".into()),
+            Err(e) => return Some(format!("I couldn't save that: {e:#}")),
+        }
         let id = karta_scheduler::cancel_pressed(data)?;
         Some(match self.0.get()?.rt.scheduler.cancel_any(id) {
             Ok(true) => "Task cancelled ✅".into(),
@@ -740,6 +773,7 @@ pub async fn run(paths: KartaPaths) -> anyhow::Result<bool> {
     tokio::spawn(d.clone().model_notes());
     tokio::spawn(d.clone().rule_notes());
     tokio::spawn(d.clone().say_hello());
+    tokio::spawn(d.clone().remind_of_setup());
     let mcp = d.rt.mcp.clone();
     tokio::spawn(async move { mcp.warm_up().await });
 
