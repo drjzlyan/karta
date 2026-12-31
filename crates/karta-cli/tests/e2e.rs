@@ -15,6 +15,7 @@ use tokio::process::{Child, Command};
 
 const OWNER: i64 = 4242;
 const KEY: &str = "sk-live-do-not-leak";
+const TAILNET: &str = "https://box.tail1.ts.net:8080";
 
 #[derive(Default)]
 struct World {
@@ -28,6 +29,8 @@ struct World {
     sent: Vec<(String, String, Value)>,
     llm: Vec<Value>,
     creates_bots: bool,
+    /// Everything ever sent, also what a test has already taken from `sent`.
+    all_sent: String,
 }
 type Shared = Arc<Mutex<World>>;
 
@@ -38,6 +41,15 @@ async fn telegram(
 ) -> Json<Value> {
     let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let token = bot.trim_start_matches("bot").to_string();
+    if method.to_lowercase().starts_with("send") {
+        w.lock().unwrap().all_sent.push_str(&String::from_utf8_lossy(&body));
+        let rows = v["reply_markup"]["inline_keyboard"].as_array().into_iter().flatten();
+        let mut urls = rows.flat_map(|r| r.as_array().unwrap()).filter_map(|b| b["url"].as_str());
+        if urls.any(|u| u.contains("//127.0.0.1") || u.contains("//localhost")) {
+            return Json(json!({"ok": false, "error_code": 400,
+                "description": "Bad Request: inline keyboard button URL is invalid"}));
+        }
+    }
     let result = match method.to_lowercase().as_str() {
         "getme" => {
             let (id, name) = if token.starts_with("1:") { (1, "k_bot") } else { (2, "scout_bot") };
@@ -215,6 +227,15 @@ impl Env {
     }
 
     async fn new() -> Self {
+        Self::with("public_host = \"box.tail1.ts.net\"\n").await
+    }
+
+    async fn without_tailscale() -> Self {
+        Self::with("").await
+    }
+
+    /// Two agents with bots, and more lines for `[gateway]`.
+    async fn with(gateway: &str) -> Self {
         let e = Self::bare().await;
         let ws = e.dir.path().join("ws");
         e.cli(&["init", "--workspace", ws.to_str().unwrap()], "").await;
@@ -224,7 +245,7 @@ impl Env {
             e.cli(&["secret", "add", name], value).await;
         }
         e.write_config(&format!(
-            "allowed_logins = [\"me@example.com\"]\n[automation]\ndoctor_hours = 0\n{MODELS}"
+            "{gateway}allowed_logins = [\"me@example.com\"]\n[automation]\ndoctor_hours = 0\n{MODELS}"
         ));
         let agents = ws.join("agents");
         let first = std::fs::read_to_string(agents.join("main/agent.toml")).unwrap();
@@ -343,6 +364,38 @@ impl Env {
             "bot": {"id": id, "is_bot": true, "first_name": name, "username": username}}}));
     }
 
+    /// The first button that opens one of Karta's pages, at its local address.
+    fn link(&self, kb: &Value) -> String {
+        let mut urls = kb.as_array().into_iter().flatten().flat_map(|r| r.as_array().unwrap());
+        let url = urls.find_map(|b| b["url"].as_str()?.strip_prefix(TAILNET));
+        format!("http://127.0.0.1:{}{}", self.gateway, url.unwrap_or_else(|| panic!("no link: {kb}")))
+    }
+
+    /// Ask the lead to show `shop/` with a server of its own, allow it, and
+    /// wait until it runs. Without a sandbox (not Linux) Karta asks first.
+    async fn show_the_server(&self) -> u16 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        self.say(OWNER, &format!("show the server {port}"));
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(40), "no preview\n{}", self.log());
+            let ask = {
+                let mut w = self.w.lock().unwrap();
+                let i = w.sent.iter().position(|(_, t, _)| t.contains("wants to run show_preview"));
+                i.map(|i| w.sent.remove(i))
+            };
+            if let Some((_, _, kb)) = ask {
+                self.press(kb[0][0]["callback_data"].as_str().unwrap());
+            }
+            if let Ok(r) = reqwest::get(format!("http://127.0.0.1:{port}/")).await
+                && r.text().await.unwrap_or_default().contains("My bigger shop")
+            {
+                return port;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     fn press(&self, data: &str) {
         self.push(json!({"callback_query": {"id": "q", "chat_instance": "x", "data": data, "from": {"id": OWNER, "is_bot": false, "first_name": "O"},
             "message": {"message_id": 7, "date": 1, "chat": {"id": OWNER, "type": "private", "first_name": "O"}, "text": "t"}}}));
@@ -436,8 +489,8 @@ async fn a_day_in_the_life() {
 
     // A key: typed on the page, never seen by the model or the chat.
     e.say(OWNER, "you need a key");
-    let (_, text, _) = e.expect("needs stripe").await;
-    let url = text.split_whitespace().find(|w| w.starts_with("http")).unwrap().to_string();
+    let (_, _, kb) = e.expect("needs stripe").await;
+    let url = e.link(&kb);
     let http = reqwest::Client::new();
     let post = |login: &'static str| {
         http.post(&url)
@@ -944,8 +997,8 @@ async fn the_console_edits_everything_and_only_for_the_owner() {
 
     // The link comes on Telegram; the token is after the `#`.
     e.say(OWNER, "/console");
-    let (_, text, _) = e.expect("console link").await;
-    let link = text.split_once("/console#").unwrap().1.split_whitespace().next().unwrap().to_string();
+    let (_, _, kb) = e.expect("console link").await;
+    let link = e.link(&kb).split_once("/console#").unwrap().1.to_string();
     let sign_in = async |login: Option<&str>, link: &str| {
         let mut r = http.post(format!("{base}/sign-in")).json(&json!({"link": link}));
         if let Some(l) = login {
@@ -1537,8 +1590,8 @@ async fn openai_and_claude_work_too() {
     for kind in ["openai", "anthropic"] {
         let karta = e.start();
         e.say(OWNER, "/console");
-        let (_, text, _) = e.expect("console link").await;
-        let link = text.split_once("/console#").unwrap().1.split_whitespace().next().unwrap().to_string();
+        let (_, _, kb) = e.expect("console link").await;
+        let link = e.link(&kb).split_once("/console#").unwrap().1.to_string();
         let r = http.post(format!("{base}/sign-in")).header("Tailscale-User-Login", "me@example.com");
         let v: Value = r.json(&json!({"link": link})).send().await.unwrap().json().await.unwrap();
         let session = v["session"].as_str().unwrap().to_string();
@@ -1625,10 +1678,10 @@ async fn the_team_changes_from_telegram() {
         e.say(OWNER, "/team");
         let (_, text, kb) = e.expect("quill has no bot yet").await;
         assert!(kb[0][0]["url"].as_str().unwrap().starts_with("https://t.me/newbot/k_bot/karta_quill_"));
-        let url = text.split_whitespace().last().unwrap().to_string();
-        let path = url.split_once("/vault/new/").unwrap().1.to_string();
+        assert!(!text.contains("http"), "{text}");
+        let url = e.link(&kb);
         let r = reqwest::Client::new()
-            .post(format!("http://127.0.0.1:{}/vault/new/{path}", e.gateway))
+            .post(url)
             .header("Tailscale-User-Login", "me@example.com")
             .header("content-type", "application/x-www-form-urlencoded")
             .body(format!("value={token}"));
@@ -1752,9 +1805,9 @@ async fn every_agent_can_show_a_preview() {
     let karta = e.start();
 
     e.say_in_group(OWNER, "@scout_bot show the page", None);
-    let (bot, text, _) = e.expect("👀 Shop").await;
+    let (bot, _, kb) = e.expect("👀 Shop").await;
     assert_eq!(&bot[..1], "2");
-    let url = text.split_whitespace().find(|w| w.starts_with("http")).unwrap().to_string();
+    let url = e.link(&kb);
     let http = reqwest::Client::new();
     let get = async |url: String| {
         let r = http.get(&url).header("Tailscale-User-Login", "me@example.com").send().await.unwrap();
@@ -1768,39 +1821,93 @@ async fn every_agent_can_show_a_preview() {
     std::fs::write(shop.join("index.html"), "<h1>My bigger shop</h1>").unwrap();
     let id = url.split("/a/").nth(1).unwrap().split('/').next().unwrap();
     e.say_in_group(OWNER, &format!("@scout_bot refresh {id}"), None);
-    let (_, text, _) = e.expect("🔄 Shop").await;
-    assert!(text.contains("bigger title") && text.contains(&url), "{text}");
+    let (_, text, kb) = e.expect("🔄 Shop").await;
+    assert!(text.contains("bigger title") && e.link(&kb) == url, "{text}");
     assert!(get(url.clone()).await.1.contains("My bigger shop"));
     // It is told what previews are.
     let asked = e.w.lock().unwrap().llm.last().unwrap()["messages"][0].to_string();
     assert!(asked.contains("show_preview"), "{asked}");
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    e.say_in_group(OWNER, &format!("@scout_bot show the server {port}"), None);
+    e.say_in_group(OWNER, "@scout_bot show the server 5173", None);
     e.expect("\nerror: ").await;
 
-    // The lead has every tool. Without a sandbox (not Linux) it asks first.
-    e.say(OWNER, &format!("show the server {port}"));
-    let start = Instant::now();
-    let url = loop {
-        assert!(start.elapsed() < Duration::from_secs(40), "no preview\n{}", e.log());
-        let ask = {
-            let mut w = e.w.lock().unwrap();
-            let i = w.sent.iter().position(|(_, t, _)| t.contains("wants to run show_preview"));
-            i.map(|i| w.sent.remove(i))
-        };
-        if let Some((_, _, kb)) = ask {
-            e.press(kb[0][0]["callback_data"].as_str().unwrap());
-        }
-        let live = format!("http://127.0.0.1:{port}/");
-        if let Ok(r) = http.get(&live).send().await
-            && r.text().await.unwrap_or_default().contains("My bigger shop")
-        {
-            break live;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    // The lead has every tool.
+    e.show_the_server().await;
+    let (_, _, kb) = e.expect("👀 Shop server").await;
+    assert!(e.link(&kb).ends_with("/p/shop-server/"), "{kb}");
+    stop(karta).await;
+}
+
+/// Before Tailscale is set up, nothing Karta says may lead to a page that
+/// can't open. It says what to do on the machine instead.
+#[tokio::test]
+async fn without_tailscale_no_message_has_a_dead_link() {
+    let e = Env::without_tailscale().await;
+    let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
+    let cfg = cfg.replace("[telegram]", &format!("[telegram]\nowners = [{OWNER}]"));
+    std::fs::write(e.home().join("config.toml"), cfg).unwrap();
+    e.cli(&["secret", "rm", "telegram/scout"], "").await;
+    let shop = e.dir.path().join("ws/projects/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    std::fs::write(shop.join("index.html"), "<h1>My bigger shop</h1>").unwrap();
+    let karta = e.start();
+    let setup = "karta onboard tailscale link";
+
+    // It goes on at once instead of waiting for a page.
+    e.say(OWNER, "you need a key");
+    let (_, text, kb) = e.expect("needs stripe").await;
+    assert!(text.contains("karta secret add stripe --scope shell") && kb.is_null(), "{text} {kb}");
+    e.expect("tool said: secret://stripe is not there yet").await;
+
+    e.say(OWNER, "show the page");
+    let (_, text, kb) = e.expect("👀 Shop").await;
+    assert!(text.contains(setup) && !format!("{text}{kb}").contains("Open preview"), "{text} {kb}");
+    // This Telegram takes no photos, so the agent must not think that one arrived.
+    e.expect("got no screenshot").await;
+
+    e.say(OWNER, "/previews");
+    e.expect("No previews are running").await;
+    let port = e.show_the_server().await;
+    let local = format!("http://127.0.0.1:{port}/");
     let (_, text, _) = e.expect("👀 Shop server").await;
-    assert!(text.contains(&url), "{text}");
+    assert!(text.contains(&local) && !text.contains("Open preview"), "{text}");
+    e.say(OWNER, "/previews");
+    let (_, text, _) = e.expect("• Shop server").await;
+    assert!(text.contains(&local) && text.contains("only on the machine"), "{text}");
+
+    e.say(OWNER, "/console");
+    let (_, text, kb) = e.expect("the console needs Tailscale").await;
+    assert!(text.contains(setup) && !text.contains("couldn't") && kb.is_null(), "{text} {kb}");
+    assert!(!e.home().join("state/console.json").exists());
+    let o = e.karta().arg("console").output().await.unwrap();
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains(setup));
+
+    e.say(OWNER, "/setup");
+    let (_, text, kb) = e.expect("Tailscale isn't set up yet").await;
+    assert!(!text.contains("open the link") && kb.is_null(), "{text} {kb}");
+
+    // Two agents without a bot.
+    e.say(OWNER, "/agent new kit fixes things");
+    e.expect("kit joined the team").await;
+    let start = Instant::now();
+    while e.log().matches("karta is running").count() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(20), "no restart:\n{}", e.log());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // A new bot needs only Telegram.
+    e.say(OWNER, "/team bot scout");
+    let (_, text, kb) = e.expect("scout has no bot yet").await;
+    assert!(text.contains("karta onboard telegram"), "{text}");
+    assert!(kb.as_array().unwrap().len() == 1 && kb[0].as_array().unwrap().len() == 1, "{kb}");
+    // One for nobody in particular: its token must not end up in this chat.
+    e.create_bot(OWNER, "https://t.me/newbot/k_bot/other_bot?name=Other", 5);
+    let (_, text, _) = e.expect("I can't tell which agent").await;
+    assert!(text.contains("karta onboard telegram") && !text.contains("/team bot"), "{text}");
+    e.create_bot(OWNER, kb[0][0]["url"].as_str().unwrap(), 4);
+    e.expect("scout has its own bot now").await;
+
+    let page = format!("127.0.0.1:{}", e.gateway);
+    assert!(!e.w.lock().unwrap().all_sent.contains(&page), "a link that can't open");
     stop(karta).await;
 }

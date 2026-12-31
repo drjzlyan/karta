@@ -162,7 +162,7 @@ pub async fn local_gateway(ob: &Onboard) -> anyhow::Result<LocalGateway> {
     );
     let listener = tokio::net::TcpListener::bind(&ob.cfg.gateway.listen)
         .await
-        .map_err(|e| anyhow::anyhow!("gateway port {} busy: {e}", ob.cfg.gateway.listen))?;
+        .map_err(|e| anyhow::anyhow!("gateway port {} busy: {e}. If Karta runs in a terminal (`karta run`), stop it, do this step again and start it afterwards", ob.cfg.gateway.listen))?;
     let router = karta_gateway::web::router(gw.clone());
     let task = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;

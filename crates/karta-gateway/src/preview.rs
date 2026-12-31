@@ -196,8 +196,8 @@ impl PreviewManager {
         }
 
         // Without Tailscale, only this machine can open it anyway.
-        let url = match &self.cfg.public_host {
-            Some(h) if !h.is_empty() => format!("{}/p/{id}/", self.cfg.public_base()),
+        let url = match self.cfg.tailnet_host() {
+            Some(_) => format!("{}/p/{id}/", self.cfg.public_base()),
             _ => format!("http://127.0.0.1:{dev_port}/"),
         };
         let info = PreviewInfo { id: id.into(), title: title.into(), command: command.into(), dev_port, url };

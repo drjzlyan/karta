@@ -576,13 +576,21 @@ async fn left(ob: &Onboard, steps: &[Step]) -> anyhow::Result<Vec<String>> {
     if !with.is_empty() {
         l.push(format!("open each bot in Telegram once and press Start: {}", names(&with)));
     }
-    if ob.cfg.gateway.allowed_logins.is_empty() {
+    let tailnet = ob.cfg.gateway.tailnet_host().is_some();
+    if !tailnet {
+        l.push(
+            "set up Tailscale, for previews, key pages and the console: `karta onboard tailscale link`"
+                .into(),
+        );
+    } else if ob.cfg.gateway.allowed_logins.is_empty() {
         l.push("link your phone, for previews and key pages: `karta onboard link`".into());
     }
     if !steps.contains(&Step::Service) {
         l.push("restart Karta if it is running: `sudo systemctl restart karta`".into());
     }
-    l.push("try everything end to end: `karta onboard verify`".into());
+    if tailnet {
+        l.push("try everything end to end: `karta onboard verify`".into());
+    }
     Ok(l)
 }
 
@@ -607,5 +615,22 @@ mod tests {
             assert!(e.starts_with("line ") && !e.contains("sk-oops"), "{e}");
         }
         assert!(parse("workspce = \"x\"").err().unwrap().to_string().contains("workspce"));
+    }
+
+    #[tokio::test]
+    async fn without_tailscale_that_is_what_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        karta_vault::FileVault::open_in(dir.path(), true).unwrap();
+        let mut ob = Onboard::new(KartaPaths::at(dir.path()), true).unwrap();
+        ob.cfg.workspace = dir.path().display().to_string();
+        std::fs::create_dir_all(ob.cfg.agents_dir()).unwrap();
+        let list = left(&ob, &[]).await.unwrap().join("\n");
+        assert!(
+            list.contains("`karta onboard tailscale link`") && !list.contains("onboard verify"),
+            "{list}"
+        );
+        ob.cfg.gateway.public_host = Some("box.tail1.ts.net".into());
+        let list = left(&ob, &[]).await.unwrap().join("\n");
+        assert!(list.contains("`karta onboard link`") && list.contains("onboard verify"), "{list}");
     }
 }

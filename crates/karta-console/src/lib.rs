@@ -76,11 +76,15 @@ pub struct Parts {
     pub tell: mpsc::UnboundedSender<String>,
 }
 
+pub const NEEDS_TAILSCALE: &str =
+    "the console needs Tailscale. Run on the machine: karta onboard tailscale link";
+
 /// The address to open for one sign-in. The part after `#` never leaves the
 /// browser, so it doesn't end up in logs.
 pub fn sign_in_link(paths: &KartaPaths, cfg: &KartaConfig) -> anyhow::Result<String> {
+    let base = cfg.gateway.owner_base().context(NEEDS_TAILSCALE)?;
     let token = Auth::new(&paths.state_dir()).new_link()?;
-    Ok(format!("{}/console#{token}", cfg.gateway.public_base()))
+    Ok(format!("{base}/console#{token}"))
 }
 
 type Shared = State<Arc<Console>>;
