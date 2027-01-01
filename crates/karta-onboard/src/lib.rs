@@ -169,6 +169,14 @@ impl Onboard {
         })
     }
 
+    /// Take config.toml as it is now. The console may have changed it, and a
+    /// step that failed may have left something here that isn't saved.
+    pub(crate) fn reload(&mut self) {
+        if let Ok(cfg) = KartaConfig::load(&self.paths.config_file()) {
+            self.cfg = cfg;
+        }
+    }
+
     pub fn save(&self) -> anyhow::Result<()> {
         self.cfg.save(&self.paths.config_file())
     }
@@ -356,7 +364,9 @@ pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, go_on: bool)
     }
     result?;
     restart?;
-    if !all {
+    if go_on {
+        println!("\nDone. More: `karta onboard`");
+    } else if !all {
         println!("\nDone. Run `karta doctor` any time to re-check the setup.");
     }
     Ok(())
@@ -384,12 +394,16 @@ pub(crate) async fn do_step(ob: &mut Onboard, step: Step) -> anyhow::Result<()> 
         Step::Service => steps::service::run(ob).await,
         Step::Seal => steps::seal::run(ob).await,
     };
+    let r = match r {
+        Ok(()) if ob.guided => guide::finished(ob, step).await,
+        r => r,
+    };
     ob.mark_if_needed().await;
     hand_back(&ob.paths);
     r
 }
 
-async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
+pub(crate) async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
     let mut i = 0;
     while let Some(&step) = steps.get(i) {
         let total = steps.len();
@@ -397,7 +411,7 @@ async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
         if let Err(e) = do_step(ob, step).await {
             ui::warn(&format!("{} step failed: {e:#}", step.name()));
             // Choosing models can't be skipped.
-            let must = step == Step::Models && ob.cfg.models.ready().is_err();
+            let must = ob.guided || step == Step::Models && ob.cfg.models.ready().is_err();
             if must || i + 1 == total || !ui::confirm("Continue with the next step?", true)? {
                 anyhow::bail!(
                     "stopped at step `{}`; re-run with `karta onboard {}`",

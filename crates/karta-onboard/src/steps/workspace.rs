@@ -20,8 +20,8 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     }
     say_if_old(ob);
     let ws = ui::input("Workspace folder (where agents work)", &ob.cfg.workspace)?;
-    ob.cfg.workspace = ws;
-    create(ob)
+    let before = std::mem::replace(&mut ob.cfg.workspace, ws);
+    create(ob).inspect_err(|_| ob.cfg.workspace = before)
 }
 
 /// config.toml is gone, but not the agents.
