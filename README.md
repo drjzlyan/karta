@@ -29,7 +29,7 @@ Instead of `upgrade`:
 | Action | What it does |
 |---|---|
 | `reinstall` | Puts the program and service back; keeps your agents, keys and memory |
-| `reinstall --fresh` | Deletes everything, installs and sets up again |
+| `reinstall --fresh` | Deletes your data, installs and sets up again |
 | `uninstall` | Removes Karta and your data |
 | `uninstall --keep-data` | Removes Karta, keeps `~/.karta` |
 

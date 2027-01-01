@@ -38,7 +38,7 @@ Before the first start after an upgrade changes the memory database, Karta keeps
 
 End the install command in `sh -s -- uninstall`, or `sh -s -- uninstall --keep-data`.
 
-It stops and removes the service and the program, the sealed key in `/etc/karta`, the AppArmor profile, Karta's Tailscale route and its firewall rule. Without `--keep-data` it also deletes `~/.karta`. In a workspace somewhere else it deletes only `agents`, `projects`, `skills` and `memory`, and it leaves a workspace that is your home folder alone.
+It stops and removes the service and the program, the sealed key in `/etc/karta`, the AppArmor profile, Karta's Tailscale route and its firewall rule. Without `--keep-data` it also deletes `~/.karta`. In a workspace somewhere else it deletes only `agents`, `projects`, `skills` and `memory`, names whatever else is left there (like `team.toml` or `mcp.toml`), and leaves a workspace that is your home folder alone.
 
 With `--keep-data`, a sealed vault key is written back to `~/.karta/vault.key` first, readable only by you, so the data can still be opened. Seal it again after a new install.
 

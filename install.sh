@@ -22,9 +22,12 @@ main() {
   cargo_copy=$HOME/.cargo/bin/karta
   cred=$root/etc/karta/vault-key.cred
   armor=$root/etc/apparmor.d/karta-bwrap
+  # Ours, whatever the environment has under these names: they get deleted.
+  dir='' work=''
 
   case "$*" in
-    "") if { [ -n "$(installed)" ] || has_service; } && tty_ok; then menu; else install_only; fi ;;
+    "") if { [ -n "$(installed)" ] || has_service; } && [ "$(unit_value User)" != root ] && tty_ok; then menu
+      else install_only; fi ;;
     upgrade) upgrade ;;
     reinstall) reinstall ;;
     "reinstall --fresh") fresh ;;
@@ -62,8 +65,9 @@ unit_value() { [ ! -f "$unit" ] || sed -n "s|^$1=||p" "$unit" | head -n 1; }
 
 # Only the user whose Karta it is may change it.
 mine() {
-  [ "$(id -u)" != 0 ] || fail "run this as your normal user, not as root; it uses sudo where it needs it"
   user=$(unit_value User)
+  [ "$user" != root ] || fail "the Karta service here runs as root, which this script doesn't manage; nothing was changed"
+  [ "$(id -u)" != 0 ] || fail "run this as your normal user, not as root; it uses sudo where it needs it"
   [ -z "$user" ] || [ "$user" = "$(id -un)" ] || fail "the Karta service here runs as $user; run this as $user"
 }
 
@@ -129,7 +133,7 @@ place_others() {
   if [ -x "$cargo_copy" ] && [ "$cargo_copy" != "$bin/karta" ]; then
     install -m 755 "$dir/karta" "$cargo_copy"
   fi
-  if [ -x "$program" ]; then sudo install -m 755 "$dir/karta" "$program"; fi
+  if [ -x "$program" ] || has_service; then sudo install -m 755 "$dir/karta" "$program"; fi
 }
 
 next_step() {
@@ -168,15 +172,21 @@ too_wide() {
 # A setting of config.toml: setting <table, empty for the top> <name>
 setting() {
   [ -f "$home/config.toml" ] || return 0
-  value=$(awk -v table="$1" -v name="$2" '
-    /^[[:space:]]*\[/ { here = $0; gsub(/[][[:space:]]/, "", here); next }
-    here == table && $1 == name && $2 == "=" { sub(/^[^=]*=[[:space:]]*/, ""); print; exit }
-  ' "$home/config.toml")
-  case $value in
-    \"*\") value=${value#?}; value=${value%?} ;;
-    \'*\') value=${value#?}; value=${value%?} ;;
-  esac
-  printf '%s' "$value"
+  awk -v table="$1" -v name="$2" '
+    /^[[:space:]]*\[/ { here = $0; sub(/#.*/, "", here); gsub(/[][[:space:]]/, "", here); next }
+    here == table && (at = index($0, "=")) {
+      key = substr($0, 1, at - 1); gsub(/[[:space:]]/, "", key)
+      if (key != name) next
+      value = substr($0, at + 1); sub(/^[[:space:]]+/, "", value)
+      quote = substr(value, 1, 1)
+      if (quote == "\"" || quote == "\047") {
+        value = substr(value, 2)
+        if (at = index(value, quote)) value = substr(value, 1, at - 1)
+      } else sub(/[[:space:]]*(#.*)?$/, "", value)
+      print value
+      exit
+    }
+  ' "$home/config.toml"
 }
 
 # Adds a folder to what will be deleted: the folder itself, and where it leads.
@@ -248,25 +258,59 @@ confirm_delete() {
   [ "$answer" = delete ] || fail "nothing was changed"
 }
 
+# Anything but the Karta folder first: its config.toml says where the rest is,
+# so it stays until the rest is gone.
 delete_data() {
-  while IFS= read -r path; do rm -rf -- "$path"; done <"$list"
-  while IFS= read -r path; do rmdir -- "$path" 2>/dev/null || true; done <"$emptied"
+  left=''
+  for turn in workspace karta; do
+    while IFS= read -r path; do
+      is=workspace
+      case $path in "$home" | "$home_real") is=karta ;; esac
+      [ "$is" = "$turn" ] || continue
+      # Some programs, like Go, leave folders that can't be written to.
+      [ -L "$path" ] || chmod -R u+rwX -- "$path" 2>/dev/null || true
+      if ! rm -rf -- "$path"; then
+        left=1
+        # So that a second run still knows it for Karta's folder.
+        [ "$is" != karta ] || mkdir -p "$path/state" || true
+      fi
+    done <"$list"
+    [ -z "$left" ] || fail "some of your data couldn't be deleted (see above); fix that, then uninstall again"
+  done
+  while IFS= read -r path; do
+    rmdir -- "$path" 2>/dev/null || [ ! -d "$path" ] ||
+      echo "Left in your workspace $path: $(ls -A "$path" | tr '\n' ' ')"
+  done <"$emptied"
 }
 
-# A sealed vault key goes with /etc/karta. Without it, kept data couldn't be opened.
+opens_vault() { KARTA_HOME=$1 "$karta" secret list >/dev/null 2>&1; }
+
+# The sealed key goes with /etc/karta. So before kept data is left behind, the
+# plain key must be seen to open it.
 unseal() {
-  [ -f "$home/vault.enc" ] && [ ! -e "$home/vault.key" ] && sudo test -e "$cred" || return 0
-  karta=
+  [ -f "$home/vault.enc" ] || return 0
+  karta=''
   for copy in "$program" "$bin/karta" "$cargo_copy"; do
-    if [ -x "$copy" ]; then karta=$copy; break; fi
+    if [ -x "$copy" ] && [ -n "$(version_of "$copy")" ]; then karta=$copy; break; fi
   done
-  [ -n "$karta" ] || fail "the vault key is sealed and there is no karta program to check it with; nothing was changed"
+  [ -n "$karta" ] || fail "there is no working karta program to check your vault key with; nothing was changed"
+  [ ! -s "$home/vault.key" ] || ! opens_vault "$home" || return 0
+  # Asked first: a sudo that fails must not look like "nothing is sealed".
+  sudo true || fail "sudo didn't work; nothing was changed"
+  sudo test -e "$cred" || fail "nothing here opens your vault, so it can't be kept usable; nothing was changed"
   echo "Your vault key is sealed. Writing it to $home/vault.key, so that your data stays readable"
-  if ! (umask 077; sudo systemd-creds decrypt --name=karta-vault-key "$cred" - >"$home/vault.key") ||
-    [ ! -s "$home/vault.key" ] || ! KARTA_HOME=$home "$karta" secret list >/dev/null; then
-    rm -f "$home/vault.key"
+  # Tried beside the vault first, so a stop half-way leaves no half a key.
+  trial=$(mktemp -d "$home/.unseal.XXXXXX")
+  trap 'rm -rf "$work" "$trial" ${dir:+"$dir"}' EXIT
+  trap 'exit 1' HUP INT TERM
+  cp "$home/vault.enc" "$trial/"
+  [ ! -f "$home/config.toml" ] || cp "$home/config.toml" "$trial/"
+  if ! (umask 077; sudo systemd-creds decrypt --name=karta-vault-key "$cred" - >"$trial/vault.key") ||
+    [ ! -s "$trial/vault.key" ] || ! opens_vault "$trial"; then
     fail "the sealed vault key could not be unsealed, or it doesn't open your vault; nothing was changed"
   fi
+  mv -f "$trial/vault.key" "$home/vault.key"
+  rm -rf "$trial"
 }
 
 # ---- taking Karta off the machine -----------------------------------------
@@ -365,10 +409,10 @@ upgrade() {
   not_from_homebrew
   mine
   fetch
-  if [ -z "$old" ]; then place; next_step; return; fi
+  if [ -z "$old" ] && ! has_service; then place; next_step; return; fi
   if [ "$old" = "$new" ]; then echo "Karta $new is installed already"; return; fi
   not_by_mistake_older
-  echo "Upgrading $old → $new"
+  echo "Upgrading ${old:-a program that is missing or broken} → $new"
   replace
 }
 
@@ -377,10 +421,13 @@ reinstall() {
   mine
   fetch
   not_by_mistake_older
-  replace
+  place
+  place_others
   if ! has_service; then next_step; return; fi
-  # Writes the service file again, as a first setup does.
-  if tty_ok; then
+  # Writes the service file again, as a first setup does, also if it is broken now.
+  if ! tty_ok; then restart_service
+  else
+    (restart_service) || echo "Writing the service file again"
     home=$(unit_value Environment=KARTA_HOME)
     [ -z "$home" ] || export KARTA_HOME="$home"
     "$bin/karta" onboard service </dev/tty

@@ -357,6 +357,87 @@ menu_4_keeps_data_unless_told() { menu '4\n\n'; ok; gone "$program"; there "$HOM
 menu_4_n_then_delete_removes_data() { menu '4\nn\ndelete\n'; ok; gone "$program" "$HOME/.karta"; }
 menu_bad_choice_asks_again() { menu '9\nq\n'; ok; says "1 to 4"; untouched; }
 
+sudo_failing_keeps_the_sealed_key() {
+  sealed; echo "test" >"$T/sudo.fail"; run uninstall --keep-data; refused
+  there "$cred"; untouched
+}
+
+interrupted_unseal_is_done_again() {
+  sealed; : >"$HOME/.karta/vault.key"; run uninstall --keep-data; ok
+  [ "$(cat "$HOME/.karta/vault.key")" = the-key ] || fails "no key"
+}
+
+wrong_plain_key_is_replaced_from_the_sealed_one() {
+  sealed; echo stale >"$HOME/.karta/vault.key"; run uninstall --keep-data; ok
+  [ "$(cat "$HOME/.karta/vault.key")" = the-key ] || fails "no key"
+}
+
+wrong_plain_key_without_a_sealed_one_changes_nothing() {
+  full; rm "$cred"; echo stale >"$HOME/.karta/vault.key"; run uninstall --keep-data; refused; untouched
+}
+
+a_variable_called_dir_is_not_ours() {
+  full; mkdir -p "$HOME/photos"; export dir="$HOME/photos"; run_tty 'no\n' uninstall; refused
+  there "$HOME/photos"
+}
+
+upgrade_puts_back_a_missing_service_program() {
+  installed_service 1.0.0; rm "$program"; release 1.1.0; run upgrade; ok
+  version_is "$program" 1.1.0
+}
+
+upgrade_repairs_a_broken_service_program() {
+  installed_service 1.0.0; echo 'exit 1' >"$program"; release 1.1.0; run upgrade; ok
+  version_is "$program" 1.1.0; did "systemctl restart karta"
+}
+
+reinstall_goes_on_to_the_service_file_when_it_does_not_stay_up() {
+  full; : >"$T/inactive"; release 1.0.0; run_tty '' reinstall; ok
+  did "karta onboard service"
+}
+
+read_only_folders_are_deleted_too() {
+  full; mkdir -p "$HOME/.karta/projects/mod/pkg"; : >"$HOME/.karta/projects/mod/pkg/f"
+  chmod 500 "$HOME/.karta/projects/mod/pkg"; uninstall_all; ok
+  gone "$HOME/.karta"
+}
+
+data_that_stays_can_be_deleted_by_a_second_run() {
+  full; w="$T/srv/ws"; mkdir -p "$w/projects"
+  printf 'workspace = "%s"\n' "$w" >"$HOME/.karta/config.toml"
+  stub rm <<'X'
+case "$*" in *"$T/srv/ws/projects"*) [ -f "$T/rm.works" ] || exit 1 ;; esac
+exec /bin/rm "$@"
+X
+  uninstall_all; refused; there "$HOME/.karta/config.toml"
+  : >"$T/rm.works"; uninstall_all; ok
+  gone "$w" "$HOME/.karta"
+}
+
+root_service_gets_one_clear_answer() {
+  full; sed -i 's/^User=.*/User=root/' "$unit"; run upgrade; refused
+  says "runs as root"
+  case $out in *"run this as root"*) fails "sends you in a circle" ;; esac
+}
+
+root_service_gets_no_menu() {
+  full; sed -i 's/^User=.*/User=root/' "$unit"; release 1.1.0; run_tty ''; ok
+  version_is "$KARTA_BIN/karta" 1.1.0
+}
+
+other_files_in_a_workspace_are_named() {
+  full; w="$HOME/ws"; mkdir -p "$w/agents"; : >"$w/team.toml"
+  printf 'workspace = "%s"\n' "$w" >"$HOME/.karta/config.toml"
+  uninstall_all; ok; there "$w/team.toml"; says "team.toml"
+}
+
+settings_written_by_hand() {
+  full; w="$T/srv/w"; mkdir -p "$w/agents"
+  printf 'workspace="%s"  # mine\n[gateway] # web\nlisten="127.0.0.1:19090"\npublic_port=8443 # tailnet\n' "$w" >"$HOME/.karta/config.toml"
+  uninstall_all; ok
+  gone "$w"; did "tailscale serve --https=8443 off"; did "port 8443 proto"
+}
+
 # ---------------------------------------------------------------------------
 
 all=$(sed -n 's/^\([a-z0-9_]*\)() {.*/\1/p' "packaging/test-install.sh" |
