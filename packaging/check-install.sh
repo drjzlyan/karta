@@ -27,7 +27,8 @@ trap 'rm -rf "$dir"' EXIT
 check() {
   echo "$1"
   rm -rf "${dir:?}/bin"
-  env -u KARTA_VERSION -u KARTA_URL HOME="$dir" KARTA_BIN="$dir/bin" sh -c "$1" || fail "the command failed"
+  # Without a terminal: on a machine with Karta, the script must ask nothing.
+  env -u KARTA_VERSION -u KARTA_URL HOME="$dir" KARTA_BIN="$dir/bin" setsid -w sh -c "$1" || fail "the command failed"
   # A failed download can hide behind the pipe, so look at the result.
   [ -x "$dir/bin/karta" ] || fail "nothing was installed"
   got=$("$dir/bin/karta" --version)
