@@ -287,10 +287,43 @@ nothing_installed() {
   run uninstall; ok; says "isn't installed"
 }
 
+# The key only in systemd's credential, as `karta onboard seal` leaves it.
+sealed() {
+  full; rm "$HOME/.karta/vault.key"; echo "${1-the-key}" >"$T/sealed-key"
+}
+
+keep_data_leaves_home() {
+  full; cp -R "$HOME/.karta" "$T/before"; run uninstall --keep-data; ok
+  diff -r "$T/before" "$HOME/.karta" || fails "the data changed"
+  gone "$unit" "$cred" "$armor" "$program" "$KARTA_BIN/karta"
+}
+
+keep_data_unseals() {
+  sealed; run uninstall --keep-data; ok
+  [ "$(cat "$HOME/.karta/vault.key")" = the-key ] || fails "no key"
+  [ "$(stat -c %a "$HOME/.karta/vault.key")" = 600 ] || fails "others can read the key"
+  gone "$cred" "$program"
+}
+
+unseal_failure_changes_nothing() {
+  sealed; echo "systemd-creds decrypt" >"$T/sudo.fail"; run uninstall --keep-data; refused
+  gone "$HOME/.karta/vault.key"; untouched; there "$cred"
+}
+
+empty_unsealed_key_changes_nothing() {
+  sealed; : >"$T/sealed-key"; run uninstall --keep-data; refused
+  gone "$HOME/.karta/vault.key"; untouched; there "$cred"
+}
+
+key_of_another_vault_changes_nothing() {
+  sealed another-key; run uninstall --keep-data; refused
+  gone "$HOME/.karta/vault.key"; untouched; there "$cred"
+}
+
 # ---------------------------------------------------------------------------
 
 all=$(sed -n 's/^\([a-z0-9_]*\)() {$/\1/p' "packaging/test-install.sh" |
-  sed -n '/^no_karta_installs$/,$p' | grep -vxE 'full|gone|there|untouched|in_order|uninstall_all')
+  sed -n '/^no_karta_installs$/,$p' | grep -vxE 'full|gone|there|untouched|in_order|uninstall_all|sealed')
 failed=0 ran=0
 for t in ${1:-$all}; do
   (setup; trap 'rm -rf "$T"' EXIT; $t)

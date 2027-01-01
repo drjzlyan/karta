@@ -4,6 +4,7 @@
 #   sh install.sh             install
 #   sh install.sh upgrade     a newer version everywhere it is installed, then restart
 #   sh install.sh uninstall   remove Karta and your data; asks before deleting data
+#   sh install.sh uninstall --keep-data
 #
 # KARTA_VERSION=v<version> picks a version (without it, the newest full release),
 # KARTA_BIN=/some/dir a folder.
@@ -23,12 +24,13 @@ main() {
   case "$*" in
     "") install_only ;;
     upgrade) upgrade ;;
-    uninstall) uninstall ;;
+    uninstall) uninstall 0 ;;
+    "uninstall --keep-data") uninstall 1 ;;
     *) usage ;;
   esac
 }
 
-usage() { echo "usage: install.sh [upgrade|uninstall]" >&2; exit 2; }
+usage() { echo "usage: install.sh [upgrade | uninstall [--keep-data]]" >&2; exit 2; }
 
 fail() { echo "karta: $1" >&2; exit 1; }
 
@@ -247,6 +249,22 @@ delete_data() {
   while IFS= read -r path; do rmdir -- "$path" 2>/dev/null || true; done <"$emptied"
 }
 
+# A sealed vault key goes with /etc/karta. Without it, kept data couldn't be opened.
+unseal() {
+  [ -f "$home/vault.enc" ] && [ ! -e "$home/vault.key" ] && sudo test -e "$cred" || return 0
+  karta=
+  for copy in "$program" "$bin/karta" "$cargo_copy"; do
+    if [ -x "$copy" ]; then karta=$copy; break; fi
+  done
+  [ -n "$karta" ] || fail "the vault key is sealed and there is no karta program to check it with; nothing was changed"
+  echo "Your vault key is sealed. Writing it to $home/vault.key, so that your data stays readable"
+  if ! (umask 077; sudo systemd-creds decrypt --name=karta-vault-key "$cred" - >"$home/vault.key") ||
+    [ ! -s "$home/vault.key" ] || ! KARTA_HOME=$home "$karta" secret list >/dev/null; then
+    rm -f "$home/vault.key"
+    fail "the sealed vault key could not be unsealed, or it doesn't open your vault; nothing was changed"
+  fi
+}
+
 # ---- taking Karta off the machine -----------------------------------------
 
 not_run_by_hand() {
@@ -294,6 +312,7 @@ remove_system() {
 
 # ---- the actions ----------------------------------------------------------
 
+# uninstall <1 to keep the data, else 0>
 uninstall() {
   not_from_homebrew
   mine
@@ -303,9 +322,9 @@ uninstall() {
     return 0
   fi
   not_run_by_hand
-  confirm_delete
+  if [ "$1" = 1 ]; then unseal; else confirm_delete; fi
   remove_system
-  delete_data
+  if [ "$1" = 1 ]; then echo "Your data is still in $home"; else delete_data; fi
   echo "Karta is removed. Still there: your Telegram bots (delete them with @BotFather),"
   echo "Tailscale, Chrome and bubblewrap."
 }
