@@ -17,7 +17,7 @@ main() {
   esac
   case "$(uname -s)" in
     Linux) file=karta-$arch-unknown-linux-gnu.tar.gz ;;
-    Darwin) file=karta-$arch-apple-darwin.tar.gz ;;
+    Darwin) fail "Karta doesn't support macOS yet. It needs Linux; Ubuntu is what we test." ;;
     *) fail "no build for $(uname -s)" ;;
   esac
 

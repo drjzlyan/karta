@@ -12,22 +12,13 @@ class Karta < Formula
   version "$version"
   license "MIT"
 
-  on_macos do
-    on_arm do
-$(entry aarch64-apple-darwin)
-    end
-    on_intel do
-$(entry x86_64-apple-darwin)
-    end
-  end
+  depends_on :linux
 
-  on_linux do
-    on_arm do
+  on_arm do
 $(entry aarch64-unknown-linux-gnu)
-    end
-    on_intel do
+  end
+  on_intel do
 $(entry x86_64-unknown-linux-gnu)
-    end
   end
 
   def install

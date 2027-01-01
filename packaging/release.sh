@@ -77,7 +77,7 @@ fi
 git switch -q main && git merge -q --ff-only origin/main
 git branch -q -D "chore/release-$new" 2>/dev/null || true
 
-say "building (often 10 to 20 minutes, longer when GitHub is short of Macs)"
+say "building (often 10 to 20 minutes)"
 run=""
 for _ in $(seq 1 30); do
   run=$(gh run list --workflow Release --branch "$tag" --limit 1 --json databaseId -q '.[0].databaseId // ""')
@@ -113,7 +113,14 @@ say "checking the published files"
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 gh release download "$tag" -D "$dir"
-(cd "$dir" && [ "$(ls karta-*.tar.gz | wc -l)" -eq 4 ] && shasum -a 256 -c karta-*.sha256)
-packaging/check-install.sh --strict
+(cd "$dir" && [ "$(ls karta-*.tar.gz | wc -l)" -eq 2 ] && shasum -a 256 -c karta-*.sha256)
+if [ "$(uname -s)" = Linux ]; then
+  packaging/check-install.sh --strict
+else
+  # The installer only runs on Linux, so GitHub checks it.
+  say "checking the install command on GitHub"
+  url=$(gh workflow run readme.yml --ref main)
+  gh run watch "${url##*/}" --exit-status --interval 10 >/dev/null || die "the install check failed: $url"
+fi
 say "$tag is out"
 gh release view "$tag" --json url -q .url
