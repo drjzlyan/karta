@@ -1,5 +1,4 @@
 //! What a sandboxed command can reach: Karta's proxy, and nothing else.
-#![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

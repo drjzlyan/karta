@@ -8,7 +8,7 @@ Karta is maintained by one person. Expect a first answer within a week. You are 
 
 ## Supported versions
 
-Only the latest release gets fixes. Update by installing again.
+Only the latest release gets fixes. Update by installing again. macOS isn't supported yet.
 
 ## What Karta protects against
 
@@ -26,7 +26,7 @@ A way around one of these is a security problem, even if the model has to be foo
 
 - You, root on the machine, your AI provider, Telegram or Tailscale. They see what passes through them.
 - An approved site: it can receive anything.
-- Commands on macOS, or on Linux without a working bubblewrap. There, each command asks first, but one you allow can reach everything.
+- Commands on Linux without a working bubblewrap. There, each command asks first, but one you allow can reach everything.
 
 The known gaps are listed under [Safety, and its limits](docs/safety.md). Those are not secrets, but a better way to close one is welcome.
 

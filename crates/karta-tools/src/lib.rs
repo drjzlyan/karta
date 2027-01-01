@@ -3,7 +3,6 @@
 
 pub mod fs;
 pub mod sandbox;
-#[cfg(target_os = "linux")]
 pub mod seccomp;
 pub mod shell;
 pub mod web;

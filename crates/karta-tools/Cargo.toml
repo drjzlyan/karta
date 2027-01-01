@@ -22,8 +22,6 @@ reqwest.workspace = true
 html2text.workspace = true
 percent-encoding.workspace = true
 base64.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
 seccompiler.workspace = true
 libc.workspace = true
 

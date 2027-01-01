@@ -25,7 +25,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     } else {
         ui::warn("no Chrome/Chromium: no screenshots and no browser tools.");
     }
-    if cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    if cfg!(target_arch = "x86_64")
         && which("apt-get").is_some()
         && ui::allow("Install Google Chrome from dl.google.com (sudo apt-get)?")?
     {

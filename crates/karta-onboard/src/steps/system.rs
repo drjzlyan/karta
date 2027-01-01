@@ -14,10 +14,6 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         })
         .unwrap_or_else(|| std::env::consts::OS.to_string());
     ui::info(&format!("OS: {os}, user: {}", ob.whoami()));
-    if !cfg!(target_os = "linux") {
-        ui::warn("Not Linux: fine for development; the always-on setup targets Ubuntu.");
-    }
-
     sandbox(ob).await?;
 
     if which("git").is_some() {
@@ -59,9 +55,6 @@ const APPARMOR_PROFILE: &str = include_str!("karta-bwrap.apparmor");
 async fn sandbox(ob: &mut Onboard) -> anyhow::Result<()> {
     if sandbox_works(ob) {
         ui::ok("bubblewrap sandbox works");
-        return Ok(());
-    }
-    if !cfg!(target_os = "linux") {
         return Ok(());
     }
     ui::warn("bubblewrap is missing or blocked; without it every shell command needs your approval.");

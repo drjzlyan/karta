@@ -1,6 +1,6 @@
 # Karta
 
-An always-on personal agent, or a team of them, that you talk to on Telegram. It runs on your own Ubuntu machine, uses models from [Synthetic](https://synthetic.new), OpenAI or Claude, shows you its work over your tailnet, and gets better over time by remembering and writing its own skills.
+An always-on personal agent, or a team of them, that you talk to on Telegram. It runs on your own Ubuntu machine (macOS isn't supported yet), uses models from [Synthetic](https://synthetic.new), OpenAI or Claude, shows you its work over your tailnet, and gets better over time by remembering and writing its own skills.
 
 ## Install
 
@@ -36,7 +36,7 @@ It asks what a first chat needs: your AI provider and its key, the models, a nam
 ## Safety in short
 
 - Risky actions ask you on Telegram first. What counts as risky is decided by pattern matching, which catches the usual cases, not everything.
-- Shell commands run in a sandbox. Without a working one (always the case on macOS), every command asks first, and one you allow can reach the whole machine.
+- Shell commands run in a sandbox. Without a working one, every command asks first, and one you allow can reach the whole machine.
 - Agents ask before they contact a site at an address they made up; only npm's registry works from the start. A site you approve can receive anything an agent sends it.
 - Keys are never typed into Telegram, and the model only sees their names.
 - It has one owner: only you can give orders.
@@ -54,6 +54,8 @@ A model can be fooled by what it reads, and none of this is airtight. Read [what
 - [Testing how well agents work](docs/eval.md)
 
 ## Development
+
+On a Mac, run these through [packaging/linux.sh](packaging/linux.sh).
 
 ```sh
 cargo test --workspace        # KARTA_REQUIRE_SANDBOX=1 KARTA_REQUIRE_BROWSER=1: fail instead of skip

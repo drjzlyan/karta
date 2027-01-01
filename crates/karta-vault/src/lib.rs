@@ -147,17 +147,10 @@ fn check_key(k: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// True when the effective user is root (Linux: owner of /proc/self).
+/// True when the effective user is root (owner of /proc/self).
 pub fn running_as_root() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").map(|m| m.uid() == 0).unwrap_or(false)
 }
 
 /// Atomically write `bytes` to `path` with mode 0600. When running as root

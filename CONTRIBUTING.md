@@ -26,6 +26,8 @@ Changes reach `main` through a pull request that passes the checks and is approv
 
 ## Before you push
 
+Karta builds on Linux only. On a Mac, `packaging/linux.sh` runs the checks in a Docker container, and `packaging/linux.sh <command>` runs anything else there.
+
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings

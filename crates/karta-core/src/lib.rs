@@ -7,6 +7,9 @@
 //! - [`agent`]: the agent loop (model turn → tools → reply).
 //! - [`config`]: on-disk configuration (`~/.karta/config.toml`, `agents/*/agent.toml`).
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("Karta builds on Linux only. CONTRIBUTING.md says how to work on it from a Mac.");
+
 pub mod agent;
 mod clock;
 pub mod config;

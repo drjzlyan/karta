@@ -4,7 +4,7 @@ set -eu
 version=$1 dir=$2
 base="https://github.com/${GITHUB_REPOSITORY:-drjzlyan/karta}/releases/download/v$version"
 sum() { cut -d' ' -f1 "$dir/karta-$1.tar.gz.sha256"; }
-entry() { printf '      url "%s/karta-%s.tar.gz"\n      sha256 "%s"\n' "$base" "$1" "$(sum "$1")"; }
+entry() { printf '    url "%s/karta-%s.tar.gz"\n    sha256 "%s"\n' "$base" "$1" "$(sum "$1")"; }
 cat <<RUBY
 class Karta < Formula
   desc "Always-on personal agent you talk to on Telegram"
@@ -12,22 +12,13 @@ class Karta < Formula
   version "$version"
   license "MIT"
 
-  on_macos do
-    on_arm do
-$(entry aarch64-apple-darwin)
-    end
-    on_intel do
-$(entry x86_64-apple-darwin)
-    end
-  end
+  depends_on :linux
 
-  on_linux do
-    on_arm do
+  on_arm do
 $(entry aarch64-unknown-linux-gnu)
-    end
-    on_intel do
+  end
+  on_intel do
 $(entry x86_64-unknown-linux-gnu)
-    end
   end
 
   def install

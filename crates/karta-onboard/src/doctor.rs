@@ -143,8 +143,7 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
         }
         Ok(vault) => {
             r.add(true, Level::Fail, "vault opens", "");
-            let can_seal = cfg!(target_os = "linux")
-                && ["systemctl", "systemd-creds"].iter().all(|p| which(p).is_some());
+            let can_seal = ["systemctl", "systemd-creds"].iter().all(|p| which(p).is_some());
             r.0.extend(plain_key(&paths.home, can_seal));
             provider(&mut r, &ob).await;
             for a in &agents {
@@ -202,7 +201,7 @@ pub async fn checks(paths: &KartaPaths) -> Vec<Check> {
         );
     }
     tailscale(&mut r, &ob).await;
-    if cfg!(target_os = "linux") && which("systemctl").is_some() {
+    if which("systemctl").is_some() {
         r.add(
             crate::steps::service_active(&ob).await,
             Level::Warn,
