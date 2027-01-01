@@ -31,7 +31,7 @@ pub fn unit(user: &str, home: &str, workspace: &str, exec: &str, sealed: bool) -
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     if !cfg!(target_os = "linux") || which("systemctl").is_none() {
-        ui::info("No systemd here. Run `karta run` in a terminal (or use launchd on macOS).");
+        ui::info("No systemd here. Run `karta run` in a terminal.");
         return Ok(());
     }
     let user = ob.whoami();
