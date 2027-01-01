@@ -8,7 +8,7 @@ On the Ubuntu machine, as your normal user (not root). Either of these:
 
 ```sh
 # Script: downloads this release and checks its checksum
-curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.9 sh
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.10 sh
 
 # From source (Rust 1.89 or newer, build-essential)
 cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
