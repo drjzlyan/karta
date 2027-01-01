@@ -42,7 +42,7 @@ It stops and removes the service and the program, the sealed key in `/etc/karta`
 
 With `--keep-data`, a sealed vault key is written back to `~/.karta/vault.key` first, readable only by you, so the data can still be opened. Seal it again after a new install.
 
-Your Telegram bots stay until you delete them with @BotFather. Tailscale, Chrome and bubblewrap stay installed. An install from Homebrew is upgraded and removed with `brew`.
+Your Telegram bots stay until you delete them with @BotFather. Tailscale, Chrome and bubblewrap stay installed, and your user stays the Tailscale operator if setup made it one (`sudo tailscale set --operator=` undoes that). An install from Homebrew is upgraded and removed with `brew`.
 
 ## Where things are
 

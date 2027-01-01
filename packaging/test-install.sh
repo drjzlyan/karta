@@ -438,6 +438,30 @@ settings_written_by_hand() {
   gone "$w"; did "tailscale serve --https=8443 off"; did "port 8443 proto"
 }
 
+kept_key_is_on_disk_before_anything_goes() {
+  sealed; stub sync <<'X'
+echo "sync $*" >>"$T/log"
+X
+  run uninstall --keep-data; ok
+  in_order "sync $HOME/.karta/vault.key" "systemctl disable --now karta"
+}
+
+failing_sync_changes_nothing() {
+  full; stub sync <<'X'
+exit 1
+X
+  run uninstall --keep-data; refused; untouched; there "$cred"
+}
+
+root_without_a_service_just_installs() {
+  mkdir -p "$KARTA_BIN"; karta_stub "$KARTA_BIN/karta" 1.0.0; release 1.1.0
+  stub id <<'X'
+[ "$1" = -u ] && echo 0 || /usr/bin/id "$@"
+X
+  run_tty ''; ok
+  version_is "$KARTA_BIN/karta" 1.1.0
+}
+
 # ---------------------------------------------------------------------------
 
 all=$(sed -n 's/^\([a-z0-9_]*\)() {.*/\1/p' "packaging/test-install.sh" |

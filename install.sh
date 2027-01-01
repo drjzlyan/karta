@@ -26,7 +26,7 @@ main() {
   dir='' work=''
 
   case "$*" in
-    "") if { [ -n "$(installed)" ] || has_service; } && [ "$(unit_value User)" != root ] && tty_ok; then menu
+    "") if { [ -n "$(installed)" ] || has_service; } && (mine) 2>/dev/null && tty_ok; then menu
       else install_only; fi ;;
     upgrade) upgrade ;;
     reinstall) reinstall ;;
@@ -283,6 +283,12 @@ delete_data() {
   done <"$emptied"
 }
 
+# Until then the key may be only in memory, and the sealed one is about to go:
+# a power cut would leave neither.
+on_disk() {
+  sync "$home/vault.key" "$home" || fail "your vault key may not be on the disk yet; nothing was changed"
+}
+
 opens_vault() { KARTA_HOME=$1 "$karta" secret list >/dev/null 2>&1; }
 
 # The sealed key goes with /etc/karta. So before kept data is left behind, the
@@ -294,7 +300,7 @@ unseal() {
     if [ -x "$copy" ] && [ -n "$(version_of "$copy")" ]; then karta=$copy; break; fi
   done
   [ -n "$karta" ] || fail "there is no working karta program to check your vault key with; nothing was changed"
-  [ ! -s "$home/vault.key" ] || ! opens_vault "$home" || return 0
+  if [ -s "$home/vault.key" ] && opens_vault "$home"; then on_disk; return; fi
   # Asked first: a sudo that fails must not look like "nothing is sealed".
   sudo true || fail "sudo didn't work; nothing was changed"
   sudo test -e "$cred" || fail "nothing here opens your vault, so it can't be kept usable; nothing was changed"
@@ -311,6 +317,7 @@ unseal() {
   fi
   mv -f "$trial/vault.key" "$home/vault.key"
   rm -rf "$trial"
+  on_disk
 }
 
 # ---- taking Karta off the machine -----------------------------------------
@@ -374,7 +381,7 @@ uninstall() {
   remove_system
   if [ "$1" = 1 ]; then echo "Your data is still in $home"; else delete_data; fi
   echo "Karta is removed. Still there: your Telegram bots (delete them with @BotFather),"
-  echo "Tailscale, Chrome and bubblewrap."
+  echo "Tailscale (where your user may stay its operator), Chrome and bubblewrap."
 }
 
 install_only() {
