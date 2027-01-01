@@ -181,7 +181,6 @@ async fn fills_forms_and_asks_before_risky_clicks() {
     assert!(call("browser_snapshot", json!({})).await.is_err());
     let s = call("browser_open", json!({"url": url})).await.unwrap();
     assert!(s.starts_with("http://") && s.contains("Welcome"), "{s}");
-    #[cfg(target_os = "linux")]
     sandboxed_commands_cannot_control_the_browser(dir.path()).await;
 
     call("browser_act", json!({"action": "type", "ref": ref_of(&s, "Name"), "text": "Kim"})).await.unwrap();
@@ -385,7 +384,6 @@ async fn pages_reach_neither_this_machine_nor_unapproved_sites() {
 
 /// Sandboxed commands share localhost with Chrome. Whoever reaches its
 /// debugging interface can use the logged-in browser and read local files.
-#[cfg(target_os = "linux")]
 async fn sandboxed_commands_cannot_control_the_browser(dir: &std::path::Path) {
     let ws = dir.join("ws");
     std::fs::create_dir_all(&ws).unwrap();

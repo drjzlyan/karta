@@ -848,18 +848,15 @@ fn open_question(screen: &str) -> Option<String> {
 
 #[tokio::test]
 async fn onboarding_from_nothing_to_a_working_team() {
-    let linux = cfg!(target_os = "linux");
     let e = Env::bare().await;
     e.write_config("");
     let stubs = Stubs::new(&e);
     stubs.put("karta", env!("CARGO_BIN_EXE_karta"));
-    if linux {
-        // Not even installed.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::rename(stubs.0.join("tailscale"), stubs.0.join("tailscale.new")).unwrap();
-        stubs.put("curl", "#!/bin/sh\n");
-        std::fs::set_permissions(stubs.0.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    // Tailscale isn't even installed.
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::rename(stubs.0.join("tailscale"), stubs.0.join("tailscale.new")).unwrap();
+    stubs.put("curl", "#!/bin/sh\n");
+    std::fs::set_permissions(stubs.0.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
     const DOWN: &str = "\x1b[B";
     let answers = [
@@ -895,22 +892,13 @@ async fn onboarding_from_nothing_to_a_working_team() {
         term.answer(&answers);
     }
     let screen = term.screen();
-    assert_eq!(term.asked.len(), if linux { 10 } else { 9 }, "{:#?}", term.asked);
+    assert_eq!(term.asked.len(), 10, "{:#?}", term.asked);
     for want in
         ["key works", "all tasks = hf:a/b: tool call ✓", "https://t.me/k_bot", "Tailscale and your phone"]
     {
         assert!(screen.contains(want), "no {want:?} in:\n{screen}");
     }
-    let mut by_hand = None;
-    if linux {
-        assert!(
-            screen.contains("will start on boot") && screen.contains("Main has written to you"),
-            "{screen}"
-        );
-    } else {
-        assert!(screen.contains("Start Karta with `karta run`"), "{screen}");
-        by_hand = Some(e.start());
-    }
+    assert!(screen.contains("will start on boot") && screen.contains("Main has written to you"), "{screen}");
     e.expect("I'm Main, and I'm running now").await;
     e.say(OWNER, "hello");
     e.expect("echo: hello").await;
@@ -976,11 +964,6 @@ async fn onboarding_from_nothing_to_a_working_team() {
                 None => e.press(kb[0][0]["callback_data"].as_str().unwrap_or_else(|| panic!("{text}"))),
             }
         }
-        if term.question().is_some_and(|q| q.contains("when it has stopped"))
-            && let Some(karta) = by_hand.take()
-        {
-            stop(karta).await;
-        }
         if term.question().is_some_and(|q| q.contains("What next?")) {
             term.answer(&[("What next?", list.next().unwrap_or_default())]);
         }
@@ -1004,16 +987,8 @@ async fn onboarding_from_nothing_to_a_working_team() {
     }
     assert!(!screen.contains("sk-model") && !screen.contains("1:lead"), "typed secrets are not echoed");
     assert!(!screen.contains(" INFO ") && !screen.contains("Replace its token"), "{screen}");
-    if linux {
-        let sudo = stubs.sudo();
-        assert!(
-            sudo.contains("tailscale set --operator=") && sudo.contains("systemctl restart karta"),
-            "{sudo}"
-        );
-    } else {
-        assert!(screen.contains("Start Karta again: `karta run`"), "{screen}");
-        by_hand = Some(e.start());
-    }
+    let sudo = stubs.sudo();
+    assert!(sudo.contains("tailscale set --operator=") && sudo.contains("systemctl restart karta"), "{sudo}");
 
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
     for want in ["group = -1005", "main = \"hf:a/b\"", "embedding = \"built-in\""] {
@@ -1038,9 +1013,6 @@ async fn onboarding_from_nothing_to_a_working_team() {
     assert!(knows("read_file"));
     e.say(OWNER, "look up Berlin");
     e.expect("Owner lives in Berlin").await;
-    if let Some(karta) = by_hand {
-        stop(karta).await;
-    }
 }
 
 /// The terminal is closed at each step, and the next run goes on there.
@@ -1733,7 +1705,7 @@ async fn onboarding_without_questions() {
     let o = c.stdin(Stdio::null()).output().await.unwrap();
     let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
     assert!(o.status.success() && out.contains("Left for you"), "{out}");
-    assert_eq!(out.contains("didn't stay up"), cfg!(target_os = "linux"), "{out}");
+    assert!(out.contains("didn't stay up"), "{out}");
     std::fs::remove_file(bin.join("dies")).unwrap();
     assert!(!e.home().join("state/first-days.json").exists() && !e.home().join("state/setup.json").exists());
 

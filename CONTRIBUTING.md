@@ -26,6 +26,8 @@ Changes reach `main` through a pull request that passes the checks and is approv
 
 ## Before you push
 
+Karta builds on Linux only. On a Mac, `packaging/linux.sh` runs the checks in a Docker container, and `packaging/linux.sh <command>` runs anything else there.
+
 ```sh
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
@@ -42,7 +44,5 @@ packaging/release.sh 0.2.0    # a full release; asks first
 ```
 
 It opens the `chore: release v0.2.0` pull request, waits for the checks, merges it, tags it, waits for the build and checks the published files. If it stops half-way, run it again with the same version.
-
-Releases are for Linux only. On a Mac, only debug builds run `onboard`, `init`, `run` and `chat`, so you can still work on Karta there.
 
 The tag starts the release build. A version with a dash, like `v0.2.0-rc.1`, becomes a test release and doesn't update Homebrew. Published tags are never moved.

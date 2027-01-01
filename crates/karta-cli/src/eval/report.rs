@@ -58,7 +58,7 @@ impl TaskResult {
 
     fn rate(&self) -> Option<f64> {
         let (passed, n) = self.score();
-        (n > 0).then(|| passed as f64 / n as f64)
+        (n > 0).then_some(passed as f64 / n as f64)
     }
 }
 

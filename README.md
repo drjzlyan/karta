@@ -55,6 +55,8 @@ A model can be fooled by what it reads, and none of this is airtight. Read [what
 
 ## Development
 
+On a Mac, run these through [packaging/linux.sh](packaging/linux.sh).
+
 ```sh
 cargo test --workspace        # KARTA_REQUIRE_SANDBOX=1 KARTA_REQUIRE_BROWSER=1: fail instead of skip
 cargo clippy --workspace --all-targets -- -D warnings

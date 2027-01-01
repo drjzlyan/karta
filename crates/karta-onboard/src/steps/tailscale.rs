@@ -184,36 +184,24 @@ async fn connect(ob: &Onboard, key: &SecretString) -> anyhow::Result<()> {
 
 /// Install Tailscale, or explain how and wait. Returns its version.
 async fn install(ob: &Onboard) -> anyhow::Result<String> {
-    let ts = ob.ts_read();
-    if cfg!(target_os = "linux") {
-        if !ui::allow("Install it now with Tailscale's own script (tailscale.com/install.sh, uses sudo)?")? {
-            anyhow::bail!(
-                "install Tailscale from https://tailscale.com/download, then run `karta onboard tailscale`"
-            );
-        }
-        std::fs::create_dir_all(ob.paths.state_dir())?;
-        let script = ob.paths.state_dir().join("tailscale-install.sh").display().to_string();
-        let url = "https://tailscale.com/install.sh";
-        ob.sys("curl", &["-fsSL", "-o", &script, url], Duration::from_secs(60)).await?;
-        println!("  Installing, this can take a few minutes…");
-        ob.sys("sudo", &["sh", &script], Duration::from_secs(600)).await?;
-        return ts.version().await;
+    if !ui::allow("Install it now with Tailscale's own script (tailscale.com/install.sh, uses sudo)?")? {
+        anyhow::bail!(
+            "install Tailscale from https://tailscale.com/download, then run `karta onboard tailscale`"
+        );
     }
-    ui::info("Install the app from https://tailscale.com/download, open it and sign in.");
-    ui::info("Then turn on its command line tool: in the app's settings, under CLI.");
-    loop {
-        ui::pause("Press Enter when that's done (Ctrl+C to stop)")?;
-        if let Ok(v) = ts.version().await {
-            return Ok(v);
-        }
-        ui::warn("the `tailscale` command isn't there yet");
-    }
+    std::fs::create_dir_all(ob.paths.state_dir())?;
+    let script = ob.paths.state_dir().join("tailscale-install.sh").display().to_string();
+    let url = "https://tailscale.com/install.sh";
+    ob.sys("curl", &["-fsSL", "-o", &script, url], Duration::from_secs(60)).await?;
+    println!("  Installing, this can take a few minutes…");
+    ob.sys("sudo", &["sh", &script], Duration::from_secs(600)).await?;
+    ob.ts_read().version().await
 }
 
 /// Installed, but its service isn't running. `None` if it can't be started here.
 async fn start_daemon(ob: &Onboard) -> anyhow::Result<Option<Status>> {
     if which("systemctl").is_none() {
-        ui::warn("Tailscale isn't running. Open the app, then run this step again.");
+        ui::warn("Tailscale isn't running. Start it, then run this step again.");
         return Ok(None);
     }
     ui::warn("Tailscale is installed, but its service isn't running.");

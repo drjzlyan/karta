@@ -37,9 +37,7 @@ pub(crate) struct Machine {
 impl Default for Machine {
     fn default() -> Self {
         // Installed isn't enough: in many containers it doesn't run.
-        let systemd = cfg!(target_os = "linux")
-            && which("systemctl").is_some()
-            && Path::new("/run/systemd/system").is_dir();
+        let systemd = which("systemctl").is_some() && Path::new("/run/systemd/system").is_dir();
         Self {
             sealed_key: karta_vault::SEALED_KEY_PATH.into(),
             systemd,
@@ -62,7 +60,7 @@ pub(crate) async fn state_on(ob: &Onboard, step: Step, m: &Machine) -> State {
             // With a bot, it may be Karta itself that uses the port.
             let port =
                 lead_has_bot(ob, m).await || std::net::TcpListener::bind(&ob.cfg.gateway.listen).is_ok();
-            let sandbox = !cfg!(target_os = "linux") || system::sandbox_works(ob);
+            let sandbox = system::sandbox_works(ob);
             // It can't work here, or the owner said no: once is enough.
             let told = !sandbox && NotWanted::load(&ob.paths).has(SANDBOX);
             let note = if told { ", but no sandbox: `karta onboard system`" } else { "" };
@@ -397,9 +395,9 @@ mod tests {
         assert!(state_on(&w.ob, Step::System, &w.m).await.is_open());
         w.agent("milo");
         w.put("telegram/milo").await;
-        if !cfg!(target_os = "linux") {
-            assert!(!state_on(&w.ob, Step::System, &w.m).await.is_open());
-        }
+        // Whether the sandbox works here is another matter.
+        NotWanted::load(&w.ob.paths).set(&w.ob.paths, SANDBOX, true).unwrap();
+        assert!(!state_on(&w.ob, Step::System, &w.m).await.is_open());
     }
 
     #[test]

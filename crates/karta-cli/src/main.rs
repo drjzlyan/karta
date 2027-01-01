@@ -172,8 +172,6 @@ async fn main() -> anyhow::Result<()> {
             125
         }));
     }
-    // Debug builds, so that Karta can still be worked on there.
-    supported(&cli.cmd, cfg!(all(target_os = "macos", not(debug_assertions))))?;
     let paths = KartaPaths::discover();
     // These run agent tools or MCP servers, which must never happen as root.
     if std::env::var_os("SUDO_UID").is_some()
@@ -185,15 +183,6 @@ async fn main() -> anyhow::Result<()> {
     karta_onboard::hand_back(&paths);
     if !result? {
         std::process::exit(1);
-    }
-    Ok(())
-}
-
-/// A Mac has nothing that keeps an agent's commands off the rest of the machine,
-/// so the program people install doesn't set one up, run it or chat with it there.
-fn supported(cmd: &Cmd, mac_release: bool) -> anyhow::Result<()> {
-    if mac_release && matches!(cmd, Cmd::Onboard { .. } | Cmd::Init { .. } | Cmd::Run | Cmd::Chat { .. }) {
-        bail!("Karta doesn't support macOS yet. It needs Linux; Ubuntu is what we test.");
     }
     Ok(())
 }
@@ -533,20 +522,4 @@ async fn chat(paths: KartaPaths, agent: Option<String>) -> anyhow::Result<()> {
     rt.gateway.previews.stop_all().await;
     rt.browsers.close_all().await;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mac_release_build_does_not_start() {
-        let parse = |line: &str| Cli::try_parse_from(line.split(' ')).unwrap().cmd;
-        for line in ["karta onboard", "karta init", "karta run", "karta chat"] {
-            let refused = supported(&parse(line), true).unwrap_err().to_string();
-            assert_eq!(refused, "Karta doesn't support macOS yet. It needs Linux; Ubuntu is what we test.");
-            assert!(supported(&parse(line), false).is_ok(), "{line}");
-        }
-        assert!(supported(&parse("karta doctor"), true).is_ok());
-    }
 }

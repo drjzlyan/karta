@@ -1,13 +1,13 @@
 //! Process sandboxing for everything the model runs.
 //!
-//! - Linux with a working `bwrap`: [`Bubblewrap`]. Commands run in fresh
+//! - With a working `bwrap`: [`Bubblewrap`]. Commands run in fresh
 //!   namespaces with no capabilities, a read-only system, the workspace as the
 //!   only writable directory, a private `/tmp`, and a seccomp filter that blocks
 //!   kernel interfaces no build tool needs. Of `~/.karta`, only `projects/` and
 //!   `skills/` are mounted, so commands can't see the vault or the config. They
 //!   have no network of their own: all they reach is Karta's proxy, which asks
 //!   the owner about new sites.
-//! - Anywhere else: [`Unconfined`]. It only sets the working directory, so
+//! - Without one: [`Unconfined`]. It only sets the working directory, so
 //!   callers must ask for approval before every command.
 
 use std::collections::BTreeMap;
@@ -224,7 +224,7 @@ pub struct Bubblewrap {
 }
 
 impl Bubblewrap {
-    /// The bwrap arguments, separate so they can be tested on any OS.
+    /// The bwrap arguments, separate so they can be tested without bwrap.
     pub fn args(&self, workspace: &Path, cwd: &Path, link: Option<&Link>) -> Vec<String> {
         let mut a = ["--die-with-parent", "--new-session", "--unshare-all"].map(String::from).to_vec();
         if matches!(self.network, Network::Shared) {
@@ -313,7 +313,6 @@ impl Bubblewrap {
         ("/bin/sh".into(), full)
     }
 
-    #[cfg(target_os = "linux")]
     fn probe(&self) -> anyhow::Result<()> {
         let dir = std::env::temp_dir();
         // With the relay too: it is part of what has to work.
@@ -346,7 +345,7 @@ impl Sandbox for Bubblewrap {
     }
 }
 
-/// Use bubblewrap on Linux when it works; otherwise fall back to [`Unconfined`].
+/// Use bubblewrap when it works; otherwise fall back to [`Unconfined`].
 ///
 /// bwrap being on PATH isn't enough: Ubuntu's AppArmor rules for user
 /// namespaces, or systemd hardening, can stop it from working. So it is run
@@ -356,9 +355,7 @@ impl Sandbox for Bubblewrap {
 /// `state_dir` is where the compiled seccomp filter and commands' sockets go.
 /// If `network` can't be set up there is no sandbox at all: falling back to a
 /// shared network would open every site without anyone noticing.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
 pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf], network: Network) -> Arc<dyn Sandbox> {
-    #[cfg(target_os = "linux")]
     if let Some(bwrap) = which("bwrap") {
         let seccomp = match crate::seccomp::write_filter(&state_dir.join("seccomp.bpf")) {
             Ok(p) => Some(p),
@@ -400,7 +397,6 @@ pub fn detect_sandbox(state_dir: &Path, read_only: &[PathBuf], network: Network)
 
 /// Folders of processes that are gone. `karta doctor` runs next to the service,
 /// so each process has its own.
-#[cfg(target_os = "linux")]
 fn remove_old_sockets(all: &Path) {
     for dir in std::fs::read_dir(all).into_iter().flatten().flatten() {
         if !Path::new("/proc").join(dir.file_name()).exists() {
@@ -415,11 +411,7 @@ pub fn which(bin: &str) -> Option<PathBuf> {
 
 /// Chrome or Chromium, preferring builds that work inside the service (a snap doesn't).
 pub fn find_browser() -> Option<PathBuf> {
-    let mac = PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
-    ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"]
-        .iter()
-        .find_map(|b| which(b))
-        .or_else(|| mac.is_file().then_some(mac))
+    ["google-chrome-stable", "google-chrome", "chromium", "chromium-browser"].iter().find_map(|b| which(b))
 }
 
 #[cfg(test)]
@@ -483,7 +475,6 @@ mod tests {
     }
 
     /// Runs only where bubblewrap works (the Linux CI container, your server).
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn sandbox_hides_everything_but_the_workspace() {
         let dir = tempfile::tempdir().unwrap();
@@ -525,7 +516,6 @@ mod tests {
     }
 
     /// A new install has the vault, the agents and their projects in one folder.
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn one_folder_hides_the_vault_too() {
         let dir = tempfile::tempdir().unwrap();

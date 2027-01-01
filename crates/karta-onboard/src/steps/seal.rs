@@ -42,7 +42,7 @@ const QUICK: Duration = Duration::from_secs(30);
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     let at = Places::default();
-    if !cfg!(target_os = "linux") || which("systemctl").is_none() || which("systemd-creds").is_none() {
+    if which("systemctl").is_none() || which("systemd-creds").is_none() {
         ui::info("Sealing the vault key needs systemd 250 or newer, which this machine doesn't have.");
         return Ok(());
     }
