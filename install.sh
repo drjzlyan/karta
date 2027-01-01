@@ -3,6 +3,7 @@
 #
 #   sh install.sh             install
 #   sh install.sh upgrade     a newer version everywhere it is installed, then restart
+#   sh install.sh uninstall   remove Karta and your data; asks before deleting data
 #
 # KARTA_VERSION=v<version> picks a version (without it, the newest full release),
 # KARTA_BIN=/some/dir a folder.
@@ -16,15 +17,18 @@ main() {
   program=$root/usr/local/bin/karta
   bin=${KARTA_BIN:-$HOME/.local/bin}
   cargo_copy=$HOME/.cargo/bin/karta
+  cred=$root/etc/karta/vault-key.cred
+  armor=$root/etc/apparmor.d/karta-bwrap
 
   case "$*" in
     "") install_only ;;
     upgrade) upgrade ;;
+    uninstall) uninstall ;;
     *) usage ;;
   esac
 }
 
-usage() { echo "usage: install.sh [upgrade]" >&2; exit 2; }
+usage() { echo "usage: install.sh [upgrade|uninstall]" >&2; exit 2; }
 
 fail() { echo "karta: $1" >&2; exit 1; }
 
@@ -47,6 +51,15 @@ installed() {
 }
 
 has_service() { [ -f "$unit" ]; }
+
+unit_value() { [ ! -f "$unit" ] || sed -n "s|^$1=||p" "$unit" | head -n 1; }
+
+# Only the user whose Karta it is may change it.
+mine() {
+  [ "$(id -u)" != 0 ] || fail "run this as your normal user, not as root; it uses sudo where it needs it"
+  user=$(unit_value User)
+  [ -z "$user" ] || [ "$user" = "$(id -un)" ] || fail "the Karta service here runs as $user; run this as $user"
+}
 
 # Is version $1 older than $2? 1.0.0-rc.2 is older than 1.0.0.
 older() {
@@ -136,7 +149,166 @@ restart_service() {
   echo "Karta is running"
 }
 
+# ---- the owner's data -----------------------------------------------------
+
+real() { (cd "$1" 2>/dev/null && pwd -P); }
+
+# Is this /, your home folder, or a folder around it?
+too_wide() {
+  case "$(real "$HOME")/" in "${1%/}"/*) return 0 ;; esac
+  return 1
+}
+
+# A setting of config.toml: setting <table, empty for the top> <name>
+setting() {
+  [ -f "$home/config.toml" ] || return 0
+  value=$(awk -v table="$1" -v name="$2" '
+    /^[[:space:]]*\[/ { here = $0; gsub(/[][[:space:]]/, "", here); next }
+    here == table && $1 == name && $2 == "=" { sub(/^[^=]*=[[:space:]]*/, ""); print; exit }
+  ' "$home/config.toml")
+  case $value in
+    \"*\") value=${value#?}; value=${value%?} ;;
+    \'*\') value=${value#?}; value=${value%?} ;;
+  esac
+  printf '%s' "$value"
+}
+
+# Adds a folder to what will be deleted: the folder itself, and where it leads.
+doomed() {
+  if [ -L "$1" ]; then printf '%s\n%s\n' "$(real "$1")" "$1" >>"$list"
+  else printf '%s\n' "$1" >>"$list"; fi
+}
+
+# Of a workspace outside the Karta folder, only what Karta made: it may hold your own files.
+doomed_workspace() {
+  w=$(real "$1") || return 0
+  case "$w/" in "${home_real:-//}"/*) return 0 ;; esac
+  if too_wide "$w"; then
+    echo "Your workspace $1 is left alone: it is or holds your home folder. Look in it yourself."
+    return 0
+  fi
+  for sub in agents projects skills memory; do
+    [ ! -e "$w/$sub" ] && [ ! -L "$w/$sub" ] || printf '%s\n' "$w/$sub" >>"$list"
+  done
+  printf '%s\n' "$w" >>"$emptied"
+}
+
+# Reads where everything is, before anything is removed.
+find_data() {
+  home=$(unit_value Environment=KARTA_HOME)
+  home=${home:-${KARTA_HOME:-$HOME/.karta}}
+  work=$(mktemp -d)
+  trap 'rm -rf "$work" ${dir:+"$dir"}' EXIT
+  list=$work/delete emptied=$work/emptied
+  : >"$list"; : >"$emptied"
+
+  listen=$(setting gateway listen); listen=${listen:-127.0.0.1:18080}
+  port=$(setting gateway public_port); port=${port:-8080}
+  old_ports=
+  if [ -f "$home/state/previews.json" ]; then
+    old_ports=$(tr -d '\n' <"$home/state/previews.json" | sed -n 's/.*"ports"[[:space:]]*:[[:space:]]*\[\([0-9, ]*\)\].*/\1/p' | tr , ' ')
+  fi
+
+  home_real=$(real "$home") || home_real=
+  if [ -n "$home_real" ]; then
+    ! too_wide "$home_real" || fail "the Karta folder is $home, which is or holds your home folder; nothing was changed"
+    if [ -e "$home/config.toml" ] || [ -e "$home/vault.enc" ] || [ -e "$home/vault.key" ] || [ -d "$home/state" ]; then
+      doomed "$home"
+    else
+      echo "$home doesn't look like Karta's folder, so it is left alone."
+    fi
+  fi
+
+  workspace=$(setting "" workspace)
+  case $workspace in
+    "~") workspace=$HOME ;;
+    "~/"*) workspace=$HOME/${workspace#??} ;;
+  esac
+  case $workspace in
+    "") ;;
+    /*) if [ -d "$workspace" ]; then doomed_workspace "$workspace"
+        else echo "The workspace in config.toml, $workspace, isn't a folder here; nothing is deleted there."; fi ;;
+    *) echo "Can't tell where the workspace in config.toml is ($workspace); nothing is deleted there." ;;
+  esac
+  [ "$(real "$HOME/karta-workspace")" = "$(real "${workspace:-/nowhere}")" ] || doomed_workspace "$HOME/karta-workspace"
+}
+
+confirm_delete() {
+  [ -s "$list" ] || return 0
+  tty_ok || fail "deleting your data needs a terminal, to type delete; nothing was changed"
+  echo "This deletes, for good:"
+  sed 's/^/  /' "$list"
+  ask "Type delete to go on:"
+  [ "$answer" = delete ] || fail "nothing was changed"
+}
+
+delete_data() {
+  while IFS= read -r path; do rm -rf -- "$path"; done <"$list"
+  while IFS= read -r path; do rmdir -- "$path" 2>/dev/null || true; done <"$emptied"
+}
+
+# ---- taking Karta off the machine -----------------------------------------
+
+not_run_by_hand() {
+  main_pid=$(systemctl show karta --property=MainPID --value 2>/dev/null) || main_pid=0
+  for pid in $(pgrep -f 'karta run$' 2>/dev/null); do
+    [ "$pid" = "$main_pid" ] || fail "stop the \`karta run\` that is running (process $pid), then run this again"
+  done
+}
+
+# Does tailnet port $1 lead to Karta?
+our_route() {
+  sudo tailscale serve status 2>/dev/null | awk -v port="$1" -v to="http://$listen" '
+    /^https:\/\// { url = $1; sub(/^https:\/\//, "", url); sub(/\/.*$/, "", url)
+      p = 443; if (match(url, /:[0-9]+$/)) p = substr(url, RSTART + 1)
+      here = (p == port); next }
+    here && $NF == to { found = 1 }
+    END { exit !found }'
+}
+
+remove_system() {
+  if has_service; then sudo systemctl disable --now karta; fi
+  if command -v tailscale >/dev/null; then
+    if our_route "$port"; then sudo tailscale serve --https="$port" off; fi
+    for old_port in $old_ports; do sudo tailscale serve --https="$old_port" off || true; done
+  fi
+  if command -v ufw >/dev/null; then
+    sudo ufw delete allow in on tailscale0 to any port "$port" proto tcp || true
+  fi
+  if [ -f "$armor" ]; then
+    sudo apparmor_parser -R "$armor" || true
+    sudo rm -f "$armor"
+  fi
+  sudo rm -rf "$root/etc/karta"
+  if [ -e "$program" ]; then sudo rm -f "$program"; fi
+  rm -f "$bin/karta"
+  if [ -e "$cargo_copy" ]; then
+    "$HOME/.cargo/bin/cargo" uninstall karta-cli >/dev/null 2>&1 || rm -f "$cargo_copy"
+  fi
+  # Last of these: it says where the data is, should this have to run again.
+  if has_service; then
+    sudo rm -f "$unit"
+    sudo systemctl daemon-reload
+  fi
+}
+
 # ---- the actions ----------------------------------------------------------
+
+uninstall() {
+  not_from_homebrew
+  mine
+  find_data
+  if [ -z "$(installed)" ] && ! has_service && [ ! -s "$list" ]; then
+    echo "Karta isn't installed here"
+    return 0
+  fi
+  not_run_by_hand
+  confirm_delete
+  remove_system
+  delete_data
+  echo "Karta is removed. Still there: your Telegram bots (delete them with @BotFather),"
+  echo "Tailscale, Chrome and bubblewrap."
+}
 
 install_only() {
   not_from_homebrew
@@ -147,6 +319,7 @@ install_only() {
 
 upgrade() {
   not_from_homebrew
+  mine
   old=$(installed)
   download
   new=$(version_of "$dir/karta")

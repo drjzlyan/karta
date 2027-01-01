@@ -172,10 +172,125 @@ homebrew_copy_is_left_alone() {
   version_is "$T/brew/Cellar/karta/bin/karta" 1.0.0
 }
 
+# A machine with everything setup adds, and an owner's data.
+full() {
+  installed_service 1.0.0
+  mkdir -p "$KARTA_TEST_ROOT/etc/karta" "$KARTA_TEST_ROOT/etc/apparmor.d" "$HOME/.karta/state" "$HOME/.karta/projects"
+  cred=$KARTA_TEST_ROOT/etc/karta/vault-key.cred
+  armor=$KARTA_TEST_ROOT/etc/apparmor.d/karta-bwrap
+  : >"$cred"; : >"$armor"
+  printf 'workspace = "~/.karta"\n\n[gateway]\nlisten = "127.0.0.1:19090"\npublic_port = 8443\n' >"$HOME/.karta/config.toml"
+  echo '{"ports":[8100, 8101]}' >"$HOME/.karta/state/previews.json"
+  echo secrets >"$HOME/.karta/vault.enc"
+  echo the-key >"$HOME/.karta/vault.key"
+  printf 'https://box.tail.ts.net:8443 (tailnet only)\n|-- / proxy http://127.0.0.1:19090\n' >"$T/tailscale.out"
+}
+
+gone() { for p in "$@"; do [ ! -e "$p" ] && [ ! -L "$p" ] || fails "still there: $p"; done; }
+there() { for p in "$@"; do [ -e "$p" ] || fails "gone: $p"; done; }
+untouched() { there "$unit" "$program" "$KARTA_BIN/karta" "$HOME/.karta/vault.enc"; didnt "systemctl disable"; }
+in_order() {
+  at=0
+  for want in "$@"; do
+    next=$(grep -nF -- "$want" "$log" | head -n 1 | cut -d: -f1)
+    [ -n "$next" ] && [ "$next" -gt "$at" ] || fails "not in order: $want"
+    at=$next
+  done
+}
+uninstall_all() { run_tty 'delete\n' uninstall; }
+
+uninstall_removes_everything() {
+  full; uninstall_all; ok
+  in_order "systemctl disable --now karta" "tailscale serve --https=8443 off" "tailscale serve --https=8100 off" \
+    "tailscale serve --https=8101 off" "ufw delete allow in on tailscale0 to any port 8443 proto tcp" \
+    "apparmor_parser -R" "systemctl daemon-reload"
+  gone "$unit" "$cred" "$armor" "$program" "$KARTA_BIN/karta" "$HOME/.karta"
+  says BotFather
+}
+
+wrong_word_deletes_nothing() {
+  full; run_tty 'yes\n' uninstall; refused; untouched
+}
+
+no_terminal_refuses_to_delete() {
+  full; run uninstall; refused; says "terminal"; untouched
+}
+
+others_route_stays() {
+  full; printf 'https://box.tail.ts.net:8443 (tailnet only)\n|-- / proxy http://127.0.0.1:3000\n' >"$T/tailscale.out"
+  rm "$HOME/.karta/state/previews.json"; uninstall_all; ok
+  didnt "--https=8443 off"
+}
+
+outside_workspace_keeps_own_files() {
+  full; w="$HOME/my work"; mkdir -p "$w/agents" "$w/projects" "$HOME/karta-workspace/memory"
+  echo mine >"$w/notes.txt"
+  printf "workspace = '~/my work'\n" >"$HOME/.karta/config.toml"
+  uninstall_all; ok
+  there "$w/notes.txt"
+  gone "$w/agents" "$w/projects" "$HOME/karta-workspace" "$HOME/.karta"
+}
+
+workspace_written_in_full() {
+  full; w="$T/srv/agents dir"; mkdir -p "$w/skills"
+  printf 'workspace = "%s"\n' "$w" >"$HOME/.karta/config.toml"
+  uninstall_all; ok
+  gone "$w"
+}
+
+workspace_that_is_home_is_left_alone() {
+  full; mkdir -p "$HOME/projects/mine"
+  printf 'workspace = "~"\n' >"$HOME/.karta/config.toml"
+  uninstall_all; ok
+  there "$HOME/projects/mine"; gone "$HOME/.karta"
+  says "left alone"
+}
+
+karta_home_that_is_home_is_refused() {
+  full; sed -i "s|^Environment=.*|Environment=KARTA_HOME=$HOME|" "$unit"
+  uninstall_all; refused; untouched
+}
+
+a_folder_that_isnt_kartas_is_left_alone() {
+  installed_service 1.0.0; rm "$unit"; export KARTA_HOME="$T/photos"; mkdir -p "$KARTA_HOME"; echo x >"$KARTA_HOME/a.jpg"
+  run uninstall; ok
+  there "$KARTA_HOME/a.jpg"
+}
+
+other_users_service_refused() {
+  full; sed -i 's/^User=.*/User=someoneelse/' "$unit"; uninstall_all; refused; says someoneelse; untouched
+}
+
+root_refused() {
+  full; stub id <<'X'
+[ "$1" = -u ] && echo 0 || /usr/bin/id "$@"
+X
+  uninstall_all; refused; says root; untouched
+}
+
+hand_run_refused() {
+  full; echo 4242 >"$T/pids"; echo 17 >"$T/mainpid"; uninstall_all; refused; says "karta run"; untouched
+}
+
+services_own_process_is_not_a_hand_run() {
+  full; echo 17 >"$T/pids"; echo 17 >"$T/mainpid"; uninstall_all; ok
+}
+
+failed_sudo_keeps_data_and_rerun_finishes() {
+  full; echo "rm -rf $KARTA_TEST_ROOT/etc/karta" >"$T/sudo.fail"; uninstall_all; refused
+  there "$HOME/.karta/vault.enc" "$unit"
+  rm "$T/sudo.fail"; uninstall_all; ok
+  gone "$HOME/.karta" "$unit" "$cred"
+}
+
+nothing_installed() {
+  run uninstall; ok; says "isn't installed"
+}
+
 # ---------------------------------------------------------------------------
 
 all=$(sed -n 's/^\([a-z0-9_]*\)() {$/\1/p' "packaging/test-install.sh" |
-  sed -n '/^no_karta_installs$/,$p')
+  sed -n '/^no_karta_installs$/,$p' | grep -vxE 'full|gone|there|untouched|in_order|uninstall_all')
 failed=0 ran=0
 for t in ${1:-$all}; do
   (setup; trap 'rm -rf "$T"' EXIT; $t)
