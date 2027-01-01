@@ -43,4 +43,6 @@ packaging/release.sh 0.2.0    # a full release; asks first
 
 It opens the `chore: release v0.2.0` pull request, waits for the checks, merges it, tags it, waits for the build and checks the published files. If it stops half-way, run it again with the same version.
 
+Releases are for Linux only. On a Mac, only debug builds run `onboard`, `init`, `run` and `chat`, so you can still work on Karta there.
+
 The tag starts the release build. A version with a dash, like `v0.2.0-rc.1`, becomes a test release and doesn't update Homebrew. Published tags are never moved.

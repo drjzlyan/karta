@@ -8,7 +8,8 @@
 - If something can't work that way, `commands = "open"` under `[network]` in `~/.karta/config.toml` lets commands contact any site and this machine's own services again. `karta doctor` warns while it is on. Otherwise it tries to get out of the sandbox the way a command would, and reports it if that works.
 - Which commands and clicks count as risky is decided by pattern matching. It catches the usual cases, not everything.
 - Sandboxed commands can't see your home folder or the vault, reach this machine's other services, or control the browser.
-- Without a working bubblewrap (always the case on macOS), every shell command asks first, and one you allow can reach the whole machine and any site.
+- Without a working bubblewrap, every shell command asks first, and one you allow can reach the whole machine and any site.
+- macOS isn't supported yet: Karta has no such sandbox there.
 - Everything goes through one port (8080), previews included, and only for logins you linked. Previewed apps share that address with the console, so the browser is told to treat them as strangers: they can't read the console's session. They also get no lasting storage, so an app forgets what it kept in `localStorage` when you reload it.
 - Pages and apps that agents show you can only load things from themselves and from approved sites, so an ordinary page can't quietly send data elsewhere. A web font or a script from another site won't load; the preview names the sites if a screenshot could be taken. This is not airtight, because browsers have no rule for the rest: a page can still go to another address by itself, have the browser fetch one ahead of time, or use WebRTC. So don't open a preview you don't trust. Without Tailscale, a running app opens directly on this machine, without these limits.
 - You see one running app at a time, at `/`. Open another preview's link to switch; `/home` lists them all.
