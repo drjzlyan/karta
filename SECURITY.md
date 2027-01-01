@@ -28,7 +28,7 @@ A way around one of these is a security problem, even if the model has to be foo
 - An approved site: it can receive anything.
 - Commands on macOS, or on Linux without a working bubblewrap. There, each command asks first, but one you allow can reach everything.
 
-The README lists the known gaps under [Safety, and its limits](README.md#safety-and-its-limits). Those are not secrets, but a better way to close one is welcome.
+The known gaps are listed under [Safety, and its limits](docs/safety.md). Those are not secrets, but a better way to close one is welcome.
 
 ## Check a download
 
