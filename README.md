@@ -33,7 +33,7 @@ If you installed from source, the program is `~/.cargo/bin/karta` instead. Your 
 
 `onboard` first asks only what a chat needs: your AI provider and its key, the models, a name and a job for your first agent, its Telegram bot, and whether Karta should run as a service. Then your agent writes to you.
 
-The rest can wait: a few words about you, Chrome for screenshots, Tailscale and your phone, more agents with their own bots, a group with all of them, and sealing the vault key. `karta onboard` lists what is still open and lets you choose, or goes on where you stopped halfway. What you don't want moves to the end of the list. Repeat a single step with `karta onboard <step>`:
+The rest can wait: a few words about you, Chrome for screenshots, Tailscale and your phone, more agents with their own bots, a group with all of them, and sealing the vault key. `karta onboard` lists what is still open and lets you choose, or goes on where you stopped halfway. What you don't want moves to the end of the list. After a new setup, Karta reminds you up to three times in the first month if your phone isn't linked, the sandbox doesn't work or the vault key isn't sealed. Repeat a single step with `karta onboard <step>`:
 
 `system` `workspace` `provider` `models` `team` `telegram` `service` `profile` `browser` `tailscale` `link` `verify` `group` `seal`
 
