@@ -1,8 +1,10 @@
 #!/bin/sh
-# Installs and upgrades karta. The command is in the README: https://github.com/drjzlyan/karta#install
+# Installs, upgrades and removes karta. The command is in the README: https://github.com/drjzlyan/karta#install
 #
-#   sh install.sh             install
+#   sh install.sh             install; with Karta there already, a menu
 #   sh install.sh upgrade     a newer version everywhere it is installed, then restart
+#   sh install.sh reinstall   the program and service again, keeping your data
+#   sh install.sh reinstall --fresh
 #   sh install.sh uninstall   remove Karta and your data; asks before deleting data
 #   sh install.sh uninstall --keep-data
 #
@@ -22,15 +24,17 @@ main() {
   armor=$root/etc/apparmor.d/karta-bwrap
 
   case "$*" in
-    "") install_only ;;
+    "") if { [ -n "$(installed)" ] || has_service; } && tty_ok; then menu; else install_only; fi ;;
     upgrade) upgrade ;;
+    reinstall) reinstall ;;
+    "reinstall --fresh") fresh ;;
     uninstall) uninstall 0 ;;
     "uninstall --keep-data") uninstall 1 ;;
     *) usage ;;
   esac
 }
 
-usage() { echo "usage: install.sh [upgrade | uninstall [--keep-data]]" >&2; exit 2; }
+usage() { echo "usage: install.sh [upgrade | reinstall [--fresh] | uninstall [--keep-data]]" >&2; exit 2; }
 
 fail() { echo "karta: $1" >&2; exit 1; }
 
@@ -75,7 +79,7 @@ tty_ok() { (: </dev/tty) 2>/dev/null; }
 
 ask() {
   printf '%s ' "$1" >/dev/tty
-  IFS= read -r answer </dev/tty || answer=
+  IFS= read -r answer </dev/tty || fail "no answer; nothing was changed"
 }
 
 # ---- getting and placing the program --------------------------------------
@@ -336,24 +340,94 @@ install_only() {
   next_step
 }
 
-upgrade() {
-  not_from_homebrew
-  mine
+# Downloads, and stops if that program can't be what the owner wants.
+fetch() {
   old=$(installed)
   download
   new=$(version_of "$dir/karta")
   [ -n "$new" ] || fail "the downloaded program doesn't run here"
-  if [ -z "$old" ]; then place; next_step; return; fi
-  if [ "$old" = "$new" ]; then echo "Karta $new is installed already"; return; fi
-  if older "$new" "$old"; then
-    tty_ok || fail "this would go back from $old to $new; name the version with KARTA_VERSION"
-    ask "This goes back from $old to $new. Continue? [y/N]"
-    case $answer in y | Y | yes) ;; *) fail "nothing was changed" ;; esac
-  fi
-  echo "Upgrading $old → $new"
+}
+
+not_by_mistake_older() {
+  [ -n "$old" ] && older "$new" "$old" || return 0
+  tty_ok || fail "this would go back from $old to $new; name the version with KARTA_VERSION"
+  ask "This goes back from $old to $new. Continue? [y/N]"
+  case $answer in y | Y | yes) ;; *) fail "nothing was changed" ;; esac
+}
+
+replace() {
   place
   place_others
   restart_service
+}
+
+upgrade() {
+  not_from_homebrew
+  mine
+  fetch
+  if [ -z "$old" ]; then place; next_step; return; fi
+  if [ "$old" = "$new" ]; then echo "Karta $new is installed already"; return; fi
+  not_by_mistake_older
+  echo "Upgrading $old → $new"
+  replace
+}
+
+reinstall() {
+  not_from_homebrew
+  mine
+  fetch
+  not_by_mistake_older
+  replace
+  if ! has_service; then next_step; return; fi
+  # Writes the service file again, as a first setup does.
+  if tty_ok; then
+    home=$(unit_value Environment=KARTA_HOME)
+    [ -z "$home" ] || export KARTA_HOME="$home"
+    "$bin/karta" onboard service </dev/tty
+  fi
+}
+
+# Everything goes and comes back new. Downloaded first: a failure leaves things as they are.
+fresh() {
+  not_from_homebrew
+  mine
+  tty_ok || fail "starting from scratch needs a terminal; nothing was changed"
+  fetch
+  uninstall 0
+  unset KARTA_HOME
+  place
+  "$bin/karta" onboard </dev/tty
+}
+
+menu() {
+  not_from_homebrew
+  have=$(installed)
+  echo "Karta ${have:-(without its program)} is installed."
+  [ -z "${KARTA_VERSION:-}" ] || echo "This would install ${KARTA_VERSION#v}."
+  echo "  1) Upgrade                    (Enter)"
+  echo "  2) Reinstall, keep my data"
+  echo "  3) Reinstall from scratch     deletes your data"
+  echo "  4) Uninstall                  asks whether to keep your data"
+  echo "  q) Quit"
+  while :; do
+    ask "Choose:"
+    case $answer in
+      "" | 1) upgrade ;;
+      2) reinstall ;;
+      3) fresh ;;
+      4)
+        ask "Keep your agents, keys and memory? [Y/n]"
+        case $answer in
+          "" | y | Y | yes) uninstall 1 ;;
+          n | N | no) uninstall 0 ;;
+          *) fail "nothing was changed" ;;
+        esac
+        ;;
+      q) ;;
+      *) echo "Type 1 to 4, or q"; continue ;;
+    esac
+    return 0
+  done
 }
 
 # Everything is in a function, so a cut-off download runs nothing.

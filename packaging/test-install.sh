@@ -320,10 +320,47 @@ key_of_another_vault_changes_nothing() {
   gone "$HOME/.karta/vault.key"; untouched; there "$cred"
 }
 
+reinstall_same_version_rewrites_service() {
+  full; release 1.0.0; run_tty '' reinstall; ok
+  did "karta onboard service"
+  there "$HOME/.karta/vault.enc" "$cred"
+}
+
+reinstall_without_terminal_only_restarts() {
+  full; release 1.0.0; run reinstall; ok
+  did "systemctl restart karta"; didnt "onboard"
+}
+
+fresh_wipes_then_onboards() {
+  full; release 1.1.0; run_tty 'delete\n' reinstall --fresh; ok
+  gone "$HOME/.karta" "$unit" "$cred" "$program"
+  version_is "$KARTA_BIN/karta" 1.1.0
+  in_order "systemctl daemon-reload" "karta onboard"
+}
+
+fresh_failed_download_changes_nothing() {
+  full; export KARTA_URL="file://$T/nowhere"; run_tty 'delete\n' reinstall --fresh; refused; untouched
+}
+
+fresh_without_terminal_changes_nothing() {
+  full; release 1.1.0; run reinstall --fresh; refused; untouched
+}
+
+# A machine with Karta, and the plain command.
+menu() { full; release 1.1.0; run_tty "$1"; }
+
+menu_enter_upgrades() { menu '\n'; ok; says "Reinstall from scratch"; version_is "$program" 1.1.0; }
+menu_q_changes_nothing() { menu 'q\n'; ok; version_is "$KARTA_BIN/karta" 1.0.0; untouched; }
+menu_2_reinstalls() { menu '2\n'; ok; did "karta onboard service"; }
+menu_3_starts_from_scratch() { menu '3\ndelete\n'; ok; gone "$HOME/.karta"; did "karta onboard"; }
+menu_4_keeps_data_unless_told() { menu '4\n\n'; ok; gone "$program"; there "$HOME/.karta/vault.enc"; }
+menu_4_n_then_delete_removes_data() { menu '4\nn\ndelete\n'; ok; gone "$program" "$HOME/.karta"; }
+menu_bad_choice_asks_again() { menu '9\nq\n'; ok; says "1 to 4"; untouched; }
+
 # ---------------------------------------------------------------------------
 
-all=$(sed -n 's/^\([a-z0-9_]*\)() {$/\1/p' "packaging/test-install.sh" |
-  sed -n '/^no_karta_installs$/,$p' | grep -vxE 'full|gone|there|untouched|in_order|uninstall_all|sealed')
+all=$(sed -n 's/^\([a-z0-9_]*\)() {.*/\1/p' "packaging/test-install.sh" |
+  sed -n '/^no_karta_installs$/,$p' | grep -vxE 'full|gone|there|untouched|in_order|uninstall_all|sealed|menu')
 failed=0 ran=0
 for t in ${1:-$all}; do
   (setup; trap 'rm -rf "$T"' EXIT; $t)
