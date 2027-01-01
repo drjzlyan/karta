@@ -120,7 +120,16 @@ else
   # The installer only runs on Linux, so GitHub checks it.
   say "checking the install command on GitHub"
   url=$(gh workflow run readme.yml --ref main)
-  gh run watch "${url##*/}" --exit-status --interval 10 >/dev/null || die "the install check failed: $url"
+  check=${url##*/}
+  [ -n "$check" ] || die "$tag is published, but look at its install check yourself: gh run list --workflow readme.yml"
+  # As above, watching can end early.
+  for look in $(seq 1 20); do
+    gh run watch "$check" --exit-status --interval 10 >/dev/null 2>&1 || true
+    [ "$(gh run view "$check" --json status -q .status || true)" != completed ] || break
+    [ "$look" -lt 20 ] || die "lost sight of the install check: gh run view $check"
+    sleep "${POLL:-10}"
+  done
+  [ "$(gh run view "$check" --json conclusion -q .conclusion)" = success ] || die "the install check failed: gh run view $check"
 fi
 say "$tag is out"
 gh release view "$tag" --json url -q .url

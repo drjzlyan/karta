@@ -190,7 +190,7 @@ async fn main() -> anyhow::Result<()> {
 }
 
 /// A Mac has nothing that keeps an agent's commands off the rest of the machine,
-/// so the program people install doesn't start an agent there.
+/// so the program people install doesn't set one up, run it or chat with it there.
 fn supported(cmd: &Cmd, mac_release: bool) -> anyhow::Result<()> {
     if mac_release && matches!(cmd, Cmd::Onboard { .. } | Cmd::Init { .. } | Cmd::Run | Cmd::Chat { .. }) {
         bail!("Karta doesn't support macOS yet. It needs Linux; Ubuntu is what we test.");
