@@ -8,14 +8,17 @@
 pub mod bots;
 pub mod change;
 pub mod doctor;
+pub mod first_days;
+pub mod guide;
 pub mod loaded;
+pub mod status;
 pub mod steps;
 pub mod team;
 pub mod ui;
 pub mod unattended;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -137,6 +140,10 @@ pub struct Onboard {
     loaded: Arc<Mutex<Option<loaded::Loaded>>>,
     /// The owner agreed to stopping the service for a moment.
     may_pause: Arc<AtomicBool>,
+    /// Karta ran in a terminal, and the owner stopped it for a step.
+    by_hand: Arc<AtomicBool>,
+    /// Karta leads through the steps, so there is no "keep it or change it?".
+    pub guided: bool,
 }
 
 impl Onboard {
@@ -157,6 +164,8 @@ impl Onboard {
             waits: [Duration::from_secs(3), Duration::from_secs(10)],
             loaded: Default::default(),
             may_pause: Default::default(),
+            by_hand: Default::default(),
+            guided: false,
         })
     }
 
@@ -294,15 +303,19 @@ fn give(p: &Path, uid: u32, gid: u32) {
 
 /// Start over with sudo: once the vault key is sealed, only root can open it.
 /// Returns only if that is declined or fails.
-fn rerun_with_sudo(steps: &[Step], dry_run: bool) -> anyhow::Result<()> {
+pub(crate) fn rerun_with_sudo(steps: &[Step], dry_run: bool, go_on: bool) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let mut args: Vec<String> = vec!["onboard".into()];
     args.extend(steps.iter().map(|s| s.name().to_string()));
     if dry_run {
         args.push("--dry-run".into());
     }
+    let shown = args.join(" ");
+    if go_on {
+        args.push("--go-on".into());
+    }
     ui::info("Your keys are sealed, so this needs sudo.");
-    if !ui::confirm(&format!("Run `sudo karta {}` now?", args.join(" ")), true)? {
+    if !ui::confirm(&format!("Run `sudo karta {shown}` now?"), true)? {
         anyhow::bail!("nothing was changed");
     }
     let mut cmd = std::process::Command::new("sudo");
@@ -315,31 +328,65 @@ fn rerun_with_sudo(steps: &[Step], dry_run: bool) -> anyhow::Result<()> {
     Err(cmd.arg(std::env::current_exe()?).args(args).exec()).context("starting sudo")
 }
 
-/// Run the wizard: every step, or just the named ones.
-pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool) -> anyhow::Result<()> {
-    if karta_vault::needs_sudo(&paths.home) && (only.is_empty() || only.iter().any(|s| s.needs_vault())) {
-        return rerun_with_sudo(&only, dry_run);
+/// Run the wizard: what is open, or just the named steps. With `go_on`, those
+/// without the questions that make no sense when Karta leads.
+pub async fn run(paths: KartaPaths, only: Vec<Step>, dry_run: bool, go_on: bool) -> anyhow::Result<()> {
+    if karta_vault::needs_sudo(&paths.home) && only.iter().any(|s| s.needs_vault()) {
+        return rerun_with_sudo(&only, dry_run, go_on);
     }
     let mut ob = Onboard::new(paths, dry_run)?;
-    let steps: Vec<Step> = if only.is_empty() { Step::ALL.to_vec() } else { only };
+    ob.guided = go_on;
     if steps::service_active(&ob).await {
         ob.note_what_runs().await;
     }
     println!(
-        "Karta onboarding{}. You can stop at any time and re-run a single step later with `karta onboard <step>`.",
+        "Karta onboarding{}. You can stop at any time: `karta onboard` goes on where you stopped, and `karta onboard <step>` repeats one step.",
         if dry_run {
             " (dry run: system commands are printed, not run; your answers are still saved to config and vault)"
         } else {
             ""
         }
     );
-    let result = walk(&mut ob, steps).await;
+    let all = only.is_empty();
+    let result = if all { guide::run(&mut ob).await } else { walk(&mut ob, only).await };
     // Also after a failure: what the steps before it saved is saved.
     let restart = ob.restart_if_needed().await;
+    if ob.by_hand.load(Ordering::Relaxed) && !steps::service_active(&ob).await {
+        println!("\nStart Karta again: `karta run`");
+    }
     result?;
     restart?;
-    println!("\nDone. Run `karta doctor` any time to re-check the setup.");
+    if !all {
+        println!("\nDone. Run `karta doctor` any time to re-check the setup.");
+    }
     Ok(())
+}
+
+/// One step, and what has to follow each.
+pub(crate) async fn do_step(ob: &mut Onboard, step: Step) -> anyhow::Result<()> {
+    let r = match step {
+        Step::System => steps::system::run(ob).await,
+        Step::Browser => steps::browser::run(ob).await,
+        Step::Workspace => steps::workspace::run(ob).await,
+        Step::Provider => steps::provider::run(ob).await,
+        Step::Models => steps::models::run(ob).await,
+        Step::Profile => steps::profile::run(ob).await,
+        // These need models; the others can be done first.
+        Step::Team | Step::Verify | Step::Service | Step::Seal if ob.cfg.models.ready().is_err() => {
+            ob.cfg.models.ready()
+        }
+        Step::Team => steps::team::run(ob).await,
+        Step::Tailscale => steps::tailscale::run(ob).await,
+        Step::Telegram => steps::telegram::run(ob).await,
+        Step::Group => steps::group::run(ob).await,
+        Step::Link => steps::link::run(ob).await,
+        Step::Verify => steps::verify::run(ob).await,
+        Step::Service => steps::service::run(ob).await,
+        Step::Seal => steps::seal::run(ob).await,
+    };
+    ob.mark_if_needed().await;
+    hand_back(&ob.paths);
+    r
 }
 
 async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
@@ -347,29 +394,7 @@ async fn walk(ob: &mut Onboard, mut steps: Vec<Step>) -> anyhow::Result<()> {
     while let Some(&step) = steps.get(i) {
         let total = steps.len();
         ui::heading(i + 1, total, step.title());
-        let r = match step {
-            Step::System => steps::system::run(ob).await,
-            Step::Browser => steps::browser::run(ob).await,
-            Step::Workspace => steps::workspace::run(ob).await,
-            Step::Provider => steps::provider::run(ob).await,
-            Step::Models => steps::models::run(ob).await,
-            Step::Profile => steps::profile::run(ob).await,
-            // These need models; the others can be done first.
-            Step::Team | Step::Verify | Step::Service | Step::Seal if ob.cfg.models.ready().is_err() => {
-                ob.cfg.models.ready()
-            }
-            Step::Team => steps::team::run(ob).await,
-            Step::Tailscale => steps::tailscale::run(ob).await,
-            Step::Telegram => steps::telegram::run(ob).await,
-            Step::Group => steps::group::run(ob).await,
-            Step::Link => steps::link::run(ob).await,
-            Step::Verify => steps::verify::run(ob).await,
-            Step::Service => steps::service::run(ob).await,
-            Step::Seal => steps::seal::run(ob).await,
-        };
-        ob.mark_if_needed().await;
-        hand_back(&ob.paths);
-        if let Err(e) = r {
+        if let Err(e) = do_step(ob, step).await {
             ui::warn(&format!("{} step failed: {e:#}", step.name()));
             // Choosing models can't be skipped.
             let must = step == Step::Models && ob.cfg.models.ready().is_err();

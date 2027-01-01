@@ -112,10 +112,67 @@ async fn start_service(ob: &Onboard) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(super) async fn restart_and_watch(ob: &Onboard) -> anyhow::Result<()> {
+    restart(ob).await?;
+    watch(ob).await
+}
+
+pub(super) async fn restart(ob: &Onboard) -> anyhow::Result<()> {
+    crate::hand_back(&ob.paths);
+    ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await.map(drop)
+}
+
+/// Look twice whether it stays up after a start.
+pub(super) async fn watch(ob: &Onboard) -> anyhow::Result<()> {
+    if ob.dry_run {
+        return Ok(());
+    }
+    let mut first = None;
+    // The second time after more than RestartSec: a service that keeps
+    // failing looks fine for a moment after each start.
+    for wait in ob.waits {
+        tokio::time::sleep(wait).await;
+        let show = ob.probe("systemctl", &["show", "karta", "--property=ActiveState,MainPID"]).await;
+        let text = show.map(|o| o.stdout).unwrap_or_default();
+        let pid = text.lines().find_map(|l| l.strip_prefix("MainPID=")).filter(|p| *p != "0");
+        let up = text.lines().any(|l| l == "ActiveState=active");
+        let Some(pid) = pid.filter(|_| up).map(String::from) else { anyhow::bail!("it stopped") };
+        if *first.get_or_insert(pid.clone()) != pid {
+            anyhow::bail!("it started again by itself");
+        }
+    }
+    Ok(())
+}
+
+/// The gateway port is free. If not, it is most likely Karta in a terminal, and
+/// only its owner can stop that one.
+pub(crate) fn nobody_else_runs(ob: &Onboard) -> anyhow::Result<()> {
+    let free = || std::net::TcpListener::bind(&ob.cfg.gateway.listen).is_ok();
+    for tries in 0..3 {
+        if ui::unattended() || free() {
+            if tries > 0 {
+                ob.by_hand.store(true, Ordering::Relaxed);
+            }
+            return Ok(());
+        }
+        ui::warn(&format!("Something uses {}.", ob.cfg.gateway.listen));
+        ui::info("If that is Karta in a terminal, stop it there with Ctrl+C.");
+        ui::pause("Press Enter when it has stopped")?;
+    }
+    anyhow::ensure!(
+        free(),
+        "{} is still in use. If it isn't Karta, `karta onboard system` chooses another port",
+        ob.cfg.gateway.listen
+    );
+    ob.by_hand.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Telegram allows one poller per bot and the gateway port can only be bound
 /// once, so steps that listen themselves stop the service first.
 pub async fn pause_service(ob: &Onboard) -> anyhow::Result<bool> {
     if !service_active(ob).await {
+        nobody_else_runs(ob)?;
         return Ok(false);
     }
     if ob.may_pause.load(Ordering::Relaxed) {

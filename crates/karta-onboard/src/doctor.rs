@@ -371,11 +371,8 @@ async fn tailscale(r: &mut Report, ob: &Onboard) {
             r.add(false, Level::Fail, format!("tailscale serve: {e:#}"), fix);
         }
     }
-    let linked = std::fs::read_to_string(ob.paths.state_dir().join("logins.json"))
-        .is_ok_and(|s| s.contains('@'))
-        || !g.allowed_logins.is_empty();
     r.add(
-        linked,
+        crate::status::linked(ob),
         Level::Fail,
         "a device is linked for previews and keys",
         "`karta onboard link`, or /setup in Telegram",

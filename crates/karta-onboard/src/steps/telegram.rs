@@ -2,16 +2,17 @@
 //!
 //! The lead's bot is made in @BotFather. It then creates the others: the owner
 //! opens a link and confirms the name. Everything else (checking the token,
-//! saving it to the vault, profile, commands, pairing, a test button) happens
-//! here.
+//! saving it to the vault, profile, commands, pairing) happens here.
 
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use karta_channels::Owners;
 use karta_channels::telegram::make_bot;
 use karta_channels::updates::{self, Event};
 use karta_core::SecretStore;
 use karta_core::config::{AgentDef, load_agents};
+use karta_core::secret::parse_handle;
 use secrecy::{ExposeSecret, SecretString};
 use teloxide::prelude::*;
 use teloxide::types::{BotCommand, ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, UpdateKind};
@@ -56,12 +57,32 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
 
     let mut bots: Vec<(AgentDef, Bot, String)> = Vec::new();
     let mut owner = None;
+    // Until the lead works, it alone counts.
+    let secret_of = |a: &AgentDef| {
+        let own = a.file.telegram_bot.as_deref().and_then(parse_handle);
+        own.map(String::from).unwrap_or_else(|| format!("telegram/{}", a.file.name))
+    };
+    if ob.guided && (!have.contains(&secret_of(&agents[0])) || crate::status::owner(ob).await.is_none()) {
+        agents.truncate(1);
+    }
     for a in &agents {
-        let secret = format!("telegram/{}", a.file.name);
-        let token = if have.contains(&secret)
-            && !ui::confirm(&format!("{} already has a bot. Replace its token?", a.file.name), false)?
-        {
-            vault.resolve(&secret, "telegram").await?
+        let secret = secret_of(a);
+        let keep = have.contains(&secret)
+            && (ob.guided
+                || !ui::confirm(&format!("{} already has a bot. Replace its token?", a.file.name), false)?);
+        let mut token = None;
+        if keep {
+            let saved = vault.resolve(&secret, "telegram").await?;
+            match make_bot(saved.expose_secret(), &ob.cfg.telegram).get_me().await {
+                Ok(_) => token = Some(saved),
+                Err(teloxide::RequestError::Api(e)) => {
+                    ui::warn(&format!("Telegram rejects the saved token of {}: {e}", a.file.name));
+                }
+                Err(e) => return Err(e).context("Telegram doesn't answer"),
+            }
+        }
+        let token = if let Some(token) = token {
+            token
         } else {
             match create_bot(ob, a, &vault, &secret, bots.first().zip(owner)).await? {
                 Some(token) => token,
@@ -79,6 +100,12 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
         let username = me.username().to_string();
         configure(&bot, a).await;
         ui::ok(&format!("{} → @{username}", a.file.name));
+        if a.file.telegram_bot.as_deref().and_then(parse_handle).is_none() {
+            // Karta looks for the bot under the name in this file.
+            let mut a = a.clone();
+            a.file.telegram_bot = Some(karta_core::secret::handle(&secret));
+            a.save()?;
+        }
         bots.push((a.clone(), bot, username));
         // Now, because only the owner may create the others.
         if owner.is_none() {
@@ -86,7 +113,8 @@ async fn setup(ob: &mut Onboard) -> anyhow::Result<()> {
         }
     }
 
-    greet(&bots, owner.expect("there is a bot")).await
+    greet(&bots, owner.expect("there is a bot")).await;
+    Ok(())
 }
 
 type Lead<'a> = (&'a (AgentDef, Bot, String), u64);
@@ -271,6 +299,8 @@ async fn pair(ob: &Onboard, lead: &(AgentDef, Bot, String)) -> anyhow::Result<u6
                 }
             }
         }
+        // Mark it as read, or Karta would answer the code again when it starts.
+        let _ = updates::fetch(lead_bot, &mut offset, 0).await;
         if owner.is_none() {
             anyhow::bail!("pairing timed out; run `karta onboard telegram` again");
         }
@@ -280,20 +310,22 @@ async fn pair(ob: &Onboard, lead: &(AgentDef, Bot, String)) -> anyhow::Result<u6
     Ok(owner)
 }
 
-/// Everyone says hello, and a button is tried. The lead comes first in `bots`.
-async fn greet(bots: &[(AgentDef, Bot, String)], owner: u64) -> anyhow::Result<()> {
-    let (_, lead_bot, _) = &bots[0];
-    // A bot can only message you after you press Start on it.
-    let others = &bots[1..];
+/// Everyone says hello. The lead comes first in `bots`.
+async fn greet(bots: &[(AgentDef, Bot, String)], owner: u64) {
+    // A bot can only message you after you press Start on it. The lead's may be
+    // a new one, with an owner who paired with the one before.
+    let chat = ChatId(owner as i64);
+    let lead_can = bots[0].1.send_chat_action(chat, ChatAction::Typing).await.is_ok();
+    let others = &bots[usize::from(lead_can)..];
     if !others.is_empty() {
-        println!("\n  Now press Start on each teammate so they can message you directly:");
+        println!("\n  Now press Start on each of these so they can message you directly:");
         for (a, bot, user) in others {
             println!("  {}:", capitalize(&a.file.name));
             ui::qr(&format!("https://t.me/{user}?start=hi"));
             let mut offset = 0;
             let deadline = Instant::now() + Duration::from_secs(5 * 60);
             // Already started in an earlier run: this only succeeds then.
-            let mut started = bot.send_chat_action(ChatId(owner as i64), ChatAction::Typing).await.is_ok();
+            let mut started = bot.send_chat_action(chat, ChatAction::Typing).await.is_ok();
             while !started && Instant::now() < deadline {
                 for u in poll(bot, &mut offset).await {
                     if let UpdateKind::Message(m) = u.kind
@@ -323,8 +355,10 @@ async fn greet(bots: &[(AgentDef, Bot, String)], owner: u64) -> anyhow::Result<(
             }
         }
     }
+}
 
-    // Test: a button press must reach us.
+/// A button press must reach us.
+pub(super) async fn try_button(lead_bot: &Bot, owner: u64) -> anyhow::Result<()> {
     let chat = ChatId(owner as i64);
     let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
         "✅ Tap to confirm",

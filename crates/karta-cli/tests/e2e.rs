@@ -29,6 +29,8 @@ struct World {
     sent: Vec<(String, String, Value)>,
     llm: Vec<Value>,
     creates_bots: bool,
+    /// The provider doesn't know the key anymore.
+    refuses_the_key: bool,
     /// Everything ever sent, also what a test has already taken from `sent`.
     all_sent: String,
 }
@@ -49,6 +51,9 @@ async fn telegram(
             return Json(json!({"ok": false, "error_code": 400,
                 "description": "Bad Request: inline keyboard button URL is invalid"}));
         }
+    }
+    if token.starts_with("bad:") {
+        return Json(json!({"ok": false, "error_code": 401, "description": "Unauthorized"}));
     }
     let result = match method.to_lowercase().as_str() {
         "getme" => {
@@ -160,6 +165,8 @@ async fn llm(State(w): State<Shared>, Json(req): Json<Value>) -> Json<Value> {
         call("request_secret", json!({"name": "stripe", "reason": "revenue report"}))
     } else if text.contains("ask scout") {
         call("delegate", json!({"to": "scout", "task": "look around"}))
+    } else if text.contains("ask quill") {
+        call("delegate", json!({"to": "quill", "task": "look around"}))
     } else if text.contains("show the page") {
         call("show_preview", json!({"kind": "file", "target": "shop/index.html", "title": "Shop"}))
     } else if let Some((_, id)) = text.split_once("refresh ") {
@@ -202,7 +209,13 @@ impl Env {
         let w = Shared::default();
         let app = Router::new()
             .route("/v1/chat/completions", post(llm))
-            .route("/v1/models", get(async || Json(json!({"data": [{"id": "hf:a/b"}, {"id": "hf:c/d"}]}))))
+            .route(
+                "/v1/models",
+                get(async |State(w): State<Shared>| match w.lock().unwrap().refuses_the_key {
+                    true => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+                    false => Json(json!({"data": [{"id": "hf:a/b"}, {"id": "hf:c/d"}]})).into_response(),
+                }),
+            )
             .route("/v1/embeddings", post(async || axum::http::StatusCode::BAD_REQUEST))
             .route(
                 "/v2/quotas",
@@ -760,12 +773,30 @@ case "$1" in
   sh) mv "$STUBS/tailscale.new" "$STUBS/tailscale";;
 esac
 "#;
+/// Plays a service that is up while the file `active` is there. With the file
+/// `karta`, which names the program, it really runs it.
 const FAKE_SYSTEMCTL: &str = r#"#!/bin/sh
 case "$*" in "enable --now tailscaled") touch "$STUBS/tailscaled";; esac
+pid=$(cat "$STUBS/pid" 2>/dev/null)
+up() { test -f "$STUBS/active" && { test ! -f "$STUBS/karta" || kill -0 "$pid" 2>/dev/null; }; }
+halt() {
+  rm -f "$STUBS/active" "$STUBS/pid"
+  test -n "$pid" && kill "$pid" 2>/dev/null
+  while test -n "$pid" && kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+}
+begin() {
+  test -f "$STUBS/dies" && return 0
+  touch "$STUBS/active"
+  test -f "$STUBS/karta" || return 0
+  RUST_LOG=info nohup "$(cat "$STUBS/karta")" run </dev/null >>"$STUBS/../log" 2>&1 &
+  echo $! > "$STUBS/pid"
+}
 case "$1" in
-  is-active) test -f "$STUBS/active";;
-  start|restart) touch "$STUBS/active";;
-  stop) rm -f "$STUBS/active";;
+  is-active) up;;
+  start) up || begin;;
+  restart) halt; begin;;
+  stop) halt;;
+  show) if up; then echo "MainPID=${pid:-4242}"; echo ActiveState=active; else echo MainPID=0; echo ActiveState=activating; fi;;
 esac
 "#;
 /// Starts stopped and logged out. Port 8080 already serves something else.
@@ -817,55 +848,79 @@ fn open_question(screen: &str) -> Option<String> {
 
 #[tokio::test]
 async fn onboarding_from_nothing_to_a_working_team() {
-    use std::os::unix::fs::PermissionsExt;
+    let linux = cfg!(target_os = "linux");
     let e = Env::bare().await;
     e.write_config("");
-    let bin = e.dir.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL), ("tailscale", FAKE_TAILSCALE)] {
-        std::fs::write(bin.join(name), text).unwrap();
-        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    if cfg!(target_os = "linux") {
+    let stubs = Stubs::new(&e);
+    stubs.put("karta", env!("CARGO_BIN_EXE_karta"));
+    if linux {
         // Not even installed.
-        std::fs::rename(bin.join("tailscale"), bin.join("tailscale.new")).unwrap();
-        std::fs::write(bin.join("curl"), "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(bin.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::rename(stubs.0.join("tailscale"), stubs.0.join("tailscale.new")).unwrap();
+        stubs.put("curl", "#!/bin/sh\n");
+        std::fs::set_permissions(stubs.0.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
-    cmd.arg("onboard").env("KARTA_HOME", e.home()).env("PATH", &path).env("STUBS", &bin).env("TERM", "xterm");
-    let term = rexpect::process::PtyProcess::new(cmd).unwrap();
-    let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let sink = output.clone();
-    std::thread::spawn(move || {
-        let mut b = [0; 4096];
-        while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
-            sink.lock().unwrap().extend_from_slice(&b[..n]);
-        }
-    });
-    let mut press = move |keys: &str| std::io::Write::write_all(&mut keyboard, keys.as_bytes()).unwrap();
 
     const DOWN: &str = "\x1b[B";
-    // Question → keys. Everything else gets Enter, the default.
     let answers = [
         ("API key (hidden)", "sk-model"),
         // Only a question with a marked answer takes Enter.
         ("Model for all tasks", DOWN),
-        ("If hf:a/b doesn't answer", DOWN),
         ("Model for embedding", DOWN),
+        ("Token for Main", "1:lead"),
+        ("Go on now, or later", DOWN),
         ("What should your agents call you", "Kim"),
         ("How should they talk to you", "short, in English"),
-        ("One agent, or a team?", DOWN),
-        ("What will this team do", "run my shop"),
+        ("What should change", "add a writer"),
         ("port 8080 is already used", DOWN),
-        ("Token for Vega", "1:lead"),
-        ("Set up a Telegram group", "y"),
         ("Seal the vault key", "n"),
         ("Install Google Chrome", "n"),
     ];
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+
+    // Part one: until the first chat.
+    let mut paired = false;
+    loop {
+        if !term.quiet().await {
+            continue;
+        }
+        let screen = term.screen();
+        if !paired && let Some(rest) = screen.split("t.me/k_bot?start=").nth(1) {
+            paired = true;
+            e.say(OWNER, &format!("/start {}", rest.split_whitespace().next().unwrap()));
+        }
+        if term.question().is_some_and(|q| q.contains("Go on now")) {
+            break;
+        }
+        assert!(term.runs(), "{screen}");
+        term.answer(&answers);
+    }
+    let screen = term.screen();
+    assert_eq!(term.asked.len(), if linux { 10 } else { 9 }, "{:#?}", term.asked);
+    for want in
+        ["key works", "all tasks = hf:a/b: tool call ✓", "https://t.me/k_bot", "Tailscale and your phone"]
+    {
+        assert!(screen.contains(want), "no {want:?} in:\n{screen}");
+    }
+    let mut by_hand = None;
+    if linux {
+        assert!(
+            screen.contains("will start on boot") && screen.contains("Main has written to you"),
+            "{screen}"
+        );
+    } else {
+        assert!(screen.contains("Start Karta with `karta run`"), "{screen}");
+        by_hand = Some(e.start());
+    }
+    e.expect("I'm Main, and I'm running now").await;
+    e.say(OWNER, "hello");
+    e.expect("echo: hello").await;
+    e.say(OWNER, "I moved to Berlin");
+    e.expect("tool said").await;
+    let ws = e.dir.path().join("ws");
+    let soul = std::fs::read_to_string(ws.join("agents/main/SOUL.md")).unwrap();
+
+    // Part two, while Karta runs.
     let http = reqwest::Client::new();
     let post = async |url: &str, body: &'static str| {
         let path = url.split_once(".ts.net").unwrap().1.split_once('/').unwrap().1.to_string();
@@ -876,27 +931,17 @@ async fn onboarding_from_nothing_to_a_working_team() {
             .body(body);
         assert_eq!(r.send().await.unwrap().status(), 200, "{url}");
     };
-    let (mut all, mut answered) = (String::new(), 0);
-    let (mut paired, mut linked, mut grouped, mut created) = (false, false, 0, false);
-    let start = Instant::now();
-    while !plain(&all).contains("Done. Run `karta doctor`") {
-        assert!(start.elapsed() < Duration::from_secs(90), "stuck. Screen:\n{}", plain(&all));
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-        if now != all {
-            all = now; // still printing
+    let (mut linked, mut grouped, mut created) = (false, 0, false);
+    while term.runs() {
+        if !term.quiet().await {
             continue;
         }
-        let screen = plain(&all);
-        assert!(!screen.contains("step failed"), "{screen}");
+        let screen = term.screen();
+        assert!(!screen.contains("offers it again"), "{screen}");
         // What the owner does on the phone.
         let after = |mark: &str| {
             screen.split(mark).nth(1).map(|r| r.split_whitespace().next().unwrap_or_default().to_string())
         };
-        if !paired && let Some(code) = after("t.me/k_bot?start=") {
-            paired = true;
-            e.say(OWNER, &format!("/start {code}"));
-        }
         if !created && let Some(rest) = after("https://t.me/newbot/") {
             created = true;
             // Someone else found the link first.
@@ -904,7 +949,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
             e.create_bot(OWNER, &format!("https://t.me/newbot/{rest}"), 2);
         }
         if screen.contains("Your phone needs the Tailscale app") {
-            std::fs::write(bin.join("phone"), "").unwrap();
+            stubs.put("phone", "");
         }
         if grouped == 0 && screen.contains("t.me/k_bot?startgroup&admin=manage_chat") {
             grouped = 1;
@@ -912,7 +957,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
             e.lead_becomes_admin(OWNER, -5);
             e.w.lock().unwrap().group = Some((-1005, vec![1]));
         }
-        if grouped == 1 && screen.contains("@scout_bot  (Scout)") {
+        if grouped == 1 && screen.contains("@scout_bot  (Quill)") {
             grouped = 2;
             e.w.lock().unwrap().group = Some((-1005, vec![1, 2]));
         }
@@ -930,53 +975,49 @@ async fn onboarding_from_nothing_to_a_working_team() {
                 None => e.press(kb[0][0]["callback_data"].as_str().unwrap_or_else(|| panic!("{text}"))),
             }
         }
-        if let Some(q) = open_question(&plain(&all[answered..])) {
-            let keys = answers.iter().find(|(k, _)| q.contains(k)).map(|(_, a)| *a).unwrap_or_default();
-            answered = all.len();
-            press(keys);
-            // A confirm question takes its answer from the single key.
-            if keys != "n" && keys != "y" {
-                press("\r");
-            }
+        if term.question().is_some_and(|q| q.contains("when it has stopped"))
+            && let Some(karta) = by_hand.take()
+        {
+            stop(karta).await;
         }
+        term.answer(&answers);
     }
-    let screen = plain(&all);
+    let screen = term.screen();
     for want in [
-        "key works",
-        "all tasks = hf:a/b: tool call ✓",
-        "wrote 2 agent(s)",
         "connected as box.tail1234.ts.net",
         "your phone is on your tailnet",
         "port 8080 now points at Karta",
         "buttons work",
-        "Vega is in “Team -5”",
-        "scout joined",
+        "➕ quill",
+        "Main is in “Team -5”",
+        "quill joined",
         "the group is ready",
         "linked me@example.com",
         "key page works end to end",
+        "That's all for now",
     ] {
         assert!(screen.contains(want), "no {want:?} in:\n{screen}");
     }
     assert!(!screen.contains("sk-model") && !screen.contains("1:lead"), "typed secrets are not echoed");
-    if cfg!(target_os = "linux") {
-        assert!(screen.contains("karta is running and will start on boot"), "{screen}");
-        let sudo = std::fs::read_to_string(bin.join("sudo.log")).unwrap();
+    assert!(!screen.contains(" INFO ") && !screen.contains("Replace its token"), "{screen}");
+    if linux {
+        let sudo = stubs.sudo();
         assert!(
             sudo.contains("tailscale set --operator=") && sudo.contains("systemctl restart karta"),
             "{sudo}"
         );
+    } else {
+        assert!(screen.contains("Start Karta again: `karta run`"), "{screen}");
+        by_hand = Some(e.start());
     }
 
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
-    assert!(cfg.contains("group = -1005"), "{cfg}");
-    for want in
-        ["[models.backup]", "background = [\"hf:c/d\"]", "main = \"hf:a/b\"", "embedding = \"built-in\""]
-    {
+    for want in ["group = -1005", "main = \"hf:a/b\"", "embedding = \"built-in\""] {
         assert!(cfg.contains(want), "{want}: {cfg}");
     }
 
-    // The team was designed for this owner, and every agent knows them.
-    let about = std::fs::read_to_string(e.dir.path().join("ws/memory/USER.md")).unwrap();
+    // The team was changed for this owner, and every agent knows them.
+    let about = std::fs::read_to_string(ws.join("memory/USER.md")).unwrap();
     assert_eq!(about, "# About my owner\n\n- Name: Kim\n- How to talk to me: short, in English\n");
     let knows = |tool: &str| {
         let w = e.w.lock().unwrap();
@@ -986,12 +1027,167 @@ async fn onboarding_from_nothing_to_a_working_team() {
     };
     assert!(knows("propose_team"));
 
-    // The result works.
-    let karta = e.start();
-    e.say(OWNER, "ask scout");
-    e.expect("scout replied").await;
+    // The result works, and the first agent is still who it was.
+    assert_eq!(std::fs::read_to_string(ws.join("agents/main/SOUL.md")).unwrap(), soul);
+    e.say(OWNER, "ask quill");
+    e.expect("quill replied").await;
     assert!(knows("read_file"));
+    e.say(OWNER, "look up Berlin");
+    e.expect("Owner lives in Berlin").await;
+    if let Some(karta) = by_hand {
+        stop(karta).await;
+    }
+}
+
+/// The terminal is closed at each step, and the next run goes on there.
+#[tokio::test]
+async fn part_one_goes_on_where_it_stopped() {
+    let e = Env::bare().await;
+    e.write_config("");
+    let stubs = Stubs::new(&e);
+    const DOWN: &str = "\x1b[B";
+    let answers = [
+        ("API key (hidden)", "sk-model"),
+        ("Model for all tasks", DOWN),
+        ("Model for embedding", DOWN),
+        ("Token for Main", "1:lead"),
+        ("Install and start Karta", "n"),
+    ];
+    let marks = ["Which AI provider", "How do you want to choose models", "Agent name", "Token for Main"];
+    for (i, mark) in marks.iter().enumerate() {
+        let mut term = Term::open(&e, &stubs, &["onboard"]);
+        let screen = term.until(mark, &answers).await;
+        assert!(marks[..i.saturating_sub(1)].iter().all(|m| !screen.contains(m)), "asked again:\n{screen}");
+    }
+    // The bot is there, but it knows nobody yet.
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    while !term.screen().contains("t.me/k_bot?start=") {
+        if term.quiet().await {
+            term.answer(&answers);
+        }
+    }
+    drop(term);
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    while !term.screen().contains("t.me/k_bot?start=") {
+        term.quiet().await;
+    }
+    term.quiet().await;
+    let screen = term.screen();
+    assert!(!screen.contains("Token for") && !screen.contains("Replace"), "{screen}");
+    let code = screen.split("t.me/k_bot?start=").nth(1).unwrap().split_whitespace().next().unwrap();
+    e.say(OWNER, &format!("/start {code}"));
+    let screen = term.until("Go on now", &answers).await;
+    assert!(screen.contains("Start Karta with `karta run`"), "{screen}");
+    drop(term);
+
+    // The way to the chat is shown until there was one, and "no" stays "no".
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    let screen = term.until("", &answers).await;
+    assert!(
+        screen.contains("Start Karta with `karta run`") && screen.contains("Main writes to you"),
+        "{screen}"
+    );
+    assert_eq!(term.asked.len(), 1, "{:?}", term.asked);
+
+    for (start, hello) in [(1, 1), (2, 0)] {
+        let karta = e.start();
+        e.say(OWNER, &format!("start {start}"));
+        e.expect(&format!("echo: start {start}")).await;
+        if hello == 1 {
+            e.expect("I'm Main, and I'm running now").await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        stop(karta).await;
+        let sent = &e.w.lock().unwrap().sent;
+        assert!(
+            !sent.iter().any(|(_, t, _)| t.contains("Hi again") || t.contains("running now")),
+            "{sent:?}"
+        );
+    }
+    let screen = Term::open(&e, &stubs, &["onboard"]).until("", &answers).await;
+    assert!(!screen.contains("Start Karta with") && screen.contains("Still open"), "{screen}");
+}
+
+#[tokio::test]
+async fn a_full_install_is_asked_nothing() {
+    let e = Env::bare().await.set_up("public_host = \"box.tail1234.ts.net\"\n").await;
+    let config = e.home().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let telegram = format!("[telegram]\nowners = [{OWNER}]\ngroup = -5");
+    std::fs::write(&config, text.replace("[telegram]", &telegram)).unwrap();
+    std::fs::write(e.dir.path().join("ws/memory/USER.md"), "- Name: Kim\n").unwrap();
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    // These two depend on the machine.
+    std::fs::write(e.home().join("state/setup.json"), r#"{"not_wanted": ["browser", "seal"]}"#).unwrap();
+    let stubs = Stubs::new(&e);
+    ["active", "tailscaled", "up", "phone"].iter().for_each(|f| stubs.put(f, ""));
+    stubs.put("target", &format!("http://127.0.0.1:{}", e.gateway));
+
+    let files =
+        || ["config.toml", "vault.enc", "vault.key"].map(|f| std::fs::read(e.home().join(f)).unwrap());
+    let before = files();
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    let screen = term.until("", &[]).await;
+    assert!(screen.contains("Everything is set up") && term.asked.is_empty(), "{screen}");
+    assert!(files() == before && !e.home().join("state/first-days.json").exists());
+    assert!(!stubs.sudo().contains("karta"), "{}", stubs.sudo());
+}
+
+#[tokio::test]
+async fn keys_that_no_longer_work_are_not_a_dead_end() {
+    let e = Env::new().await;
+    let stubs = Stubs::new(&e);
+    stubs.put("active", "");
+    e.cli(&["secret", "add", "telegram/main"], "bad:lead").await;
+    let mut term = Term::open(&e, &stubs, &["onboard"]);
+    while !term.screen().contains("t.me/k_bot?start=") {
+        if term.quiet().await {
+            term.answer(&[("Token for Main", "1:lead")]);
+        }
+    }
+    assert!(term.screen().contains("Telegram rejects the saved token of main"), "{}", term.screen());
+    drop(term);
+
+    let config = e.home().join("config.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace(MODELS, "").replace("openai-compatible", "synthetic");
+    std::fs::write(&config, text).unwrap();
+    e.w.lock().unwrap().refuses_the_key = true;
+    let screen = Term::open(&e, &stubs, &["onboard"]).until("", &[]).await;
+    assert!(screen.contains("If your key doesn't work anymore: `karta onboard provider`"), "{screen}");
+}
+
+/// The wizard can't stop it, and both would read the bots' messages.
+#[tokio::test]
+async fn the_wizard_asks_to_stop_a_karta_in_a_terminal() {
+    let e = Env::new().await;
+    std::fs::create_dir_all(e.home().join("state")).unwrap();
+    std::fs::write(e.home().join("state/owners.json"), format!("{{\"owners\": [{OWNER}]}}")).unwrap();
+    let stubs = Stubs::new(&e);
+    let karta = e.start();
+    e.say(OWNER, "hello");
+    e.expect("echo: hello").await;
+    let mut term = Term::open(&e, &stubs, &["onboard", "telegram"]);
+    let screen = term.until("when it has stopped", &[]).await;
+    assert!(screen.contains("If that is Karta in a terminal"), "{screen}");
     stop(karta).await;
+    let screen = term.until("", &[]).await;
+    assert!(screen.contains("scout can reach you") && screen.contains("Start Karta again"), "{screen}");
+    assert!(screen.contains("Done. Run `karta doctor`"), "{screen}");
+}
+
+/// A new team can still be designed at once.
+#[tokio::test]
+async fn a_team_from_a_description() {
+    let e = Env::new().await;
+    let ws = e.dir.path().join("ws");
+    std::fs::remove_dir_all(ws.join("agents")).unwrap();
+    std::fs::write(ws.join("memory/USER.md"), "- Name: Kim\n").unwrap();
+    let answers = [("One agent, or a team?", "\x1b[B"), ("What will this team do", "run my shop")];
+    let (screen, _) = wizard(&e, &["onboard", "team"], &answers).await;
+    assert!(screen.contains("wrote 2 agent(s)"), "{screen}");
+    let w = e.w.lock().unwrap();
+    assert!(w.llm.iter().any(|r| r["messages"].to_string().contains("Name: Kim")));
 }
 
 #[tokio::test]
@@ -1414,6 +1610,18 @@ async fn onboarding_without_questions() {
     }
     assert!(!e.home().join("state/tailscale-auth-key").exists());
 
+    // Not a failure: an answer file may be for a Karta that can't run yet.
+    std::fs::write(bin.join("dies"), "").unwrap();
+    std::fs::write(&file, "system_changes = true\n").unwrap();
+    let mut c = e.karta();
+    c.args(["onboard", "--non-interactive"]).arg(&file).arg("service").env("PATH", &path).env("STUBS", &bin);
+    let o = c.stdin(Stdio::null()).output().await.unwrap();
+    let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() && out.contains("Left for you"), "{out}");
+    assert_eq!(out.contains("didn't stay up"), cfg!(target_os = "linux"), "{out}");
+    std::fs::remove_file(bin.join("dies")).unwrap();
+    assert!(!e.home().join("state/first-days.json").exists() && !e.home().join("state/setup.json").exists());
+
     // Another server never gets a key that was saved for this one.
     let cfg = std::fs::read_to_string(e.home().join("config.toml")).unwrap();
     assert!(cfg.contains("secret://openai-compatible"), "{cfg}");
@@ -1500,54 +1708,135 @@ async fn a_sealed_service_answers() {
     e.expect("echo: and now?").await;
 }
 
+/// Programs that play the machine, in front of the real ones.
+struct Stubs(std::path::PathBuf);
+
+impl Stubs {
+    fn new(e: &Env) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = e.dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, text) in
+            [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL), ("tailscale", FAKE_TAILSCALE)]
+        {
+            std::fs::write(bin.join(name), text).unwrap();
+            std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(bin.join("sudo.log"), "").unwrap();
+        Self(bin)
+    }
+
+    fn put(&self, file: &str, text: &str) {
+        std::fs::write(self.0.join(file), text).unwrap();
+    }
+
+    fn sudo(&self) -> String {
+        std::fs::read_to_string(self.0.join("sudo.log")).unwrap()
+    }
+
+    fn path(&self) -> String {
+        format!("{}:{}", self.0.display(), std::env::var("PATH").unwrap())
+    }
+}
+
+impl Drop for Stubs {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("pid")) {
+            let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        }
+    }
+}
+
+/// `karta <args>` in a terminal, with someone who reads and types.
+struct Term {
+    process: rexpect::process::PtyProcess,
+    keyboard: std::fs::File,
+    output: Arc<Mutex<Vec<u8>>>,
+    all: String,
+    answered: usize,
+    /// What was asked so far.
+    asked: Vec<String>,
+    since: Instant,
+}
+
+impl Term {
+    fn open(e: &Env, stubs: &Stubs, args: &[&str]) -> Self {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+        cmd.args(args).env("KARTA_HOME", e.home()).env("STUBS", &stubs.0).env("TERM", "xterm");
+        cmd.env("PATH", stubs.path()).env_remove("RUST_LOG");
+        let process = rexpect::process::PtyProcess::new(cmd).unwrap();
+        let (keyboard, mut display) =
+            (process.get_file_handle().unwrap(), process.get_file_handle().unwrap());
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let sink = output.clone();
+        std::thread::spawn(move || {
+            let mut b = [0; 4096];
+            while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
+                sink.lock().unwrap().extend_from_slice(&b[..n]);
+            }
+        });
+        let (all, asked) = Default::default();
+        Self { process, keyboard, output, all, answered: 0, asked, since: Instant::now() }
+    }
+
+    fn runs(&self) -> bool {
+        matches!(self.process.status(), Some(rexpect::process::wait::WaitStatus::StillAlive))
+    }
+
+    fn screen(&self) -> String {
+        plain(&String::from_utf8_lossy(&self.output.lock().unwrap()))
+    }
+
+    /// Wait a moment. False while it is still printing.
+    async fn quiet(&mut self) -> bool {
+        assert!(self.since.elapsed() < Duration::from_secs(150), "stuck. Screen:\n{}", self.screen());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let now = String::from_utf8_lossy(&self.output.lock().unwrap()).into_owned();
+        let quiet = now == self.all;
+        self.all = now;
+        quiet
+    }
+
+    /// What it waits for an answer to.
+    fn question(&self) -> Option<String> {
+        open_question(&plain(&self.all[self.answered..]))
+    }
+
+    /// `answers`: question → keys. Everything else gets Enter, the default.
+    fn answer(&mut self, answers: &[(&str, &str)]) {
+        let Some(q) = self.question() else { return };
+        let keys = answers.iter().find(|(k, _)| q.contains(k)).map(|(_, a)| *a).unwrap_or_default();
+        self.answered = self.all.len();
+        self.asked.push(q);
+        std::io::Write::write_all(&mut self.keyboard, keys.as_bytes()).unwrap();
+        // A confirm question takes its answer from the single key.
+        if keys != "n" && keys != "y" {
+            std::io::Write::write_all(&mut self.keyboard, b"\r").unwrap();
+        }
+    }
+
+    /// Answer until it ends, or asks something with `last` in it.
+    async fn until(&mut self, last: &str, answers: &[(&str, &str)]) -> String {
+        while self.runs() {
+            if self.quiet().await {
+                if !last.is_empty() && self.question().is_some_and(|q| q.contains(last)) {
+                    return self.screen();
+                }
+                self.answer(answers);
+            }
+        }
+        assert!(last.is_empty(), "never asked {last:?}:\n{}", self.screen());
+        self.screen()
+    }
+}
+
 /// Run `karta <args>` in a terminal next to a service that runs, with sudo and
 /// systemctl played by scripts. `answers`: question → keys; everything else
 /// gets Enter. Returns the screen, and what was done with sudo.
 async fn wizard(e: &Env, args: &[&str], answers: &[(&str, &str)]) -> (String, String) {
-    use std::os::unix::fs::PermissionsExt;
-    let bin = e.dir.path().join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
-    for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL)] {
-        std::fs::write(bin.join(name), text).unwrap();
-        std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::write(bin.join("active"), "").unwrap();
-    std::fs::write(bin.join("sudo.log"), "").unwrap();
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
-    cmd.args(args).env("KARTA_HOME", e.home()).env("STUBS", &bin).env("TERM", "xterm");
-    cmd.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
-    let term = rexpect::process::PtyProcess::new(cmd).unwrap();
-    let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
-    let output = Arc::new(Mutex::new(Vec::new()));
-    let sink = output.clone();
-    std::thread::spawn(move || {
-        let mut b = [0; 4096];
-        while let Ok(n @ 1..) = std::io::Read::read(&mut display, &mut b) {
-            sink.lock().unwrap().extend_from_slice(&b[..n]);
-        }
-    });
-    let mut press = |keys: &str| std::io::Write::write_all(&mut keyboard, keys.as_bytes()).unwrap();
-    let (mut all, mut answered) = (String::new(), 0);
-    let start = Instant::now();
-    while matches!(term.status(), Some(rexpect::process::wait::WaitStatus::StillAlive)) {
-        assert!(start.elapsed() < Duration::from_secs(40), "stuck. Screen:\n{}", plain(&all));
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let now = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
-        if now != all {
-            all = now;
-            continue;
-        }
-        if let Some(q) = open_question(&plain(&all[answered..])) {
-            let keys = answers.iter().find(|(k, _)| q.contains(k)).map(|(_, a)| *a).unwrap_or_default();
-            answered = all.len();
-            press(keys);
-            if keys != "n" && keys != "y" {
-                press("\r");
-            }
-        }
-    }
-    let screen = plain(&String::from_utf8_lossy(&output.lock().unwrap()));
-    (screen, std::fs::read_to_string(bin.join("sudo.log")).unwrap())
+    let stubs = Stubs::new(e);
+    stubs.put("active", "");
+    (Term::open(e, &stubs, args).until("", answers).await, stubs.sudo())
 }
 
 #[tokio::test]
@@ -1797,7 +2086,7 @@ async fn a_list_for_each_task_and_a_typed_search_model() {
     answer("Model for embedding", &format!("{DOWN}{DOWN}{DOWN}\r"));
     answer("Model id", "my-embedder\r");
     answer("If my-embedder doesn't answer", &format!("{DOWN}\r"));
-    answer("If built-in doesn't answer", "\r");
+    // Nobody has to step in for that one.
     p.exp_string("my-embedder doesn't answer (").unwrap();
     p.exp_string("Done.").unwrap();
     let cfg = std::fs::read_to_string(&file).unwrap();

@@ -1,4 +1,4 @@
-//! Step 11: end-to-end test: a model call, a real `request_secret` round trip
+//! Step 11: end-to-end test: a model call, a button, a real `request_secret` round trip
 //! through the tailnet page, and a preview sent to Telegram.
 
 use std::time::Duration;
@@ -31,11 +31,6 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         .await?;
     ui::ok(&format!("{model} answered: {}", r.message.content.trim()));
 
-    // The rest needs a phone that can open Karta's pages.
-    if ob.cfg.gateway.owner_base().is_none() {
-        anyhow::bail!("set up Tailscale first (`karta onboard tailscale`)");
-    }
-
     // Telegram lead + owner.
     let agents = load_agents(&ob.cfg.agents_dir())?;
     let lead =
@@ -54,11 +49,20 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         .first()
         .copied()
         .ok_or_else(|| anyhow::anyhow!("not paired yet; run `karta onboard telegram`"))?;
-    let notifier =
-        TelegramNotifier { bot: Some(make_bot(token.expose_secret(), &ob.cfg.telegram)), fallback: None };
+    let bot = make_bot(token.expose_secret(), &ob.cfg.telegram);
+    let notifier = TelegramNotifier { bot: Some(bot.clone()), fallback: None };
     let origin = Origin::new("telegram", lead.file.name.clone(), owner.to_string());
 
-    with_service_paused(ob, async |ob| round_trips(ob, &notifier, &origin).await).await
+    with_service_paused(ob, async |ob| {
+        // 2. A button.
+        super::telegram::try_button(&bot, owner).await?;
+        // The rest needs a phone that can open Karta's pages.
+        if ob.cfg.gateway.owner_base().is_none() {
+            anyhow::bail!("set up Tailscale first (`karta onboard tailscale`)");
+        }
+        round_trips(ob, &notifier, &origin).await
+    })
+    .await
 }
 
 async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Origin) -> anyhow::Result<()> {
@@ -66,7 +70,7 @@ async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Ori
     let local = local_gateway(ob).await?;
     let gw = &local.gw;
 
-    // 2. Secret round trip.
+    // 3. Secret round trip.
     let (url, rx) = gw
         .open_secret_request(
             TEST_SECRET,
@@ -96,7 +100,7 @@ async fn round_trips(ob: &mut Onboard, notifier: &TelegramNotifier, origin: &Ori
         _ => ui::warn("no submission within 10 minutes; check `karta doctor` and the Tailscale step"),
     }
 
-    // 3. Preview.
+    // 4. Preview.
     let dir = crate::put_page(
         &ob.cfg.workspace_dir(),
         "karta-hello",

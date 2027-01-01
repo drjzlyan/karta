@@ -10,7 +10,7 @@ use anyhow::{Context, bail};
 use karta_core::config::KartaPaths;
 use karta_vault::{KeySource, load_key};
 
-use super::which;
+use super::{restart_and_watch, which};
 use crate::{Onboard, ui};
 
 /// Where things are on this machine.
@@ -194,29 +194,6 @@ async fn start_with(ob: &Onboard, at: &Places, unit: &str) -> anyhow::Result<()>
         Ok(_) => bail!("systemd did not give it the sealed key, which happens in some containers"),
         Err(_) => bail!("it doesn't say which key it uses; is it an older version?"),
     }
-}
-
-async fn restart_and_watch(ob: &Onboard) -> anyhow::Result<()> {
-    crate::hand_back(&ob.paths);
-    ob.sys("sudo", &["systemctl", "restart", "karta"], Duration::from_secs(60)).await?;
-    if ob.dry_run {
-        return Ok(());
-    }
-    let mut first = None;
-    // The second time after more than RestartSec: a service that keeps
-    // failing looks fine for a moment after each start.
-    for wait in ob.waits {
-        tokio::time::sleep(wait).await;
-        let show = ob.probe("systemctl", &["show", "karta", "--property=ActiveState,MainPID"]).await;
-        let text = show.map(|o| o.stdout).unwrap_or_default();
-        let pid = text.lines().find_map(|l| l.strip_prefix("MainPID=")).filter(|p| *p != "0");
-        let up = text.lines().any(|l| l == "ActiveState=active");
-        let Some(pid) = pid.filter(|_| up).map(String::from) else { bail!("it stopped") };
-        if *first.get_or_insert(pid.clone()) != pid {
-            bail!("it started again by itself");
-        }
-    }
-    Ok(())
 }
 
 /// `unit`, reading the vault key from `credential`.

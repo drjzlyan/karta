@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use super::which;
+use crate::status::{NotWanted, SANDBOX};
 use crate::{Onboard, ui};
 
 pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
@@ -32,7 +33,14 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
         }
         Err(_) => {
             ui::warn(&format!("{} is in use by another program.", ob.cfg.gateway.listen));
-            let port = ui::input("Local port for the gateway", "18081")?;
+            // Then it may well be Karta in a terminal, and a new port would only
+            // break the way from the phone to it.
+            let same = ob.cfg.gateway.listen.rsplit(':').next().unwrap_or("18080").to_string();
+            let works = crate::status::lead_works(ob).await;
+            if works {
+                ui::info("If that is Karta in a terminal, keep the port.");
+            }
+            let port = ui::input("Local port for the gateway", if works { &same } else { "18081" })?;
             ob.cfg.gateway.listen = format!("127.0.0.1:{}", port.trim());
             ob.save()?;
         }
@@ -40,7 +48,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn sandbox_works(ob: &Onboard) -> bool {
+pub(crate) fn sandbox_works(ob: &Onboard) -> bool {
     let network = karta_tools::sandbox::Network::from_config(&ob.cfg.network);
     network.is_ok_and(|n| karta_tools::detect_sandbox(&ob.paths.state_dir(), &[], n).isolated())
 }
@@ -84,6 +92,9 @@ async fn sandbox(ob: &mut Onboard) -> anyhow::Result<()> {
         ui::ok("bubblewrap sandbox works now");
     } else {
         ui::warn("still no working sandbox. Karta runs, but asks before every shell command.");
+    }
+    if !ui::unattended() {
+        NotWanted::load(&ob.paths).set(&ob.paths, SANDBOX, !sandbox_works(ob))?;
     }
     Ok(())
 }
