@@ -2374,6 +2374,9 @@ async fn an_agent_without_a_bot_works_through_the_lead() {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
     cmd.env("KARTA_TAILSCALE", TAILSCALE);
     cmd.args(["onboard", "telegram"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");
+    // A Karta service running on this machine is none of the test's business.
+    let stubs = Stubs::new(&e);
+    cmd.env("PATH", stubs.path()).env("STUBS", &stubs.0);
     let term = rexpect::process::PtyProcess::new(cmd).unwrap();
     let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());
     let output = Arc::new(Mutex::new(Vec::new()));
