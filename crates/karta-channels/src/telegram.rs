@@ -395,13 +395,19 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
         // may stay as the only one.
         if ctx.owners.try_pair(uid, code).await.unwrap_or(false) {
             info!(user = uid, "paired new owner");
-            bot.send_message(msg.chat.id, format!("Paired ✅ I'm {}. Send me a task.", ctx.agent.spec.name))
-                .await?;
+            bot.send_message(
+                msg.chat.id,
+                format!("Paired ✅ I'm {}. Send me a task.", titled(&ctx.agent.spec.name)),
+            )
+            .await?;
             return Ok(());
         }
         if ctx.owners.is_owner(uid).await {
-            bot.send_message(msg.chat.id, format!("Hi again, I'm {}. Send me a task.", ctx.agent.spec.name))
-                .await?;
+            bot.send_message(
+                msg.chat.id,
+                format!("Hi again, I'm {}. Send me a task.", titled(&ctx.agent.spec.name)),
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -589,6 +595,12 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// An agent's name as a name: `ada` is Ada.
+fn titled(name: &str) -> String {
+    let mut c = name.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// Send a reply of any length.
 pub async fn send_text(bot: &Bot, chat: ChatId, text: &str) {
     for part in split_message(text, TG_LIMIT) {
@@ -722,6 +734,12 @@ pub fn split_message(s: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_greeted_with_a_capital() {
+        assert_eq!(titled("ada"), "Ada");
+        assert_eq!(titled(""), "");
+    }
 
     #[test]
     fn a_private_question_goes_to_one_owner() {
