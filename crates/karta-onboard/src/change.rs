@@ -120,6 +120,10 @@ pub async fn propose(
         m.soul = m.soul.trim().into();
         if let Some(o) = before {
             m.skills = o.skills.clone();
+            // The designer can't write `*`, and a list would miss later tools.
+            if o.tools.iter().any(|t| t == "*") {
+                m.tools = o.tools.clone();
+            }
         }
     }
     Ok(new)
@@ -275,14 +279,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut lead = team::plain_member("vega", "leads", true);
         lead.skills = vec!["tea".into()];
+        lead.tools = vec!["*".into()];
         let old = TeamSpec { team_name: "team".into(), members: vec![lead.clone()] };
         let mut answer = old.clone();
         answer.members[0].soul = SAME.into();
         answer.members[0].skills = vec![];
+        answer.members[0].tools = vec!["shell".into()];
         answer.members.push(MemberSpec { soul: SAME.into(), ..team::plain_member("quill", "writes", false) });
         let p = Asked(serde_json::to_string(&answer).unwrap(), Mutex::new(None));
         let new = propose(&p, "m", &old, "- Name: Kim\n", "add a writer", dir.path()).await.unwrap();
         assert_eq!((&new.members[0].soul, &new.members[0].skills), (&lead.soul, &lead.skills));
+        assert_eq!(new.members[0].tools, ["*"], "every tool stays every tool");
         assert_eq!(new.members[1].soul, team::plain_soul("quill", "writes"));
 
         let asked = p.1.lock().unwrap().take().unwrap().messages[1].content.clone();
