@@ -286,6 +286,7 @@ impl Env {
 
     fn karta(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_karta"));
+        c.env("KARTA_TAILSCALE", TAILSCALE);
         c.env("KARTA_HOME", self.home()).env("RUST_LOG", "info").kill_on_drop(true);
         c
     }
@@ -764,13 +765,17 @@ async fn missed_scheduled_tasks_reach_the_owner() {
     assert_eq!(std::fs::read_to_string(e.home().join("state/schedule.json")).unwrap().trim(), "[]");
 }
 
+/// The name Karta is told to call Tailscale by: no machine has it, so only a
+/// test's own stand-in answers.
+const TAILSCALE: &str = "karta-test-tailscale";
+
 const FAKE_SUDO: &str = r#"#!/bin/sh
 case "$1" in -n|-v) exit 0;; esac
 echo "$@" >> "$STUBS/sudo.log"
 case "$1" in
-  tailscale|systemctl) exec "$@";;
+  karta-test-tailscale|systemctl) exec "$@";;
   # Tailscale's install script
-  sh) mv "$STUBS/tailscale.new" "$STUBS/tailscale";;
+  sh) mv "$STUBS/tailscale.new" "$STUBS/karta-test-tailscale";;
 esac
 "#;
 /// Plays a service that is up while the file `active` is there. With the file
@@ -854,7 +859,7 @@ async fn onboarding_from_nothing_to_a_working_team() {
     stubs.put("karta", env!("CARGO_BIN_EXE_karta"));
     // Tailscale isn't even installed.
     use std::os::unix::fs::PermissionsExt;
-    std::fs::rename(stubs.0.join("tailscale"), stubs.0.join("tailscale.new")).unwrap();
+    std::fs::rename(stubs.0.join(TAILSCALE), stubs.0.join("tailscale.new")).unwrap();
     stubs.put("curl", "#!/bin/sh\n");
     std::fs::set_permissions(stubs.0.join("curl"), std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1622,7 +1627,7 @@ async fn onboarding_without_questions() {
     for (name, text) in [
         ("sudo", FAKE_SUDO),
         ("systemctl", FAKE_SYSTEMCTL),
-        ("tailscale", FAKE_TAILSCALE),
+        (TAILSCALE, FAKE_TAILSCALE),
         ("curl", "#!/bin/sh\n"),
     ] {
         std::fs::write(bin.join(name), text).unwrap();
@@ -1819,8 +1824,7 @@ impl Stubs {
         use std::os::unix::fs::PermissionsExt;
         let bin = e.dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for (name, text) in
-            [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL), ("tailscale", FAKE_TAILSCALE)]
+        for (name, text) in [("sudo", FAKE_SUDO), ("systemctl", FAKE_SYSTEMCTL), (TAILSCALE, FAKE_TAILSCALE)]
         {
             std::fs::write(bin.join(name), text).unwrap();
             std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1865,6 +1869,7 @@ struct Term {
 impl Term {
     fn open(e: &Env, stubs: &Stubs, args: &[&str]) -> Self {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+        cmd.env("KARTA_TAILSCALE", TAILSCALE);
         cmd.args(args).env("KARTA_HOME", e.home()).env("STUBS", &stubs.0).env("TERM", "xterm");
         cmd.env("PATH", stubs.path()).env_remove("RUST_LOG");
         let process = rexpect::process::PtyProcess::new(cmd).unwrap();
@@ -2045,6 +2050,7 @@ async fn interrupted_onboarding_starts_the_service_again() {
     {
         std::fs::write(&active, "").unwrap();
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+        cmd.env("KARTA_TAILSCALE", TAILSCALE);
         cmd.args(["onboard", "telegram"]).env("KARTA_HOME", e.home()).env("PATH", &path);
         cmd.env("STUBS", &bin).env("TERM", "xterm");
         let term = rexpect::process::PtyProcess::new(cmd).unwrap();
@@ -2166,6 +2172,7 @@ async fn a_list_for_each_task_and_a_typed_search_model() {
     std::fs::write(&file, &start).unwrap();
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.env("KARTA_TAILSCALE", TAILSCALE);
     cmd.args(["onboard", "provider"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");
     let mut p = rexpect::session::spawn_command(cmd, Some(20_000)).unwrap();
     let mut answer = |question: &str, keys: &str| {
@@ -2362,6 +2369,7 @@ async fn an_agent_without_a_bot_works_through_the_lead() {
 
     // Setup lets the owner skip it.
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
+    cmd.env("KARTA_TAILSCALE", TAILSCALE);
     cmd.args(["onboard", "telegram"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");
     let term = rexpect::process::PtyProcess::new(cmd).unwrap();
     let (mut keyboard, mut display) = (term.get_file_handle().unwrap(), term.get_file_handle().unwrap());

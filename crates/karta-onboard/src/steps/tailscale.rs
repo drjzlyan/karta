@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::time::Duration;
 
-use karta_tailscale::{ADMIN_DNS_URL, Status};
+use karta_tailscale::{ADMIN_DNS_URL, Status, program};
 use secrecy::{ExposeSecret, SecretString};
 
 use super::which;
@@ -45,12 +45,12 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
                 if ob.dry_run {
                     println!("  would run: sudo tailscale up --qr");
                 } else if !std::process::Command::new("sudo")
-                    .args(["tailscale", "up", "--qr"])
+                    .args([&program(), "up", "--qr"])
                     .status()?
                     .success()
                 {
                     // Older versions can't draw the code.
-                    std::process::Command::new("sudo").args(["tailscale", "up"]).status()?;
+                    std::process::Command::new("sudo").args([&program(), "up"]).status()?;
                 }
             }
             st = ts.status().await?;
@@ -158,7 +158,7 @@ pub async fn run(ob: &mut Onboard) -> anyhow::Result<()> {
     ob.save()?;
     ui::ok(&format!("Karta's private URL: {}", ob.cfg.gateway.public_base()));
     super::firewall::run(ob).await?;
-    if which("tailscale").is_none() {
+    if which(&program()).is_none() {
         ui::warn("tailscale binary not on PATH for this user; previews need it at runtime");
     }
     Ok(())
@@ -177,7 +177,7 @@ async fn connect(ob: &Onboard, key: &SecretString) -> anyhow::Result<()> {
     let mut f = std::fs::File::options().write(true).create_new(true).mode(0o600).open(&file)?;
     f.write_all(key.expose_secret().as_bytes())?;
     let arg = format!("--auth-key=file:{}", file.display());
-    let r = ob.sys("sudo", &["tailscale", "up", &arg], Duration::from_secs(120)).await;
+    let r = ob.sys("sudo", &[&program(), "up", &arg], Duration::from_secs(120)).await;
     let _ = std::fs::remove_file(&file);
     r.map(drop)
 }

@@ -141,6 +141,12 @@ struct RawTailnet {
     magic_dns_enabled: Option<bool>,
 }
 
+/// The Tailscale program: `tailscale`, unless `KARTA_TAILSCALE` names another.
+/// The tests do, so they never change the Tailscale of the machine they run on.
+pub fn program() -> String {
+    std::env::var("KARTA_TAILSCALE").unwrap_or_else(|_| "tailscale".into())
+}
+
 /// The parts of `tailscale status --json` Karta cares about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -277,7 +283,7 @@ impl Tailscale<SystemRunner> {
 
 impl<R: Runner> Tailscale<R> {
     pub fn with_runner(runner: R) -> Self {
-        Self { runner, bin: "tailscale".into(), timeout: Duration::from_secs(20), sudo: false }
+        Self { runner, bin: program(), timeout: Duration::from_secs(20), sudo: false }
     }
 
     async fn ts(&self, args: &[&str]) -> anyhow::Result<Output> {
