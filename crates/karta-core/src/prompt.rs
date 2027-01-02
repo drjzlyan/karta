@@ -78,7 +78,13 @@ impl Prompt<'_> {
                     "telegram" => "over Telegram",
                     _ => "in a terminal",
                 };
-                format!("You are talking with your owner {place}. {SHORT}")
+                // Telegram gets the text as it is written.
+                let plain = if self.origin.channel == "telegram" {
+                    " Write plain text: Markdown marks show up as typed."
+                } else {
+                    ""
+                };
+                format!("You are talking with your owner {place}. {SHORT}{plain}")
             }
             Situation::Handoff => "A teammate gave you this task and gets your answer. Give the full result: facts, sources, \
                  file paths, what you checked and what you're unsure of. Nobody can answer questions, so say what you assumed."
