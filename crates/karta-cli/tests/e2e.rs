@@ -497,7 +497,7 @@ async fn a_day_in_the_life() {
     for (answer, want) in [("0", "denied"), ("1", "request failed"), ("2", "request failed")] {
         assert!(!list.exists());
         e.say(OWNER, "get the prices");
-        let (_, text, kb) = e.expect("main wants to connect to shop.invalid").await;
+        let (_, text, kb) = e.expect("Main wants to connect to shop.invalid").await;
         assert!(text.contains("?d=notes"), "{text}");
         assert_eq!(kb[0].as_array().unwrap().len(), 3);
         let data = kb[0][0]["callback_data"].as_str().unwrap();
@@ -2414,7 +2414,7 @@ async fn an_agent_without_a_bot_works_through_the_lead() {
 
     let karta = e.start();
     e.say(OWNER, "have scout clean");
-    let (bot, text, kb) = e.expect("scout wants to run shell").await;
+    let (bot, text, kb) = e.expect("Scout wants to run shell").await;
     assert_eq!(&bot[..1], "1", "asked through the lead's bot: {text}");
     e.press(kb[0][0]["callback_data"].as_str().unwrap());
     e.expect("removed").await;
