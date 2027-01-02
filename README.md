@@ -2,19 +2,26 @@
 
 An always-on personal agent, or a team of them, that you talk to on Telegram. It runs on your own Ubuntu machine (macOS isn't supported yet), uses models from [Synthetic](https://synthetic.new), OpenAI or Claude, shows you its work over your tailnet, and gets better over time by remembering and writing its own skills.
 
+## See it
+
+<a href="docs/media/karta-demo.mp4"><img src="docs/media/karta-demo.gif" width="320" alt="A phone chat with Karta: the owner sets a price rule, gets a post written by a second agent, sends an invoice for a reminder, previews a menu page and approves a deletion."></a>
+
+A bakery owner and two agents on Telegram: a standing rule, work handed to a second agent, a reminder from a photographed invoice, a page previewed on the phone, and an approval before anything is deleted. Recorded with Karta on Ubuntu 24.04. The names are made up, waiting time is cut out and the server's address is hidden. [Video](docs/media/karta-demo.mp4).
+
 ## Install
 
-On the Ubuntu machine, as your normal user (not root). Either of these:
+On the Ubuntu machine, as your normal user (not root). Any of these:
 
 ```sh
 # Script: downloads this release and checks its checksum
 curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.14 sh
 
+# Homebrew
+brew install drjzlyan/tap/karta
+
 # From source (Rust 1.89 or newer, build-essential)
 cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 ```
-
-Karta has only test releases so far. Homebrew comes with the first full release.
 
 ## Upgrade, reinstall, uninstall
 
