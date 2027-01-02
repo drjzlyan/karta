@@ -131,7 +131,7 @@ struct RawSelf {
     #[serde(default, rename = "DNSName")]
     dns_name: String,
     #[serde(default, rename = "TailscaleIPs")]
-    tailscale_ips: Vec<String>,
+    tailscale_ips: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,11 +160,11 @@ pub struct Status {
 impl Status {
     pub fn parse(json: &str) -> anyhow::Result<Self> {
         let raw: RawStatus = serde_json::from_str(json).context("parsing `tailscale status --json`")?;
-        let me = raw.self_node.unwrap_or(RawSelf { dns_name: String::new(), tailscale_ips: vec![] });
+        let me = raw.self_node.unwrap_or(RawSelf { dns_name: String::new(), tailscale_ips: None });
         Ok(Self {
             backend_state: raw.backend_state,
             dns_name: me.dns_name.trim_end_matches('.').to_string(),
-            ips: me.tailscale_ips,
+            ips: me.tailscale_ips.unwrap_or_default(),
             cert_domains: raw.cert_domains.unwrap_or_default(),
             magic_dns: raw.current_tailnet.and_then(|t| t.magic_dns_enabled),
             auth_url: Some(raw.auth_url).filter(|u| !u.is_empty()),
@@ -358,6 +358,19 @@ mod tests {
         assert!(!s.running());
         assert!(!s.https_enabled());
         assert_eq!(s.auth_url.as_deref(), Some("https://login.tailscale.com/a/abc123"));
+    }
+
+    /// A new install, before `tailscale up`.
+    #[test]
+    fn parses_a_logged_out_status_with_nulls() {
+        let s = Status::parse(
+            r#"{"BackendState":"NeedsLogin","AuthURL":"","TailscaleIPs":null,
+                "Self":{"DNSName":"","TailscaleIPs":null},
+                "CurrentTailnet":null,"CertDomains":null,"Peer":null}"#,
+        )
+        .unwrap();
+        assert_eq!(s.backend_state, "NeedsLogin");
+        assert!(s.ips.is_empty() && s.auth_url.is_none());
     }
 
     #[test]
