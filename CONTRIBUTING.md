@@ -1,6 +1,44 @@
 # Contributing
 
-Changes reach `main` through a pull request that passes the checks and is approved by @drjzlyan. Each one is squashed into a single commit, so `main` reads as one line per change. The repository owner can bypass these rules; nobody else can.
+Bug reports, ideas and pull requests are welcome. By taking part you agree to follow the [code of conduct](CODE_OF_CONDUCT.md). What you contribute is released under the [MIT licence](LICENSE).
+
+- Found a bug or have an idea? [Open an issue](https://github.com/drjzlyan/karta/issues/new/choose).
+- Found a security problem? Report it privately, as [SECURITY.md](SECURITY.md) says.
+- Planning something big, or something that changes what agents may do without asking? Open an issue first, so you don't build what can't be merged.
+
+## Send a change
+
+1. Fork the repository and clone your fork.
+2. Make a branch named like `fix/telegram-timeout` (see [Branches](#branches)). A check fails on other names, such as `main` or the `patch-1` that GitHub's web editor suggests.
+3. Make the change, with a test, and run the [checks](#before-you-push).
+4. Open a pull request against `main`, titled like `fix: retry when Telegram times out`.
+
+If it's your first pull request here, the checks start once the maintainer has approved the run.
+
+Changes reach `main` through a pull request that passes the checks and is approved by @drjzlyan. Each one is squashed into a single commit, so `main` reads as one line per change. Only the repository owner can merge without that approval.
+
+## Find your way around
+
+| Crate (in `crates/`) | What is in it |
+|---|---|
+| `karta-cli` | The `karta` program, and the tests of how well agents work |
+| `karta-core` | The agent loop, the approval guard, settings |
+| `karta-channels` | Telegram |
+| `karta-providers` | Model providers |
+| `karta-tools` | Files and the sandboxed shell |
+| `karta-browser` | The browser |
+| `karta-net` | Approved sites and the network proxy |
+| `karta-memory` | Long-term memory |
+| `karta-mcp` | MCP servers |
+| `karta-skills` | Skills |
+| `karta-scheduler` | Reminders and recurring tasks |
+| `karta-gateway` | Pages served on your tailnet: previews, key entry |
+| `karta-console` | The web console |
+| `karta-vault` | The encrypted key store |
+| `karta-tailscale` | Calls to the Tailscale program |
+| `karta-onboard` | `karta onboard` and `karta doctor` |
+
+The design is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Branches
 
@@ -26,7 +64,7 @@ Changes reach `main` through a pull request that passes the checks and is approv
 
 ## Before you push
 
-Karta builds on Linux only. On a Mac, `packaging/linux.sh` runs the checks in a Docker container, and `packaging/linux.sh <command>` runs anything else there.
+Karta builds on Linux only, with stable Rust (1.89 or newer). Tests that need [bubblewrap](https://github.com/containers/bubblewrap) or Chrome are skipped without them; CI runs them all. They need no keys or accounts. On a Mac, `packaging/linux.sh` runs the checks in a Docker container, and `packaging/linux.sh <command>` runs anything else there.
 
 ```sh
 cargo fmt --all
