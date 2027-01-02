@@ -18,7 +18,7 @@ use karta_core::{Agent, Incoming};
 use teloxide::net::Download;
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions,
+    ChatAction, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, LinkPreviewOptions, MessageEntity,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{error, info, warn};
@@ -177,8 +177,11 @@ async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<bool
             }
             caption.truncate(cut);
         }
-        let mut req =
-            bot.send_photo(chat, InputFile::memory(photo.clone()).file_name("preview.png")).caption(caption);
+        let names = file_names(&caption);
+        let mut req = bot
+            .send_photo(chat, InputFile::memory(photo.clone()).file_name("preview.png"))
+            .caption(caption)
+            .caption_entities(names);
         if let Some(kb) = kb.clone() {
             req = req.reply_markup(kb);
         }
@@ -187,7 +190,9 @@ async fn send_notice(bot: &Bot, chat: ChatId, n: &Notice) -> anyhow::Result<bool
         }
         // Photo failed (size, format): fall through to a plain message.
     }
-    let mut req = bot.send_message(chat, shorten(&text, TG_LIMIT)).link_preview_options(no_preview());
+    let text = shorten(&text, TG_LIMIT);
+    let names = file_names(&text);
+    let mut req = bot.send_message(chat, text).entities(names).link_preview_options(no_preview());
     if let Some(kb) = kb {
         req = req.reply_markup(kb);
     }
@@ -608,10 +613,38 @@ fn titled(name: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
+/// File endings that are also web domain endings.
+const LINKED_ENDINGS: &[&str] = &["md", "mov", "pl", "ps", "py", "rs", "sh", "so", "zip"];
+
+/// File names such as `notes.md`, marked as code: Telegram would otherwise link
+/// them to a stranger's website. Web addresses with `://` stay links.
+fn file_names(text: &str) -> Vec<MessageEntity> {
+    // Telegram counts in UTF-16 units.
+    let units = |s: &str| s.encode_utf16().count();
+    let mut found = Vec::new();
+    let mut at = 0;
+    for piece in text.split_inclusive(char::is_whitespace) {
+        let word = piece.trim_end();
+        let from_name = word.trim_start_matches(|c| "([{<\"'“‘".contains(c));
+        let name = from_name.trim_end_matches(|c| ".,:;!?)]}>\"'”’".contains(c));
+        let linked = name.rsplit_once('.').is_some_and(|(stem, end)| {
+            !stem.is_empty() && LINKED_ENDINGS.iter().any(|e| end.eq_ignore_ascii_case(e))
+        });
+        if linked && !name.contains("://") {
+            let before = &word[..word.len() - from_name.len()];
+            found.push(MessageEntity::code(at + units(before), units(name)));
+        }
+        at += units(piece);
+    }
+    found
+}
+
 /// Send a reply of any length.
 pub async fn send_text(bot: &Bot, chat: ChatId, text: &str) {
     for part in split_message(text, TG_LIMIT) {
-        if let Err(e) = bot.send_message(chat, part).link_preview_options(no_preview()).await {
+        let names = file_names(&part);
+        let req = bot.send_message(chat, part).entities(names).link_preview_options(no_preview());
+        if let Err(e) = req.await {
             error!("sending reply failed: {e}");
         }
     }
@@ -765,6 +798,22 @@ mod tests {
         assert!(approval(&"x".repeat(12), 1, true).len() < 64);
         assert_eq!(answered("pv:ok:1"), None);
         assert_eq!(answered("ap:x"), Some(("", Answer::No, false)));
+    }
+
+    #[test]
+    fn file_names_are_not_left_for_telegram_to_link() {
+        let spans = |t: &str| {
+            let units: Vec<u16> = t.encode_utf16().collect();
+            file_names(t)
+                .iter()
+                .map(|e| String::from_utf16_lossy(&units[e.offset..e.offset + e.length]))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            spans("🌀 saved (crumb-and-co/buns.md).\nRun setup.SH, then main.py!"),
+            ["crumb-and-co/buns.md", "setup.SH", "main.py"]
+        );
+        assert!(spans("See https://host.ts.net/p/a.md, example.com, .zip or 5.5 in total.").is_empty());
     }
 
     #[test]
