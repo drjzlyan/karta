@@ -263,6 +263,14 @@ fn with_answer(answer: String, mut sources: Vec<SearchHit>) -> Vec<SearchHit> {
     sources
 }
 
+/// `2026-12-27T17:52:27.000Z` as `on 2026-12-27 at 17:52 UTC`.
+fn readable(time: &str) -> String {
+    match (time.get(..10), time.get(11..16), time.ends_with('Z')) {
+        (Some(day), Some(minute), true) => format!("on {day} at {minute} UTC"),
+        _ => format!("at {time}"),
+    }
+}
+
 /// What is left of a plan, 0.0 to 1.0, and that in words.
 fn tightest(q: &Value) -> Option<(f64, String)> {
     let counted = || {
@@ -276,7 +284,7 @@ fn tightest(q: &Value) -> Option<(f64, String)> {
         let w = &q["planWeeklyLimit"];
         let left = w["percentRemaining"].as_f64()?;
         let more = match (w["nextRegenPercent"].as_f64(), w["nextRegenAt"].as_str()) {
-            (Some(p), Some(at)) => format!(", {p}% more at {at}"),
+            (Some(p), Some(at)) => format!(", {p}% more {}", readable(at)),
             _ => String::new(),
         };
         Some((left / 100.0, format!("{left:.1}% of the week left{more}")))
@@ -720,7 +728,7 @@ mod tests {
         assert_eq!(quota_left(&weekly(8.0)), Some(0.08));
         assert_eq!(
             describe_quota(&weekly(99.52146903304774)).unwrap(),
-            "99.5% of the week left, 2% more at 2026-12-27T17:52:27.000Z"
+            "99.5% of the week left, 2% more on 2026-12-27 at 17:52 UTC"
         );
         // If both count, the one that is nearly used up matters.
         let mut both = weekly(80.0);
