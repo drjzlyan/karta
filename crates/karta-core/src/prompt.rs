@@ -84,7 +84,10 @@ impl Prompt<'_> {
                  file paths, what you checked and what you're unsure of. Nobody can answer questions, so say what you assumed."
                 .into(),
             Situation::Scheduled | Situation::Checklist => {
-                format!("Your owner isn't there. Don't ask; do what you can and report. {SHORT}")
+                format!(
+                    "Your owner isn't there. Don't ask; do what you can and report. Your answer is sent to them as \
+                     a message, so a reminder is just the answer: don't also send it with send_message. {SHORT}"
+                )
             }
         }
     }
