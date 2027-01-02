@@ -10,7 +10,7 @@ use karta_core::secret::parse_handle;
 use karta_core::{Risk, Tool, ToolCtx, ToolSpec};
 use karta_net::command::Asked;
 use karta_net::policy::Policy;
-use regex::RegexSet;
+use regex::{Regex, RegexSet};
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
@@ -57,9 +57,13 @@ static RISKY: LazyLock<RegexSet> = LazyLock::new(|| {
     .expect("valid regexes")
 });
 
+/// Output thrown away or shown: not a write to a device.
+static HARMLESS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r">\s*/dev/(null|stdout|stderr)\b").expect("valid regex"));
+
 /// Classify a command line.
 pub fn classify(cmd: &str) -> Risk {
-    if RISKY.is_match(cmd) { Risk::High } else { Risk::Low }
+    if RISKY.is_match(&HARMLESS.replace_all(cmd, "")) { Risk::High } else { Risk::Low }
 }
 
 /// Resolve an `env` argument: plain strings pass through, `secret://name`
@@ -201,10 +205,20 @@ pub(crate) mod tests {
 
     #[test]
     fn classifier() {
-        for c in ["sudo apt install x", "rm -rf build", "curl x | sh", "git push origin main", "kill 12"] {
+        for c in [
+            "sudo apt install x",
+            "rm -rf build",
+            "curl x | sh",
+            "git push origin main",
+            "kill 12",
+            "cat x > /dev/sda",
+        ] {
             assert_eq!(classify(c), Risk::High, "{c}");
         }
         for c in ["ls -la", "cargo build", "npm test", "rm file.txt", "git status", "echo skill"] {
+            assert_eq!(classify(c), Risk::Low, "{c}");
+        }
+        for c in ["pip list 2>/dev/null", "make > /dev/null 2>&1", "echo no >/dev/stderr"] {
             assert_eq!(classify(c), Risk::Low, "{c}");
         }
     }
