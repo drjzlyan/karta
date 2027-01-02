@@ -1,0 +1,32 @@
+name: Bug
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove keys, tokens, your own messages and your tailnet's name from everything you paste.
+
+        For a security problem, don't open an issue: see [SECURITY.md](https://github.com/drjzlyan/karta/blob/main/SECURITY.md).
+  - type: textarea
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Karta version
+      placeholder: "`karta --version`"
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: System
+      placeholder: Ubuntu 24.04, x86_64
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: "`karta doctor` and logs"
+      render: text

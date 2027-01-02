@@ -81,6 +81,8 @@ A model can be fooled by what it reads, and none of this is airtight. Read [what
 
 ## Development
 
+Contributions are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md).
+
 On a Mac, run these through [packaging/linux.sh](packaging/linux.sh).
 
 ```sh
