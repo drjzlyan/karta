@@ -259,10 +259,13 @@ impl Approver for TelegramApprover {
         };
         let (text, buttons) = if action.offer_always {
             let buttons = vec![button("Allow once", 1), button("Always allow", 2), button("❌ No", 0)];
-            (format!("🌐 {} wants to {summary}", action.agent), buttons)
+            (format!("🌐 {} wants to {summary}", titled(&action.agent)), buttons)
         } else {
             let buttons = vec![button("✅ Approve", 1), button("❌ Deny", 0)];
-            (format!("🔐 {} wants to run {}:\n\n{summary}\n\nAllow?", action.agent, action.tool), buttons)
+            (
+                format!("🔐 {} wants to run {}:\n\n{summary}\n\nAllow?", titled(&action.agent), action.tool),
+                buttons,
+            )
         };
         let notice = Notice { text, buttons: vec![buttons], photo: None };
         let mut sent = false;
@@ -465,7 +468,11 @@ async fn on_message(bot: Bot, msg: Message, ctx: BotCtx, me: teloxide::types::Me
         let name = name.split('@').next().unwrap_or(name);
         let reply = match name {
             "start" => Some(Notice {
-                text: format!("Hi, I'm {} ({}). Send me a task.", ctx.agent.spec.name, ctx.agent.spec.role),
+                text: format!(
+                    "Hi, I'm {} ({}). Send me a task.",
+                    titled(&ctx.agent.spec.name),
+                    ctx.agent.spec.role
+                ),
                 ..Default::default()
             }),
             "stop" => {
