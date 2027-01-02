@@ -208,7 +208,13 @@ impl McpHub {
             })?
             .with_context(|| {
                 let sites = asked.report().iter().map(|r| format!("; {r}")).collect::<String>();
-                format!("connecting to MCP server `{name}`{sites}")
+                // Its own output isn't shown: it may hold a key.
+                let hint = cfg.command.as_ref().map(|command| {
+                    let line =
+                        std::iter::once(command).chain(&cfg.args).cloned().collect::<Vec<_>>().join(" ");
+                    format!("; if it stops at once, run `{line}` in a terminal to see why")
+                });
+                format!("connecting to MCP server `{name}`{sites}{}", hint.unwrap_or_default())
             })?;
         let c = Arc::new(c);
         self.known

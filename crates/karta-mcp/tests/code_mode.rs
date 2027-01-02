@@ -111,7 +111,8 @@ async fn scripts_call_a_real_server_through_the_guard() {
 
     // A server that doesn't start is not kept in the config.
     let bad = json!({"name": "broken", "command": "false"});
-    assert!(AddMcpServer(hub.clone()).call(&c, bad).await.is_err());
+    let e = AddMcpServer(hub.clone()).call(&c, bad).await.unwrap_err();
+    assert!(format!("{e:#}").contains("run `false` in a terminal"), "{e:#}");
     assert_eq!(hub.servers().unwrap().len(), 1);
 }
 
