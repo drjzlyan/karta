@@ -203,7 +203,7 @@ doomed_workspace() {
     echo "Your workspace $1 is left alone: it is or holds your home folder. Look in it yourself."
     return 0
   fi
-  for sub in agents projects skills memory; do
+  for sub in agents projects skills memory retired-agents mcp.toml team.toml; do
     [ ! -e "$w/$sub" ] && [ ! -L "$w/$sub" ] || printf '%s\n' "$w/$sub" >>"$list"
   done
   printf '%s\n' "$w" >>"$emptied"

@@ -425,10 +425,13 @@ root_service_gets_no_menu() {
   version_is "$KARTA_BIN/karta" 1.1.0
 }
 
-other_files_in_a_workspace_are_named() {
-  full; w="$HOME/ws"; mkdir -p "$w/agents"; : >"$w/team.toml"
+kartas_files_in_a_workspace_go_and_yours_are_named() {
+  full; w="$HOME/ws"; mkdir -p "$w/agents" "$w/retired-agents"
+  : >"$w/team.toml"; : >"$w/mcp.toml"; : >"$w/notes.txt"
   printf 'workspace = "%s"\n' "$w" >"$HOME/.karta/config.toml"
-  uninstall_all; ok; there "$w/team.toml"; says "team.toml"
+  uninstall_all; ok
+  gone "$w/team.toml" "$w/mcp.toml" "$w/retired-agents"; there "$w/notes.txt"
+  says "notes.txt"
 }
 
 settings_written_by_hand() {
