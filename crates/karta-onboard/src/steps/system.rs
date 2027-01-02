@@ -84,7 +84,9 @@ async fn sandbox(ob: &mut Onboard) -> anyhow::Result<()> {
     if sandbox_works(ob) {
         ui::ok("bubblewrap sandbox works now");
     } else {
-        ui::warn("still no working sandbox. Karta runs, but asks before every shell command.");
+        ui::warn(
+            "still no working sandbox. Karta runs, but asks before every shell command. `karta doctor` says why.",
+        );
     }
     if !ui::unattended() {
         NotWanted::load(&ob.paths).set(&ob.paths, SANDBOX, !sandbox_works(ob))?;

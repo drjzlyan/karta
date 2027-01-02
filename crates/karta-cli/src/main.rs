@@ -153,8 +153,9 @@ async fn main() -> anyhow::Result<()> {
     // Agents in an eval fail on purpose; it reports what matters itself.
     let log = match cli.cmd {
         Cmd::Eval { .. } => "off",
-        // Between the questions, log lines only confuse.
-        Cmd::Onboard { non_interactive: None, .. } | Cmd::Models => "warn,chromiumoxide=off",
+        // Between the questions, log lines only confuse. Setup says itself when the sandbox fails.
+        Cmd::Onboard { non_interactive: None, .. } => "warn,chromiumoxide=off,karta_tools::sandbox=error",
+        Cmd::Models => "warn,chromiumoxide=off",
         _ => "info,teloxide=warn,rmcp=warn,chromiumoxide=off",
     };
     tracing_subscriber::fmt()
