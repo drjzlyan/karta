@@ -2174,6 +2174,9 @@ async fn a_list_for_each_task_and_a_typed_search_model() {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_karta"));
     cmd.env("KARTA_TAILSCALE", TAILSCALE);
     cmd.args(["onboard", "provider"]).env("KARTA_HOME", e.home()).env("TERM", "xterm");
+    // A Karta service running on this machine is none of the test's business.
+    let stubs = Stubs::new(&e);
+    cmd.env("PATH", stubs.path()).env("STUBS", &stubs.0);
     let mut p = rexpect::session::spawn_command(cmd, Some(20_000)).unwrap();
     let mut answer = |question: &str, keys: &str| {
         p.exp_string(question).unwrap();
