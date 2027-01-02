@@ -14,7 +14,7 @@ On the Ubuntu machine, as your normal user (not root). Any of these:
 
 ```sh
 # Script: downloads this release and checks its checksum
-curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.14 sh
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0 sh
 
 # Homebrew
 brew install drjzlyan/tap/karta
@@ -28,7 +28,7 @@ cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 Run the script on a machine that has Karta and it asks what to do. To upgrade, use the command of the newer version. You can also name the action:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.14 sh -s -- upgrade
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0 sh -s -- upgrade
 ```
 
 Instead of `upgrade`:
