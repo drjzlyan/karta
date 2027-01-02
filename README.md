@@ -16,6 +16,25 @@ cargo install --locked --git https://github.com/drjzlyan/karta karta-cli
 
 Karta has only test releases so far. Homebrew comes with the first full release.
 
+## Upgrade, reinstall, uninstall
+
+Run the script on a machine that has Karta and it asks what to do. To upgrade, use the command of the newer version. You can also name the action:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/drjzlyan/karta/main/install.sh | KARTA_VERSION=v0.1.0-rc.10 sh -s -- upgrade
+```
+
+Instead of `upgrade`:
+
+| Action | What it does |
+|---|---|
+| `reinstall` | Puts the program and service back; keeps your agents, keys and memory |
+| `reinstall --fresh` | Deletes your data, installs and sets up again |
+| `uninstall` | Removes Karta and your data |
+| `uninstall --keep-data` | Removes Karta, keeps `~/.karta` |
+
+Whatever deletes data shows it first and asks you to type `delete`. [More](docs/setup.md#uninstall).
+
 ## Set up
 
 ```sh

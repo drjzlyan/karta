@@ -28,16 +28,21 @@ To set up a machine without questions, copy [packaging/onboard.example.toml](../
 
 ## Upgrade
 
-To upgrade a machine where Karta runs as a service, [install again](../README.md#install), then replace the program the service uses:
+Run [the install command](../README.md#install) of the newer version and choose upgrade, or end it in `sh -s -- upgrade`. It replaces the program everywhere it is installed, restarts Karta and checks that it stays up. Your agents, keys and memory stay as they are.
 
-```sh
-sudo install -m 755 ~/.local/bin/karta /usr/local/bin/karta
-sudo systemctl restart karta
-```
-
-If you installed from source, the program is `~/.cargo/bin/karta` instead. Your agents, keys and memory stay as they are.
+If you installed from source, install from source again, then `sudo install -m 755 ~/.cargo/bin/karta /usr/local/bin/karta` and `sudo systemctl restart karta`.
 
 Before the first start after an upgrade changes the memory database, Karta keeps a copy next to it (like `memory.v1.db`) for 30 days.
+
+## Uninstall
+
+End the install command in `sh -s -- uninstall`, or `sh -s -- uninstall --keep-data`.
+
+It stops and removes the service and the program, the sealed key in `/etc/karta`, the AppArmor profile, Karta's Tailscale route and its firewall rule. Without `--keep-data` it also deletes `~/.karta`. In a workspace somewhere else it deletes only what Karta made there (`agents`, `projects`, `skills`, `memory`, `retired-agents`, `mcp.toml` and `team.toml`), names whatever else is left, and leaves a workspace that is your home folder alone.
+
+With `--keep-data`, a sealed vault key is written back to `~/.karta/vault.key` first, readable only by you, so the data can still be opened. Seal it again after a new install.
+
+Your Telegram bots stay until you delete them with @BotFather. Tailscale, Chrome and bubblewrap stay installed, and your user stays the Tailscale operator if setup made it one (`sudo tailscale set --operator=` undoes that). An install from Homebrew is upgraded and removed with `brew`.
 
 ## Where things are
 
